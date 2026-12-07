@@ -1,0 +1,49 @@
+**建议先做 32A，再做 tet 标签共享。暂不批准删除 `mesh.cells()` 预热或释放 `faces_`。** 现有代码可以在仅改 `hyStrath_dlb`、不触发 lazy 构建的条件下定位大部分候选，但不能通过公开接口完整枚举 `cellTreePtr_`，也不能由 `smaps` 和 allocator 汇总反推出每个对象的精确 PSS。另一个影响立项的修正是，**73.4 GiB 是待处理旧表示加 tet 可省量；扣除双节点 CSR 后，三项合计的理论净收益约 65.4 GiB**，其中内层 chunk 仍是估算。[勘察记录第 29–50 行](doc/worklog/v2506/plan/sec32/20261205-sec32-recon-sol.md#L29)
+
+以下 `D=src/lagrangian/dsmc`，`L=src/lagrangian/basic`，`O=../OpenFOAM-v1706/src/OpenFOAM`，`P=O/meshes/polyMesh`，`M=O/meshes/primitiveMesh`，`RM=D/replicatedMesh/dsmcReplicatedMesh.C`，`V=D/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C`，`MP=D/clouds/dsmcMemProfile.C`。容量均指 **5000w、两节点各 4 rank 的合计**。原定位跑为每 rank 48 线程。以下没有新增运行实测。[基线与网格参数](doc/worklog/v2506/plan/sec32/20261205-sec32-recon-sol.md#L9)
+
+## 32A · 定位边界与实施清单
+
+| 定位项 | 仅改本仓的实施方法与证据 |
+|---|---|
+| A、B、7 个共享数组 | A 登记 `mesh.faces().cdata()` 外层；B 在串行静止点以 `hasCells()` 守卫 `cells().cdata()`，分别登记 `sigmaTcRMax_`、`nParticles_` 的内部场和 patch、`cellOwner_`、`toOwnedCell_`。B 保留多对象交集，不按大小猜组合。7 个数组复用共享成功时已有的 payload 起止和实际映射区间，分别登记两端私有片段，按地址求并集，避免把相邻 chunk 所在页重复计满。`P/polyMesh.C:1004–1013`，`M/primitiveMeshI.H:136`，`M/primitiveMeshCells.C:140`，`D/clouds/dsmcCloud.C:5171–5192`，`D/coordinateSystem/timeStepModel/basic/dsmcTimeStepModel.H:63`，`RM:693`，`V:6535–6539`，`D/replicatedMesh/dsmcMeshPageShare.C:354–372`。 |
+| C、cell tree | `polyMesh.H` 将二者保存为私有 `autoPtr`，公开的是两个构建式 getter。此版本未查到 `hasTetBasePtIs()`、`hasCellTree()` 或可从 registry `found()` 判定这两个私有指针的接口。**C 可在原本就取 tet 的调用返回后旁录地址**，仅在同一静态 mesh 生命周期内使用；未观察到该事件记 `unknown`。树同理，只有已取得树引用才能读 `nodes()`、`contents()` 和 `cellLabels()`；本仓没有观测到取树不能证明公共库未建树。要保证任意阶段判空，需依赖层提供 non-building accessor，超出 32A 边界。`P/polyMesh.H:153–156,452–455`，`P/polyMesh.C:818–873,1130–1145`，`L/Cloud/CloudIO.C:157,392`，`L/Cloud/Cloud.C:708`，`O/algorithms/indexedOctree/indexedOctree.H:452,459`、`treeDataCell.H:171`。 |
+| 约 16.56 GiB 合并余区 | 按实际分配枚举全部 owned 累计数组，包括组分、振动模式的叶数组及布局、窗口；边界场按 patch/组分叶数组枚举。8.905、2.36、1.454 GiB 分别是累计布局、边界场、`toOwnedCell_` 的 **payload 估算**。必须与余区逐地址求交；`toOwnedCell_` 同时是 B 候选，只登记一次。`V:6277–6355,6535–6577,7480–7524,7730–7764`，`MP:1154–1173`。 |
+| 步 1、30 的 128–512 MiB | 同步迁移分别登记每个目的 rank 的 send、每个 recv chunk、delete 的 `size/capacity`；静态图登记 `xadj/adjncy`。在 DLB 函数内部对分区权重、分批收发、指针列表和场累计迁移 scratch 做“分配后、最后使用时、释放后”采样。步 30 的 cloud 快照早于累计迁移，单靠步末日志会漏掉峰值。`RM:3308–3347,4206,4241,7349–7510,7879–7903,8585–8601`，`D/clouds/dsmcCloud.C:6890,6966`，`V:4376–4483,6536–6592`。 |
+| 启动 `[heap]` 49.90 GiB、运行期约 +9.85 GiB | 可遍历已建 `faces()` 和有 `hasCells()` 守卫的 `cells()`。流式累计度数、请求字节、理论 chunk 字节，以及内层首址落入 `[heap]` 的**条数占比和字节占比**；仅输出 rank 级直方图。避免为约 1.96 亿条/rank 再建 span 列表。启动 `32(F+N)` 对应 46.75 GiB，是待验证的 chunk 模型。旧 glibc 可试 `malloc_info(0,fp)`，64 位解析 XML，各 arena 与末尾全局合计分别核对，不能相加两遍。`system current`、可见 free 和两者之差可作 allocator 对账；差值含管理开销等，无法精确给出用户活对象或 `[heap]` PSS，线程 arena 也未必在 `[heap]`。目标节点 XML 字段、glibc 版本及采样扰动待实测。`O/containers/Lists/List/ListI.H:29–33`，`M/primitiveMeshCells.C:30–125`，`MP:1143–1169,1314–1324`；[实测 heap 与溢出记录](doc/worklog/v2506/plan/sec32/20261205-sec32-recon-sol.md#L45)。 |
+
+**建议新增桶**：`faces_outer`、`cells_outer`、`tet_base`、`mesh_private_edge[array]`、`sigma_tc_r_max`、`n_particles`、`cell_owner`、`to_owned_cell`、`vol_owned[member]`、`vol_boundary[member]`、`tree_observed[member]`、`mig_send`、`mig_recv`、`mig_delete`、`parmetis_xadj`、`parmetis_adjncy`、`dlb_scratch[phase,member]`。heap 单列 `face_inner`、`cell_inner`、`other_live_or_free` 子账。沿用原 VMA 主账，另出成员交集表，明确标示按地址长度摊算 PSS。**残差目标**建议定义为每个里程碑“目标 VMA 内未归属估算 PSS / 目标 VMA 总 PSS <5%”；目前无依据预测一定达标。`checkDiffKiB=0` 继续作为独立的加总守恒检查。`MP:1093–1105,1141–1199,1230–1266`。
+
+**32A 拟写文件白名单**：`D/clouds/dsmcMemProfile.{H,C}`（账本、直方图、XML）、`D/clouds/dsmcCloud.C`（阶段采样）、`D/replicatedMesh/dsmcMeshPageShare.C`（实际页边界）、`RM`（成员和局部变量）、`V`（场及迁移 scratch）。tet 旁录按实际构造支路在 `L/Cloud/CloudIO.C`、`L/Cloud/Cloud.C` 的既有 getter 后接入；跨库传递优先使用 basic 层只读观察接口，避免 basic 反向链接 DSMC。32A 不需要修改公共库；树的不可观测状态应保留在交付物中。`L/Cloud/CloudIO.C:157,392`，`L/Cloud/Cloud.C:649,678,708`，`doc/scripts/build-dsmcFoam.sh:34–53`。
+
+## 32B–D · 拓扑表示的收益与决策门
+
+| 子项 | 架构取舍、收益和关键风险 |
+|---|---|
+| **32B：tet 原址页共享，优先** | 在已确认自然构建、尚未失效、线程已静止的节点级集合点，将 tet 的 `4F` payload 加入现有页共享流程。无需改 OpenFOAM。必须全节点 rank 就绪，沿用 mmapped chunk、私有可写 VMA、完整内页、逐字节一致和只读映射检查；有 rank 未就绪或内容不同，全组跳过该数组。不能为检查而额外调用 lazy getter，也不能以 rank 0 内容覆盖差异。8 份降至 2 份的上限 `6×4F≈3.29 GiB`，实际取决于驻留页。测启动开销、跟踪读、清理/析构、续算，动态拓扑不纳入首版。`P/polyMesh.C:818–838`，`L/particle/particleI.H:348`，`RM:2684`，`D/replicatedMesh/dsmcMeshPageShare.C:145–246,317–372,442–546`。 |
+| **32C：`cellFaces` CSR，先影子验证，再决定能否撤旧** | `RM:2163–2167` 串行预热有实际故障依据。并行 fill 调 `cellTetIndices()`，底层取 `mesh.cells()`；去掉预热的 500w、8×48 对照曾在此 SIGSEGV。建议直接从 owner/neighbour 两遍构造节点共享 CSR，逐 cell 比较**面序**及内容；影子阶段新增约 `2×4(N+1+F+I)=2.55 GiB`。只有证明主 mesh 从未构建或可全生命周期避免重建，17.5 GiB 旧表示才对应约 **15.0 GiB 净省**。公开 `clearOut()/clearAddressing()` 清理范围过宽，未找到单独释放 `cfPtr_` 的公共入口。当前实现不能仅删预热再清缓存。`RM:191–205`，`D/initialiseDsmcParcels/derived/dsmcMeshFill/dsmcMeshFill.C:342`，`P/polyMeshTetDecomposition/polyMeshTetDecomposition.C:668–701`，`M/primitiveMesh.H:889–892`，`M/primitiveMeshCells.C:30–140`。 |
+| **32D：`facePoints` CSR，单独决定是否维护公共库分支** | `polyMesh` 读盘时构造 `faces_`；公开 `faces()` 返回 `const faceList&`，primitives 已释放会直接 fatal。外层 face 描述符含进程指针，内层是各自拥有存储的小 `List`。现有页共享器无法安全地整体共享这种表示。仅改本仓可做 CSR 消费者原型，不能据此承诺释放公共库仍读取的旧 faces。推荐的深改方案是由 mesh 拥有共享 offsets/labels，为只读消费者提供无分配 face 视图，给确需 owning `face` 的接口设明确转换边界。原 52.6 GiB 扣双节点 face CSR 约 5.50 GiB，理论净省 **47.1 GiB**。改 `polyMesh` 布局或 `faces()` 契约需隔离构建匹配的 OpenFOAM、finiteVolume 和依赖库；本仓脚本编译本地 lagrangian、decompose、DSMC 和应用，不重建外部核心。`P/polyMesh.C:156–185,1004–1013,1295–1300`，`O/db/IOobjects/CompactIOList/CompactIOList.C:256`，`L/particle/particleTemplates.C:295,808`，`doc/scripts/env.sh:5–12`，`doc/scripts/build-dsmcFoam.sh:34–63`。 |
+
+**32C/32D 的调用面决定了何时可以确认收益。**
+
+- **跟踪、填充、采样。** 本地 basic cloud 也会预热 `cells()`；particle、parcel、cloud、RM 探针及初始化、体场分支均有直接读者。只替换 `trackToFace` 会漏掉这些入口。已核到的边界例子读的是 `faces()[faceI][0]`。`L/Cloud/Cloud.C:709`，`L/particle/particleI.H:491`，`L/particle/particleTemplates.C:1402`，`D/parcels/dsmcParcel.C:2491–2493`，`D/clouds/dsmcCloud.C:5852,6046,10414`，`RM:234,1794,2149`，`V:9692`，`D/boundaries/derived/generalBoundaries/dsmcMassFlowRateInlet/dsmcMassFlowRateInlet.C:150`。
+- **公共库与真实写步。** 公共库点定位直接取 `cells()` 和 `faces_`；tet 基点计算有读 `faces()` 的路径，而已确认触发 `cells()` 的是逐 cell 四面体枚举，二者应分开统计。可选 fv stencil 也直接取 cells。processor 写网格则**另建 `domainDecomposition` 对象**，其分解代码读取自身 faces/cells；这会影响写步峰值，不能据此断言主 mesh 的 `cfPtr_` 被重建。32C 应分 mesh 实例记录 `hasCells()`，覆盖正常步、定位回退、真实写步和续算。`P/polyMesh.C:1295–1300,1343–1348`，`P/polyMeshTetDecomposition/polyMeshTetDecomposition.C:142,668–701`，`../OpenFOAM-v1706/src/finiteVolume/fvMesh/extendedStencil/faceToCell/globalIndexStencils/CFCFaceToCellStencil.C:54`，`RM:6550–6577,6704`，`applications/utilities/parallelProcessing/decomposePar/domainDecomposition.C:354,396`。
+- **热点性能是待测假设。** 连续 labels 有机会减少小块指针追逐与 dTLB miss，但随机跨 cell 跟踪仍需读取 offsets，节点共享页的 NUMA 放置也可能抵消收益。以相同绑核、粒子输入和面序比较 `move`、LLC miss、dTLB miss 及远端访问；不能由容量推断提速。热点取数入口 `L/particle/particleTemplates.C:295,808,1402`。
+
+## 方向 3 · 常驻容量与速赢排序
+
+| 成员 | 当前 8-rank 证据 | 建议、预计净省与代价 |
+|---|---|---|
+| `dsmcMigSendBuf_`、`dsmcMigRecvChunks_`、`dsmcMigDeleteBuf_` | **成员 PSS 未测**。配置 512 MiB，源码默认 1024 MiB；收尾只释放**单个**容量严格超限的缓冲。send 按 peer、recv 按 chunk，delete 独立，因而多个低于或等于上限的缓冲可以同时保留。步 30 后约 6.5 GiB 是整个 VMA 桶，包含图、其他对象及 VMA 重分桶的可能。`RM:360–362,7879–7903,8575–8601`；[归档配置与实测路径](doc/worklog/v2506/plan/sec32/20261205-sec32-recon-sol.md#L62)。 | **32A 证实后再做。** 对已完成同步通信及删除的缓冲按近期高水位、连续低使用次数回收，沿用 `DynamicList::clearStorage()`。预算按「实际释放且不再触页的容量」计算，现无可信 GiB 点估计。频繁回收会增加缺页与 pack 时间；async 另验请求完成及地址生命周期。`RM:8585–8601`，`doc/worklog/v2506/todo/memory_opt.md:2871–2873`。 |
+| ParMETIS `xadj/adjncy` | **估算 1.27 GiB**，其中邻接约 1.09 GiB；两个函数静态 `List<idx_t>` 跨 DLB 存活。`RM:3295–3339,12677–12679`。 | 长间隔 DLB 可设可选无缓存路径，最后使用后释放两表并使 `graphBuiltCells` 失效。稳态净省上限约 **1.27 GiB**，分区时仍需全量图。每次重建每 rank 两扫全部 internal faces；按间隔摊销步耗时，同时单列 `dlb_wall`。保持邻接顺序与 `idx_t` 宽度。`RM:3308–3339`。 |
+| `dsmcVolFields::toOwnedCell_` | **估算 1.454 GiB**；cloud 已有 `dsmcOwnedCellIndex` 和只读访问入口。`V:6535–6539`，`D/clouds/dsmcCloud.H:391–397,714–725`。 | 优先试共享同版本的 owned 索引。稳态上限 **1.454 GiB**。DLB 时 `keepOld` 会先按**旧布局**取累计值；应保留旧快照或按排序布局生成旧→新映射，然后发布新版本。验空 rank、非 owned 返回值、窗口、累计迁移及续算。每采样步索引成本待测。`V:6509–6552`。 |
+| `occupancyCellOffsets_`、`occupancyTotalCounts_` 及 `occ_other_cloud` | 前两项 **payload 估算 2.908 GiB**；线程 active/foreign、collision 列表及内层 capacity 混在同桶。`MP:1247–1266`，`D/clouds/dsmcCloud.C:1377–1497,2361–2407`。 | 优先验证 counts 的最后使用点能否复用暂存；只撤一份全域 label 的上限 **1.454 GiB**。两份都改 owned/sparse 必须处理 foreign 粒子追加、前缀偏移和并行读写，净省须扣替代索引。计时看 `build_occupancy`、`move`、`coll`，不列低风险速赢。`D/clouds/dsmcCloud.C:1377–1497,2361–2407`。 |
+
+## 推荐执行与验收顺序
+
+1. **32A，仅本仓，节省 0 GiB。** 复现归档 8×48、步 30 强制 DLB 的五里程碑，另设真实 processor 写步。交地址交集、残差分母、未知对象、heap 直方图及阶段峰值；诊断跑与干净计时分目录。`MP:1141–1199`；[原实验命令和里程碑](doc/worklog/v2506/plan/sec32/20261205-sec32-recon-sol.md#L19)。
+2. **32B，仅本仓，逐项独立 A/B。** 顺序为 tet 共享 → 稀疏 DLB 的图释放 → 有实测闲置量的迁移缓冲 → owned 索引复用。每项分别报告稳态、DLB 峰值、写步峰值、`move/build_occupancy/dlb_wall`；禁止将容量上限相加当作实测净省。已有回收实验出现过 `build_occupancy` 中位数 **+10.54%**，也出现过 DLB 瞬时释放后 heap 回涨。`doc/worklog/v2506/todo/memory_opt.md:2871–2873`。
+3. **32C，本仓影子 CSR，约 −2.55 GiB 初始收益；撤旧后才可能净省约 15 GiB。** 对照所有 cell 的 face 序列，再验并行 fill、越面跟踪、边界、定位回退、DLB、processor 写步和续算。只要主 mesh 仍需旧缓存，就停在原型，不以 `clearOut()` 强行验收。`RM:191–205,6550–6577`，`M/primitiveMesh.H:889–892`。
+4. **32D，公共库分支决策门，增量约 47.1 GiB 理论上限。** 先用 32A 的内层 chunk/驻留结果重算 ROI；再决定是否承担独立 ABI、依赖全链重编、mesh I/O、析构和维护成本。两种 CSR 都必须验 face 顶点绕序、cell 面序、写出与重读等价。`P/polyMesh.C:156–185,1004–1013,1295–1300`，`doc/scripts/build-dsmcFoam.sh:34–63`。
+
+**验收边界。** `<5%` 只作为 32A 新增的归属覆盖目标。既有确定性逐字节、验证器、`stuck=0`、多线程统计等价、干净配对计时及各自适用的内存门槛，均按原冻结条款执行。32B–D 的 GiB 数字用于立项排序，尚未取得新性能或正确性结果。本次严格只读，未修改文件、构建或运行求解器。`doc/worklog/v2506/todo/memory_opt.md:2854–2865,2911–2920`。

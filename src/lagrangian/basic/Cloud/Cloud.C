@@ -23,6 +23,8 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
+#include "cloudTetObservation.H"
 #include "Cloud.H"
 #include "processorPolyPatch.H"
 #include "globalMeshData.H"
@@ -38,11 +40,60 @@ License
 #endif
 #include <cstdint>
 #include <type_traits>
+#include <cstdio>
 
 namespace Foam
 {
 namespace cloudOpenMP
 {
+
+struct OutputMoveAudit
+{
+    label rank, step;
+    bool skipped;
+    std::uint64_t expected;
+};
+
+template<class CloudType, class Appended>
+inline auto outputMoveAudit(CloudType& cloud, const Appended& appended, int)
+-> decltype(cloud.replicatedMeshRef().outputMoveAuditStep(), OutputMoveAudit())
+{
+    OutputMoveAudit audit = {-1,0,false,0};
+    if (!cloud.replicatedMeshActive()) return audit;
+    const auto& owners = cloud.replicatedMeshRef();
+    if (owners.outputMoveAuditStep() != cloud.mesh().time().timeIndex()) return audit;
+    audit.rank = owners.myRank();
+    audit.step = owners.outputMoveAuditStep();
+    audit.skipped = owners.outputMoveSkipped();
+    audit.expected = owners.outputMoveOrder();
+    if (audit.skipped)
+        for (const auto* p : appended)
+            audit.expected = owners.appendOrigin(audit.expected,p->origProc(),p->origId());
+    return audit;
+}
+
+template<class CloudType, class Appended>
+inline OutputMoveAudit outputMoveAudit(CloudType&, const Appended&, long)
+{
+    return {-1,0,false,0};
+}
+
+template<class ListType>
+void reportMoveOrder(const OutputMoveAudit& audit, const ListType& particles, const char* source)
+{
+    if (audit.rank < 0) return;
+    std::uint64_t order = 14695981039346656037ULL;
+    for (const auto* p : particles)
+    {
+        order = (order ^ std::uint32_t(p->origProc()))*1099511628211ULL;
+        order = (order ^ std::uint32_t(p->origId()))*1099511628211ULL;
+    }
+    std::fprintf(stdout,"sec34_p3_move: rank=%d step=%d source=%s count=%d order=%016llx "
+        "expected=%016llx checked=%d\n",int(audit.rank),int(audit.step),source,
+        int(particles.size()),(unsigned long long)order,(unsigned long long)audit.expected,int(audit.skipped));
+    if (audit.skipped && order != audit.expected)
+        FatalErrorInFunction << "Post-write move origin order changed" << exit(FatalError);
+}
 
 template<class TrackCloudType>
 inline auto moveEnabled(const TrackCloudType& cloud, int)
@@ -329,6 +380,55 @@ template<class TrackData>
 inline void accumulateMoveDetailProfile(TrackData&, const TrackData&, long)
 {}
 
+template<class TrackCloudType>
+inline auto clearGenericMoveCache(TrackCloudType& cloud, int)
+-> decltype(cloud.unifyMoveOccupancyView(), cloud.clearMoveOrderedParcels(), void())
+{
+    if (cloud.openmpEnabled() && cloud.ompNumThreads() > 1 && cloud.unifyMoveOccupancyView())
+    {
+        cloud.clearMoveOrderedParcels();
+    }
+}
+
+template<class TrackCloudType>
+inline void clearGenericMoveCache(TrackCloudType&, long)
+{}
+
+template<class TrackCloudType>
+inline auto noteZeroDelCopy(TrackCloudType& cloud, int)
+-> decltype(cloud.noteUnifyZeroDelCopy(), void())
+{
+    cloud.noteUnifyZeroDelCopy();
+}
+
+template<class TrackCloudType>
+inline void noteZeroDelCopy(TrackCloudType&, long)
+{}
+
+template<class ParticleType, class TrackCloudType>
+inline auto occupancyMoveInput(TrackCloudType& cloud, const label count, int)
+-> decltype(cloud.noteUnifyMoveOccInput(), &cloud.occupancyOrderedParcels())
+{
+    if (cloud.openmpEnabled() && cloud.unifyMoveOccupancyView()
+     && cloud.occupancyParcelsComplete()
+     && cloud.occupancyOrderedParcels().size() + cloud.moveAppendedParcels().size() == count)
+    {
+        if (cloud.moveAppendedParcels().size())
+        {
+            cloud.appendAppendedToOccupancyForMove();
+        }
+        cloud.noteUnifyMoveOccInput();
+        return &cloud.occupancyOrderedParcels();
+    }
+    return nullptr;
+}
+
+template<class ParticleType, class TrackCloudType>
+inline const List<ParticleType*>* occupancyMoveInput(TrackCloudType&, label, long)
+{
+    return nullptr;
+}
+
 template<class TrackCloudType, class ParticleType>
 inline auto storeMoveOrderedParcels
 (
@@ -593,11 +693,13 @@ Foam::Cloud<ParticleType>::Cloud
     initialReadNFull_(0)
 {
     checkPatches();
+    cloudCellFaces::audit(polyMesh_,"Cloud::checkPatches");
 
     // Ask for the tetBasePtIs to trigger all processors to build
     // them, otherwise, if some processors have no particles then
     // there is a comms mismatch.
-    polyMesh_.tetBasePtIs();
+    observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+    cloudCellFaces::audit(polyMesh_,"Cloud tetBasePtIs");
 
     IDLList<ParticleType>::operator=(particles);
 }
@@ -622,11 +724,13 @@ Foam::Cloud<ParticleType>::Cloud
     initialReadNFull_(0)
 {
     checkPatches();
+    cloudCellFaces::audit(polyMesh_,"Cloud::checkPatches");
 
     // Ask for the tetBasePtIs to trigger all processors to build
     // them, otherwise, if some processors have no particles then
     // there is a comms mismatch.
-    polyMesh_.tetBasePtIs();
+    observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+    cloudCellFaces::audit(polyMesh_,"Cloud tetBasePtIs");
 
     IDLList<ParticleType>::operator=(particles);
 }
@@ -656,8 +760,8 @@ void Foam::Cloud<ParticleType>::prepareOpenMPMoveMeshData() const
         // Build demand-driven mesh data before particle tracking enters
         // the OpenMP region. Several tracking accessors are lazily
         // initialised and are not safe to construct concurrently.
-        (void)polyMesh_.tetBasePtIs();
-        (void)polyMesh_.cells();
+        observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+        if (cloudCellFaces::boundMesh != &polyMesh_) (void)polyMesh_.cells();
         (void)polyMesh_.cellVolumes();
         (void)polyMesh_.cellCentres();
         const polyBoundaryMesh& boundaryMesh = polyMesh_.boundaryMesh();
@@ -778,6 +882,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
     if (!useOpenMPMove && !useReplicatedOrderedSingleMove)
     {
+        cloudOpenMP::clearGenericMoveCache(td.cloud(), 0);
         // Initialise the stepFraction moved for the particles
         forAllIter(typename Cloud<ParticleType>, *this, pIter)
         {
@@ -843,8 +948,14 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 labelList threadOffsets(moveThreads + 1, 0);
                 for (label threadI = 0; threadI < moveThreads; ++threadI)
                 {
-                    threadOffsets[threadI] =
-                        threadI*particles.size()/moveThreads;
+                    threadOffsets[threadI] = label
+                    (
+                        (
+                            static_cast<long long>(threadI)
+                          * static_cast<long long>(particles.size())
+                        )
+                      / static_cast<long long>(moveThreads)
+                    );
                 }
 
                 threadOffsets[moveThreads] = particles.size();
@@ -1172,6 +1283,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 ParticleType
             >(td.cloud(), 0);
 
+        const auto audit = cloudOpenMP::outputMoveAudit(td.cloud(), appendedParcels, 0);
         const bool hasOrdered =
             cloudOpenMP::hasMoveOrderedParcels(td.cloud(), 0);
         const labelList orderedThreadOffsets =
@@ -1192,7 +1304,12 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
          && offsetsOk
          && priorSize + appendedParcels.size() == this->size();
 
-        if (canReuseMoveOrdered)
+        particlesPtr = cloudOpenMP::occupancyMoveInput<ParticleType>
+        (
+            td.cloud(), this->size(), 0
+        );
+        const bool usingOccupancyInput = particlesPtr != nullptr;
+        if (!particlesPtr && canReuseMoveOrdered)
         {
             if (appendedParcels.size())
             {
@@ -1222,7 +1339,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 threadOffsets = updatedThreadOffsets;
             }
         }
-        else
+        else if (!particlesPtr)
         {
             particlesStorage.setSize(this->size());
             label particlei = 0;
@@ -1242,12 +1359,24 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         {
             for (label threadI = 0; threadI < moveThreads; ++threadI)
             {
-                threadOffsets[threadI] = threadI*particles.size()/moveThreads;
+                // 64-bit product: threadI*particles.size() overflows label
+                // (int32) once threadI*nParcels > 2^31-1, e.g. 48 threads
+                // with >4.6e7 parcels per rank (scaletest-20261124).
+                threadOffsets[threadI] = label
+                (
+                    (
+                        static_cast<long long>(threadI)
+                      * static_cast<long long>(particles.size())
+                    )
+                  / static_cast<long long>(moveThreads)
+                );
             }
 
             threadOffsets[moveThreads] = particles.size();
         }
 
+        cloudOpenMP::reportMoveOrder(audit, particles, usingOccupancyInput ? "occ" :
+            usingCloudOrdered ? "move" : "list");
         List<unsigned char> keepParticleFlags
         (
             particles.size(),
@@ -1273,7 +1402,12 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         }
         omp_set_schedule(sched, int(moveChunk));
 
-        #pragma omp parallel num_threads(moveThreads) reduction(+:deletedParticleCount)
+        labelList dispatched(audit.rank >= 0 ? moveThreads : 0,0);
+        label actualTeam = 0, wrongDispatch = 0;
+        omp_sched_t effectiveSchedule;
+        int effectiveChunk = 0;
+        if (audit.rank >= 0) omp_get_schedule(&effectiveSchedule,&effectiveChunk);
+        #pragma omp parallel num_threads(moveThreads) reduction(+:deletedParticleCount,wrongDispatch)
         {
             TrackData localTd(td.cloud());
             cloudOpenMP::copyMoveDetailProfile(localTd, td, 0);
@@ -1281,9 +1415,18 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             cloudOpenMP::setFastRng(localTd, fastRng, 0);
             cloudOpenMP::setMoveSeed(localTd, omp_get_thread_num(), 0);
 
+            const label tid = omp_get_thread_num();
+            const label team = omp_get_num_threads();
+            if (audit.rank >= 0 && !tid) actualTeam = team;
+            label visits = 0;
             #pragma omp for schedule(runtime)
             for (label i = 0; i < particles.size(); ++i)
             {
+                if (audit.rank >= 0)
+                {
+                    ++visits;
+                    if (sched == omp_sched_static && tid != (i/moveChunk)%team) ++wrongDispatch;
+                }
                 if (inlineReset)
                 {
                     particles[i]->stepFraction() = 0;
@@ -1300,6 +1443,8 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                     ++deletedParticleCount;
                 }
             }
+
+            if (audit.rank >= 0) dispatched[tid] = visits;
 
             if (offloadObserveOn)
             {
@@ -1323,6 +1468,16 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             }
         }
 
+        if (audit.rank >= 0)
+        {
+            forAll(dispatched,t)
+                std::fprintf(stdout,"sec34_p3_dispatch: rank=%d step=%d thread=%d logical=%d,%d "
+                    "schedule=%s chunk=%d team=%d visits=%d mismatch=%d\n",int(audit.rank),int(audit.step),
+                    int(t),int(threadOffsets[t]),int(threadOffsets[t+1]),moveSchedule.c_str(),
+                    effectiveChunk,int(actualTeam),int(dispatched[t]),int(wrongDispatch));
+            if (wrongDispatch || effectiveSchedule != sched || effectiveChunk != moveChunk)
+                FatalErrorInFunction << "Post-write OpenMP dispatch mismatch" << exit(FatalError);
+        }
         if (deletedParticleCount == 0)
         {
             if (!usingCloudOrdered)
@@ -1334,6 +1489,11 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                     threadOffsets,
                     0
                 );
+            }
+
+            if (usingOccupancyInput)
+            {
+                cloudOpenMP::noteZeroDelCopy(td.cloud(), 0);
             }
 
             if (cloud::debug)
@@ -1487,6 +1647,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 ParticleType
             >(td.cloud(), 0);
 
+        const auto audit = cloudOpenMP::outputMoveAudit(td.cloud(), appendedParcels, 0);
         const bool hasOrdered =
             cloudOpenMP::hasMoveOrderedParcels(td.cloud(), 0);
         const labelList orderedThreadOffsets =
@@ -1544,6 +1705,11 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
         const List<ParticleType*>& particles = *particlesPtr;
         singleThreadOffsets[1] = particles.size();
+        cloudOpenMP::reportMoveOrder(audit,particles,usingCloudOrdered ? "move" : "list");
+        if (audit.rank >= 0)
+            std::fprintf(stdout,"sec34_p3_dispatch: rank=%d step=%d thread=0 logical=0,%d "
+                "schedule=serial chunk=0 team=1 visits=%d mismatch=0\n",int(audit.rank),int(audit.step),
+                int(particles.size()),int(particles.size()));
 
         bool deletedAnyParticle = false;
         DynamicList<ParticleType*> survivingParticles;
@@ -1934,7 +2100,8 @@ void Foam::Cloud<ParticleType>::autoMap
     // Ask for the tetBasePtIs to trigger all processors to build
     // them, otherwise, if some processors have no particles then
     // there is a comms mismatch.
-    polyMesh_.tetBasePtIs();
+    observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+    cloudCellFaces::audit(polyMesh_,"Cloud tetBasePtIs");
 
     scalar lostParticles = 0; // NEW VINCENT
     scalar totParticles = 0; // NEW VINCENT

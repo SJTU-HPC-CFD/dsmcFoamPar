@@ -113,7 +113,7 @@ void dsmcFullyCatalyticDiffuseWallPatch::controlParticle
     else
     {
         //- Edit the particle's identity
-        p.typeId() = catalysedTypeIds_[iD];
+        p.setTypeId(catalysedTypeIds_[iD]);
 
         //- diffuse reflection
         dsmcDiffuseWallPatch::performDiffuseReflection(p);

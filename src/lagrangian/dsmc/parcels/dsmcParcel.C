@@ -23,6 +23,7 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "dsmcParcel.H"
 #include "dsmcCloud.H"
 #include "meshTools.H"
@@ -32,6 +33,11 @@ License
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#include <vector>
+#include <sys/mman.h>
 
 // * * * * * * * * * * * * H6 transfer round-trip check * * * * * * * * * * //
 
@@ -41,8 +47,8 @@ License
 // statics are enough.
 static bool  dsmcVerifyTransferOn_ = false;
 static Foam::label dsmcVerifyTransferLimit_ = 0;
-static Foam::label dsmcVerifyTransferCount_ = 0;
-static Foam::label dsmcVerifyTransferMismatch_ = 0;
+static std::atomic<Foam::label> dsmcVerifyTransferCount_{0};
+static std::atomic<Foam::label> dsmcVerifyTransferMismatch_{0};
 
 // * * * * * * * * * * * * * * * M6 slab arena  * * * * * * * * * * * * * * //
 
@@ -56,6 +62,13 @@ struct dsmcParcelMagazine
     int n = 0;
     int tid = -1;      // cached OMP thread index, set at refill (§36.4)
 };
+
+// memory_opt.md 22.3 F: the two per-thread magazines (allocate side and
+// free side) are file-scope thread_local objects (they used to be
+// function-local statics of operator new / operator delete) so that a
+// serial-point flush can reach them from every thread.
+static thread_local dsmcParcelMagazine dsmcMagazineNew_;
+static thread_local dsmcParcelMagazine dsmcMagazineDel_;
 
 // §36.4: per-thread allocation counters.  §36.3 put these inside the arena
 // (i.e. under the global spinlock).  With ~48 threads queueing on that
@@ -86,10 +99,118 @@ static dsmcAllocCounter dsmcAllocRefills_[dsmcMaxAllocThreads];
 //                equals parcel constructions rounded up to a magazine)
 //   blockAllocs — arena block mallocs (the actual ::malloc traffic)
 //   peakInUse  — high-water mark of live slots (arena memory watermark)
-//   vibReallocs — DynamicList vibScratch growths inside unpackTransfer
-//   vibMaxModes — largest vibrational-mode vector seen in unpackTransfer
+//   vibReallocs — (A2) always 0 now: the vibrational levels are copied
+//                 straight from the record into the parcel, there is no
+//                 scratch list left that could grow (column kept)
+//   vibMaxModes — largest vibrational-mode count seen in unpackTransfer
 static long long dsmcVibReallocCount_ = 0;
-static Foam::label dsmcVibMaxModes_ = 0;
+static std::atomic<Foam::label> dsmcVibMaxModes_{0};
+
+static_assert(sizeof(Foam::label) == 4 && sizeof(Foam::particle) == 88
+    && sizeof(Foam::dsmcParcel) == 144 && alignof(Foam::dsmcParcel) == 8,
+    "Unexpected compact parcel ABI");
+static_assert(sizeof(Foam::dsmcParcel::TransferData) == 120, "flat transfer ABI");
+static std::atomic<long long> coldAllocationCount{0};
+static std::atomic<long long> liveColdCount{0};
+static std::atomic<long long> extendedColdCount_{0};
+
+Foam::dsmcParcel::ColdData::ColdData()
+{
+    ++coldAllocationCount;
+    ++liveColdCount;
+}
+
+Foam::dsmcParcel::ColdData::ColdData(const ColdData& other)
+:
+    tracked(other.tracked ? new TrackedParcel(*other.tracked) : nullptr),
+    stuck(other.stuck ? new StuckParcel(*other.stuck) : nullptr),
+    vibOverflow(other.vibOverflow),
+    rwf(other.rwf)
+{
+    std::copy_n(other.wide, 4, wide);
+    updateExtended();
+    ++coldAllocationCount;
+    ++liveColdCount;
+}
+
+void Foam::dsmcParcel::ColdData::updateExtended()
+{
+    const bool needsExtended = tracked || stuck || vibOverflow.size() > 4;
+    if (needsExtended != extended)
+    {
+        extendedColdCount_.fetch_add(needsExtended ? 1 : -1, std::memory_order_relaxed);
+        extended = needsExtended;
+    }
+}
+
+Foam::dsmcParcel::ColdData::~ColdData()
+{
+    if (extended) extendedColdCount_.fetch_sub(1, std::memory_order_relaxed);
+    --liveColdCount;
+}
+
+long long Foam::dsmcParcel::extendedColdCount()
+{
+    return extendedColdCount_.load(std::memory_order_relaxed);
+}
+
+long long Foam::dsmcParcel::coldAllocs() { return coldAllocationCount.load(); }
+
+bool Foam::dsmcParcel::hasColdParcels() { return liveColdCount.load() != 0; }
+
+void Foam::dsmcParcel::releaseEmptyCold()
+{
+    if (cold_ && cold_->rwf == 1.0 && !cold_->tracked && !cold_->stuck && !vibEscaped()
+        && typeId_ != INT16_MIN && ELevel_ != INT16_MIN
+        && classification_ != INT16_MIN && newParcel_ != INT16_MIN)
+    {
+        delete cold_;
+        cold_ = nullptr;
+    }
+}
+
+void Foam::dsmcParcel::setInteger(int16_t& slot, label index, label value)
+{
+    if (value <= INT16_MIN || value > INT16_MAX)
+    {
+        ensureCold().wide[index] = value;
+        slot = INT16_MIN;
+    }
+    else
+    {
+        const bool escaped = slot == INT16_MIN;
+        slot = int16_t(value);
+        if (escaped) releaseEmptyCold();
+    }
+}
+
+Foam::labelList Foam::dsmcParcel::decodedVibLevels() const
+{
+    const VibView view = vibLevel();
+    labelList levels(view.size());
+    forAll(levels, i) levels[i] = view[i];
+    return levels;
+}
+
+void Foam::dsmcParcel::fillVibLevels(label value)
+{
+    if (value < 0) vibLevelFatal("negative vibrational fill", value);
+    setVibLevel(labelList(nVibLevels(), value));
+}
+
+void Foam::dsmcParcel::setVibLevel(label mode, label value)
+{
+    if (value < 0 || mode < 0 || mode >= nVibLevels())
+        vibLevelFatal("invalid vibrational mode or level", value);
+    if (!vibEscaped() && value < UINT16_MAX)
+    {
+        vibInline_[mode] = uint16_t(value);
+        return;
+    }
+    labelList levels(decodedVibLevels());
+    levels[mode] = value;
+    setVibLevel(levels);
+}
 
 // Fixed-size slot allocator for dsmcParcel.  Blocks of `blockParcels_`
 // parcels are carved from ::malloc'd chunks; freed slots are recycled
@@ -108,9 +229,20 @@ public:
 
 private:
 
-    // 4096 parcels per block ~ 8-10 MB; keeps block count small while
+    // 4096 parcels per block (A1: 4096*176 B = 720896 B; it was
+    // 4096*296 B = 1212416 B); keeps block count small while
     // bounding waste for shrinking clouds.
     static const label blockParcels_ = 4096;
+
+public:
+
+    //- Bytes of one block (read by the compaction/trim reports)
+    static size_t blockBytes()
+    {
+        return slotSize_*size_t(blockParcels_);
+    }
+
+private:
 
     struct FreeSlot
     {
@@ -119,7 +251,15 @@ private:
 
     FreeSlot* freeList_;
     DynamicList<void*> blocks_;
+    // memory_opt.md 22b.C: 1 = block obtained with mmap (can be returned
+    // with munmap), 0 = std::malloc (default: unchanged production path)
+    DynamicList<char> blockMapped_;
     label inUse_;
+
+    // memory_opt.md 22.3 F: free slots of the blocks being emptied, taken
+    // off the free list by compactCommit and put back by compactRelease
+    // (so that the emptied blocks are completely free for the trim)
+    std::vector<FreeSlot*> parked_;
 
     // §36.4: blockAllocs_ is incremented only in allocateBlock() (one per
     // 4096 parcels, under the arena lock) — too rare to matter.  The
@@ -129,7 +269,32 @@ private:
     void allocateBlock()
     {
         const size_t blockBytes = slotSize_*blockParcels_;
-        void* mem = std::malloc(blockBytes);
+        void* mem = nullptr;
+        char mapped = 0;
+
+        if (mmapBlocks_)
+        {
+            // Direct mmap: glibc's dynamic mmap threshold rises to the size
+            // of the first freed mmapped chunk, after which 1.2 MB blocks
+            // would come from the (non-returnable) heap.
+            void* p =
+                mmap
+                (
+                    nullptr, blockBytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+                );
+            if (p != MAP_FAILED)
+            {
+                mem = p;
+                mapped = 1;
+            }
+        }
+
+        if (!mem)
+        {
+            mem = std::malloc(blockBytes);
+        }
+
         if (!mem)
         {
             FatalErrorInFunction
@@ -137,6 +302,7 @@ private:
                 << blockBytes << " bytes" << exit(FatalError);
         }
         blocks_.append(mem);
+        blockMapped_.append(mapped);
         ++blockAllocs_;
 
         // Chain the new slots (ascending addresses for locality).
@@ -155,6 +321,7 @@ public:
     :
         freeList_(nullptr),
         blocks_(),
+        blockMapped_(),
         inUse_(0),
         blockAllocs_(0)
     {}
@@ -163,8 +330,936 @@ public:
     {
         forAll(blocks_, i)
         {
-            std::free(blocks_[i]);
+            if (blockMapped_[i])
+            {
+                munmap(blocks_[i], slotSize_*blockParcels_);
+            }
+            else
+            {
+                std::free(blocks_[i]);
+            }
         }
+    }
+
+    static bool mmapBlocks_;
+
+    void appendBlockSpans
+    (
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans
+    ) const
+    {
+        forAll(blocks_, i)
+        {
+            const auto base = reinterpret_cast<std::uintptr_t>(blocks_[i]);
+            spans.emplace_back(base, base + blockBytes());
+        }
+    }
+
+    // memory_opt.md 22b.C ---------------------------------------------
+    // Serial-point block accounting.  A block is "fully free" when all of
+    // its slots are on the free list; slots cached in a thread magazine are
+    // not on the list, so they keep their block alive.
+    struct BlockRef
+    {
+        char* base;
+        label idx;      // index into blocks_
+    };
+
+    // freeCount[p] / freeMap per position p in address-sorted order.
+    void scan
+    (
+        std::vector<BlockRef>& sorted,
+        std::vector<label>& freeCount,
+        std::vector<unsigned char>* freeMap
+    ) const
+    {
+        const label nB = blocks_.size();
+        sorted.resize(nB);
+        for (label i = 0; i < nB; ++i)
+        {
+            sorted[i].base = reinterpret_cast<char*>(blocks_[i]);
+            sorted[i].idx = i;
+        }
+        std::sort
+        (
+            sorted.begin(), sorted.end(),
+            [](const BlockRef& a, const BlockRef& b){ return a.base < b.base; }
+        );
+
+        freeCount.assign(size_t(nB), 0);
+        if (freeMap)
+        {
+            freeMap->assign(size_t(nB)*size_t(blockParcels_), 0);
+        }
+
+        for (FreeSlot* s = freeList_; s; s = s->next_)
+        {
+            char* a = reinterpret_cast<char*>(s);
+            auto it =
+                std::upper_bound
+                (
+                    sorted.begin(), sorted.end(), a,
+                    [](char* v, const BlockRef& b){ return v < b.base; }
+                );
+            if (it == sorted.begin())
+            {
+                FatalErrorInFunction
+                    << "dsmcParcel arena: free-list slot outside every block"
+                    << exit(FatalError);
+            }
+            --it;
+            const size_t off = size_t(a - it->base);
+            if (off >= slotSize_*size_t(blockParcels_))
+            {
+                FatalErrorInFunction
+                    << "dsmcParcel arena: free-list slot outside every block"
+                    << exit(FatalError);
+            }
+            const size_t p = size_t(it - sorted.begin());
+            ++freeCount[p];
+            if (freeMap)
+            {
+                (*freeMap)[p*size_t(blockParcels_) + off/slotSize_] = 1;
+            }
+        }
+    }
+
+    void fillStats
+    (
+        const std::vector<BlockRef>& sorted,
+        const std::vector<label>& freeCount,
+        dsmcArenaStats& st
+    ) const
+    {
+        st.blocks = blocks_.size();
+        st.inUse = inUse_;
+        st.blockAllocs = blockAllocs_;
+        st.freeSlots = 0;
+        st.fullyFreeBlocks = 0;
+        st.mmapBlocks = 0;
+        for (int i = 0; i < 6; ++i)
+        {
+            st.hist[i] = 0;
+        }
+        for (size_t p = 0; p < sorted.size(); ++p)
+        {
+            const label used = blockParcels_ - freeCount[p];
+            st.freeSlots += freeCount[p];
+            if (blockMapped_[sorted[p].idx])
+            {
+                ++st.mmapBlocks;
+            }
+            if (used == 0)
+            {
+                ++st.fullyFreeBlocks;
+                ++st.hist[0];
+            }
+            else if (used == blockParcels_)
+            {
+                ++st.hist[5];
+            }
+            else
+            {
+                const double f = double(used)/double(blockParcels_);
+                ++st.hist[f <= 0.25 ? 1 : (f <= 0.5 ? 2 : (f <= 0.75 ? 3 : 4))];
+            }
+        }
+    }
+
+    void measure(dsmcArenaStats& st) const
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<BlockRef> sorted;
+        std::vector<label> freeCount;
+        scan(sorted, freeCount, nullptr);
+        fillStats(sorted, freeCount, st);
+        st.freeSlotsAfter = st.freeSlots;
+        st.trimmedBlocks = 0;
+        st.wall =
+            std::chrono::duration<double>
+            (
+                std::chrono::steady_clock::now() - t0
+            ).count();
+    }
+
+    // Return completely free mmap'd blocks, keeping at least
+    // retainFraction*inUse free slots, then rebuild the free list in
+    // ascending address order.  Stats are those BEFORE the trim, plus
+    // trimmedBlocks/freeSlotsAfter.
+    void trim(const double retainFraction, dsmcArenaStats& st)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<BlockRef> sorted;
+        std::vector<label> freeCount;
+        std::vector<unsigned char> freeMap;
+        scan(sorted, freeCount, &freeMap);
+        fillStats(sorted, freeCount, st);
+
+        const long long retain =
+            (long long)std::ceil(retainFraction*double(inUse_));
+        long long canRemove =
+            (st.freeSlots > retain)
+          ? (st.freeSlots - retain)/blockParcels_
+          : 0;
+
+        const size_t nB = sorted.size();
+        std::vector<unsigned char> removed(nB, 0);
+        long long nRemoved = 0;
+        for (size_t q = nB; q-- > 0 && nRemoved < canRemove; )
+        {
+            if
+            (
+                freeCount[q] == blockParcels_
+             && blockMapped_[sorted[q].idx]
+            )
+            {
+                removed[q] = 1;
+                ++nRemoved;
+            }
+        }
+
+        if (nRemoved > 0)
+        {
+            std::vector<unsigned char> dropIdx(nB, 0);
+            for (size_t q = 0; q < nB; ++q)
+            {
+                if (removed[q])
+                {
+                    dropIdx[size_t(sorted[q].idx)] = 1;
+                    munmap
+                    (
+                        sorted[q].base, slotSize_*size_t(blockParcels_)
+                    );
+                }
+            }
+
+            DynamicList<void*> newBlocks;
+            DynamicList<char> newMapped;
+            newBlocks.setCapacity(blocks_.size());
+            newMapped.setCapacity(blocks_.size());
+            forAll(blocks_, i)
+            {
+                if (!dropIdx[size_t(i)])
+                {
+                    newBlocks.append(blocks_[i]);
+                    newMapped.append(blockMapped_[i]);
+                }
+            }
+            blocks_.transfer(newBlocks);
+            blockMapped_.transfer(newMapped);
+        }
+
+        // Ascending-address free list over the surviving blocks
+        freeList_ = nullptr;
+        long long nFree = 0;
+        for (size_t q = nB; q-- > 0; )
+        {
+            if (removed[q])
+            {
+                continue;
+            }
+            char* base = sorted[q].base;
+            for (label i = blockParcels_ - 1; i >= 0; --i)
+            {
+                if (freeMap[q*size_t(blockParcels_) + size_t(i)])
+                {
+                    FreeSlot* s =
+                        reinterpret_cast<FreeSlot*>(base + size_t(i)*slotSize_);
+                    s->next_ = freeList_;
+                    freeList_ = s;
+                    ++nFree;
+                }
+            }
+        }
+
+        st.trimmedBlocks = nRemoved;
+        st.freeSlotsAfter = nFree;
+        st.wall =
+            std::chrono::duration<double>
+            (
+                std::chrono::steady_clock::now() - t0
+            ).count();
+    }
+
+    // memory_opt.md 22.3 F: choose the blocks to empty.  Only mmap'd blocks
+    // can be returned.  The blocks with the fewest slots in use come first;
+    // at most canRemove = floor((free - retain)/slotsPerBlock) blocks are
+    // taken, which (a) leaves at least `retain` free slots after the
+    // return and (b) guarantees that the other blocks hold enough free
+    // slots for every parcel that has to move (free >= slotsPerBlock*n).
+    void compactPlan
+    (
+        const double retainFraction,
+        dsmcArenaCompactPlan& plan
+    ) const
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<BlockRef> sorted;
+        std::vector<label> freeCount;
+        scan(sorted, freeCount, nullptr);
+        dsmcArenaStats st;
+        fillStats(sorted, freeCount, st);
+
+        plan.blocksBefore = st.blocks;
+        plan.mmapBlocks = st.mmapBlocks;
+        plan.freeSlotsBefore = st.freeSlots;
+        plan.inUse = inUse_;
+        plan.retainSlots =
+            (long long)std::ceil(retainFraction*double(inUse_));
+        plan.canRemove =
+            (st.freeSlots > plan.retainSlots)
+          ? (st.freeSlots - plan.retainSlots)/blockParcels_
+          : 0;
+        plan.blockBytes = std::uintptr_t(slotSize_)*std::uintptr_t(blockParcels_);
+        plan.slotSize = slotSize_;
+        plan.blockParcels = blockParcels_;
+
+        std::vector<size_t> cand;
+        for (size_t p = 0; p < sorted.size(); ++p)
+        {
+            if (blockMapped_[sorted[p].idx])
+            {
+                cand.push_back(p);
+            }
+        }
+        std::stable_sort
+        (
+            cand.begin(), cand.end(),
+            [&](size_t x, size_t y)
+            {
+                return freeCount[x] > freeCount[y];     // fewest in use first
+            }
+        );
+
+        const size_t nSel =
+            size_t(std::min<long long>(plan.canRemove, (long long)cand.size()));
+        plan.evacBase.clear();
+        plan.evacBlocks = 0;
+        plan.evacFullyFree = 0;
+        plan.expectedParcels = 0;
+        for (size_t k = 0; k < nSel; ++k)
+        {
+            const size_t p = cand[k];
+            plan.evacBase.push_back
+            (
+                reinterpret_cast<std::uintptr_t>(sorted[p].base)
+            );
+            ++plan.evacBlocks;
+            if (freeCount[p] == blockParcels_)
+            {
+                ++plan.evacFullyFree;
+            }
+            plan.expectedParcels += blockParcels_ - freeCount[p];
+        }
+        std::sort(plan.evacBase.begin(), plan.evacBase.end());
+        plan.wallPlan =
+            std::chrono::duration<double>
+            (
+                std::chrono::steady_clock::now() - t0
+            ).count();
+    }
+
+    // Rebuild the free list over the blocks that are NOT being emptied
+    // (ascending addresses) and take nTargets slots from it.  Returns
+    // false, leaving the arena untouched, if those blocks do not hold
+    // nTargets free slots.
+    bool compactCommit
+    (
+        const dsmcArenaCompactPlan& plan,
+        const long long nTargets,
+        void** targets
+    )
+    {
+        std::vector<BlockRef> sorted;
+        std::vector<label> freeCount;
+        std::vector<unsigned char> freeMap;
+        scan(sorted, freeCount, &freeMap);
+
+        const size_t nB = sorted.size();
+        std::vector<unsigned char> isE(nB, 0);
+        long long freeOutside = 0;
+        for (size_t q = 0; q < nB; ++q)
+        {
+            isE[q] =
+                std::binary_search
+                (
+                    plan.evacBase.begin(), plan.evacBase.end(),
+                    reinterpret_cast<std::uintptr_t>(sorted[q].base)
+                ) ? 1 : 0;
+            if (!isE[q])
+            {
+                freeOutside += freeCount[q];
+            }
+        }
+        if (freeOutside < nTargets)
+        {
+            return false;
+        }
+
+        freeList_ = nullptr;
+        parked_.clear();
+        for (size_t q = nB; q-- > 0; )
+        {
+            char* base = sorted[q].base;
+            for (label i = blockParcels_ - 1; i >= 0; --i)
+            {
+                if (freeMap[q*size_t(blockParcels_) + size_t(i)])
+                {
+                    FreeSlot* s =
+                        reinterpret_cast<FreeSlot*>(base + size_t(i)*slotSize_);
+                    if (isE[q])
+                    {
+                        parked_.push_back(s);
+                    }
+                    else
+                    {
+                        s->next_ = freeList_;
+                        freeList_ = s;
+                    }
+                }
+            }
+        }
+
+        for (long long i = 0; i < nTargets; ++i)
+        {
+            targets[i] = allocate();
+        }
+        return true;
+    }
+
+    // Give the old slots back and put the parked free slots of the emptied
+    // blocks on the free list again.  Their blocks are then completely free.
+    void compactRelease(void* const* oldSlots, const long long n)
+    {
+        for (long long i = 0; i < n; ++i)
+        {
+            deallocate(oldSlots[i]);
+        }
+        for (size_t i = 0; i < parked_.size(); ++i)
+        {
+            parked_[i]->next_ = freeList_;
+            freeList_ = parked_[i];
+        }
+        parked_.clear();
+        parked_.shrink_to_fit();
+    }
+
+    // ------------------------------------------------------------------
+    // mem22o: fast compaction.  State kept between PlanFast / Assign /
+    // Finish (serial point, no thread allocates in between).
+    // ------------------------------------------------------------------
+    std::vector<BlockRef> cSorted_;            // blocks by address
+    std::vector<std::uintptr_t> cBases_;       // their base addresses
+    std::vector<unsigned char> cUsed_;         // one flag per slot (sorted order)
+    std::vector<label> cFree_;                 // free slots per block
+    std::vector<label> cTake_;                 // targets taken per block
+    std::vector<unsigned char> cIsE_;          // block is emptied
+
+    void compactClear()
+    {
+        std::vector<BlockRef>().swap(cSorted_);
+        std::vector<std::uintptr_t>().swap(cBases_);
+        std::vector<unsigned char>().swap(cUsed_);
+        std::vector<label>().swap(cFree_);
+        std::vector<label>().swap(cTake_);
+        std::vector<unsigned char>().swap(cIsE_);
+    }
+
+    bool compactPlanFast
+    (
+        const double retainFraction,
+        dsmcArenaCompactPlan& plan,
+        const void* const* ptrs,
+        const long long n,
+        const long long vmaNow,
+        const long long vmaLimit,
+        const bool verifyFreeList,
+        const char*& why
+    )
+    {
+        const dsmcParcelSpan one = {const_cast<void* const*>(ptrs), n};
+        return compactPlanFastSpans
+        (
+            retainFraction, 0, 0, plan, &one, 1,
+            vmaNow, vmaLimit, verifyFreeList, why
+        );
+    }
+
+    // batchcompact 27.7: the plan from several pointer arrays (a single
+    // array, retainExtraSlots 0 and maxEvacParcels 0 is the former plan)
+    bool compactPlanFastSpans
+    (
+        const double retainFraction,
+        const long long retainExtraSlots,
+        const long long maxEvacParcels,
+        dsmcArenaCompactPlan& plan,
+        const dsmcParcelSpan* spans,
+        const int nSpans,
+        const long long vmaNow,
+        const long long vmaLimit,
+        const bool verifyFreeList,
+        const char*& why
+    )
+    {
+        long long n = 0;
+        for (int sp = 0; sp < nSpans; ++sp)
+        {
+            n += spans[sp].n;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        compactClear();
+        why = "";
+        const label nB = blocks_.size();
+        const size_t bp = size_t(blockParcels_);
+        const std::uintptr_t blockBytes =
+            std::uintptr_t(slotSize_)*std::uintptr_t(blockParcels_);
+
+        plan.blocksBefore = nB;
+        plan.inUse = inUse_;
+        plan.blockBytes = blockBytes;
+        plan.slotSize = slotSize_;
+        plan.blockParcels = blockParcels_;
+        plan.evacBase.clear();
+        plan.evacBlocks = plan.evacFullyFree = plan.expectedParcels = 0;
+        plan.vmaNow = vmaNow;
+        plan.vmaLimit = vmaLimit;
+        plan.vmaEstDelta = 0;
+        plan.vmaDroppedBlocks = plan.vmaDroppedSegments = 0;
+        long long nMapped = 0;
+        forAll(blockMapped_, i)
+        {
+            nMapped += blockMapped_[i] ? 1 : 0;
+        }
+        plan.mmapBlocks = nMapped;
+
+        if (nB == 0)
+        {
+            why = "arena has no blocks";
+            return false;
+        }
+        if (static_cast<long long>(inUse_) != n)
+        {
+            why = "arena in-use slots != parcels in the cloud";
+            return false;
+        }
+
+        // free slots / retain / canRemove from the counters alone: ranks
+        // without a compaction need return here without touching a slot
+        const long long freeTotal = static_cast<long long>(nB)*blockParcels_ - inUse_;
+        plan.freeSlotsBefore = freeTotal;
+        plan.retainSlots =
+            (long long)std::ceil(retainFraction*double(inUse_))
+          + retainExtraSlots;
+        plan.canRemove =
+            (freeTotal > plan.retainSlots)
+          ? (freeTotal - plan.retainSlots)/blockParcels_
+          : 0;
+        if (plan.canRemove == 0 || nMapped == 0)
+        {
+            plan.wallPlan =
+                std::chrono::duration<double>
+                (
+                    std::chrono::steady_clock::now() - t0
+                ).count();
+            return true;
+        }
+
+        cSorted_.resize(nB);
+        for (label i = 0; i < nB; ++i)
+        {
+            cSorted_[i].base = reinterpret_cast<char*>(blocks_[i]);
+            cSorted_[i].idx = i;
+        }
+        std::sort
+        (
+            cSorted_.begin(), cSorted_.end(),
+            [](const BlockRef& a, const BlockRef& b){ return a.base < b.base; }
+        );
+        cBases_.resize(nB);
+        for (label i = 0; i < nB; ++i)
+        {
+            cBases_[i] = reinterpret_cast<std::uintptr_t>(cSorted_[i].base);
+        }
+
+        // used-slot map from the parcel pointers (parallel)
+        cUsed_.assign(size_t(nB)*bp, 0);
+        std::vector<label> usedCnt(nB, 0);
+        long long bad = 0;
+        #pragma omp parallel reduction(+:bad)
+        {
+            std::vector<label> loc(nB, 0);
+            for (int sp = 0; sp < nSpans; ++sp)
+            {
+            const void* const* ptrs = spans[sp].data;
+            const long long ns = spans[sp].n;
+            #pragma omp for schedule(static) nowait
+            for (long long i = 0; i < ns; ++i)
+            {
+                const std::uintptr_t a =
+                    reinterpret_cast<std::uintptr_t>(ptrs[i]);
+                auto it =
+                    std::upper_bound(cBases_.begin(), cBases_.end(), a);
+                if (it == cBases_.begin())
+                {
+                    ++bad;
+                    continue;
+                }
+                --it;
+                const std::uintptr_t off = a - *it;
+                if (off >= blockBytes || off % slotSize_)
+                {
+                    ++bad;
+                    continue;
+                }
+                const size_t pos = size_t(it - cBases_.begin());
+                unsigned char& u = cUsed_[pos*bp + size_t(off/slotSize_)];
+                if (u)
+                {
+                    ++bad;      // the same slot twice
+                    continue;
+                }
+                u = 1;
+                ++loc[pos];
+            }
+            }
+            #pragma omp critical(dsmcCompactPlanFast)
+            {
+                for (label p = 0; p < nB; ++p)
+                {
+                    usedCnt[p] += loc[p];
+                }
+            }
+        }
+        if (bad)
+        {
+            why = "parcel pointer outside the arena blocks or duplicated";
+            compactClear();
+            return false;
+        }
+
+        if (verifyFreeList)
+        {
+            // independent check of the derived map: every slot on the free
+            // list is unused and the list length is the complement
+            long long len = 0, wrong = 0;
+            for (FreeSlot* s = freeList_; s; s = s->next_)
+            {
+                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(s);
+                auto it =
+                    std::upper_bound(cBases_.begin(), cBases_.end(), a);
+                if (it == cBases_.begin()) { ++wrong; ++len; continue; }
+                --it;
+                const std::uintptr_t off = a - *it;
+                if
+                (
+                    off >= blockBytes || off % slotSize_
+                 || cUsed_[size_t(it - cBases_.begin())*bp
+                           + size_t(off/slotSize_)]
+                )
+                {
+                    ++wrong;
+                }
+                ++len;
+            }
+            if (wrong || len != freeTotal)
+            {
+                why = "free list does not match the complement of the "
+                      "parcel slots";
+                compactClear();
+                return false;
+            }
+        }
+
+        cFree_.resize(nB);
+        for (label p = 0; p < nB; ++p)
+        {
+            cFree_[p] = blockParcels_ - usedCnt[p];
+        }
+
+        // select: mapped blocks, 5%-occupancy buckets ascending, address
+        // order inside a bucket (adjacent blocks are preferred, they split
+        // fewer mappings when returned)
+        std::vector<label> cand;
+        for (label p = 0; p < nB; ++p)
+        {
+            if (blockMapped_[cSorted_[p].idx])
+            {
+                cand.push_back(p);
+            }
+        }
+        auto bucket = [&](label p){ return (usedCnt[p]*20)/blockParcels_; };
+        std::stable_sort
+        (
+            cand.begin(), cand.end(),
+            [&](label x, label y){ return bucket(x) < bucket(y); }
+        );
+        size_t nSel =
+            size_t(std::min<long long>(plan.canRemove, (long long)cand.size()));
+        if (maxEvacParcels > 0)
+        {
+            // bound the copy work: the sparsest blocks first, stop before
+            // the parcels held by the selected blocks exceed the limit
+            long long held = 0;
+            size_t k = 0;
+            while (k < nSel && held + usedCnt[cand[k]] <= maxEvacParcels)
+            {
+                held += usedCnt[cand[k]];
+                ++k;
+            }
+            nSel = k;
+        }
+        cIsE_.assign(size_t(nB), 0);
+        for (size_t k = 0; k < nSel; ++k)
+        {
+            cIsE_[size_t(cand[k])] = 1;
+        }
+
+        // VMA protection: returning a block in the middle of a run of
+        // address-adjacent blocks splits one mapping into two, at the end of
+        // a run it changes nothing, a whole isolated block removes one.
+        {
+            auto adj = [&](label p)    // block p is address-adjacent to p+1
+            {
+                return p + 1 < nB && cBases_[p + 1] == cBases_[p] + blockBytes;
+            };
+            struct Seg { label s, e; int delta; };
+            std::vector<Seg> segs;
+            long long est = 0;
+            for (label p = 0; p < nB; )
+            {
+                if (!cIsE_[p]) { ++p; continue; }
+                label e = p;
+                while (e + 1 < nB && cIsE_[e + 1] && adj(e)) ++e;
+                const bool leftN = (p > 0 && adj(p - 1));
+                const bool rightN = adj(e);
+                const int d = (leftN && rightN) ? 1 : ((leftN || rightN) ? 0 : -1);
+                segs.push_back({p, e, d});
+                est += d;
+                p = e + 1;
+            }
+            plan.vmaEstDelta = est;
+            if (vmaLimit > 0 && vmaNow + est > vmaLimit)
+            {
+                std::vector<size_t> splitters;
+                for (size_t i = 0; i < segs.size(); ++i)
+                {
+                    if (segs[i].delta > 0) splitters.push_back(i);
+                }
+                std::stable_sort
+                (
+                    splitters.begin(), splitters.end(),
+                    [&](size_t x, size_t y)
+                    {
+                        return (segs[x].e - segs[x].s) < (segs[y].e - segs[y].s);
+                    }
+                );
+                for (size_t k = 0; k < splitters.size() && vmaNow + est > vmaLimit; ++k)
+                {
+                    const Seg& g = segs[splitters[k]];
+                    for (label q = g.s; q <= g.e; ++q)
+                    {
+                        cIsE_[q] = 0;
+                        ++plan.vmaDroppedBlocks;
+                    }
+                    ++plan.vmaDroppedSegments;
+                    est -= g.delta;
+                }
+                plan.vmaEstDelta = est;
+            }
+        }
+
+        for (label p = 0; p < nB; ++p)
+        {
+            if (cIsE_[p])
+            {
+                plan.evacBase.push_back(cBases_[p]);
+                ++plan.evacBlocks;
+                if (usedCnt[p] == 0)
+                {
+                    ++plan.evacFullyFree;
+                }
+                plan.expectedParcels += usedCnt[p];
+            }
+        }
+        plan.wallPlan =
+            std::chrono::duration<double>
+            (
+                std::chrono::steady_clock::now() - t0
+            ).count();
+        return true;
+    }
+
+    // Ascending free slots of the blocks that are not emptied become the
+    // targets; cUsed_ is updated so that Finish sees them as in use.
+    bool compactAssign
+    (
+        const dsmcArenaCompactPlan& plan,
+        const long long n,
+        void** targets
+    )
+    {
+        (void)plan;
+        const label nB = cSorted_.size();
+        if (nB == 0 || cIsE_.size() != size_t(nB))
+        {
+            return false;
+        }
+        const size_t bp = size_t(blockParcels_);
+        std::vector<long long> off(size_t(nB) + 1, 0);
+        for (label p = 0; p < nB; ++p)
+        {
+            off[size_t(p) + 1] = off[size_t(p)] + (cIsE_[p] ? 0 : cFree_[p]);
+        }
+        if (off[size_t(nB)] < n)
+        {
+            return false;
+        }
+        cTake_.assign(size_t(nB), 0);
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (label p = 0; p < nB; ++p)
+        {
+            if (cIsE_[p] || off[size_t(p)] >= n)
+            {
+                continue;
+            }
+            const long long take = std::min<long long>(cFree_[p], n - off[size_t(p)]);
+            cTake_[p] = label(take);
+            long long k = 0;
+            char* base = cSorted_[p].base;
+            for (size_t s = 0; s < bp && k < take; ++s)
+            {
+                unsigned char& u = cUsed_[size_t(p)*bp + s];
+                if (!u)
+                {
+                    u = 1;
+                    targets[off[size_t(p)] + k] = base + s*slotSize_;
+                    ++k;
+                }
+            }
+        }
+        return true;
+    }
+
+    // New free list from the slot map, unmap the emptied blocks.  inUse_ is
+    // unchanged (the parcels were copied, not added).
+    bool compactFinish
+    (
+        const dsmcArenaCompactPlan& plan,
+        const long long nMoved,
+        dsmcArenaStats& st,
+        const bool verify
+    )
+    {
+        (void)nMoved;
+        const auto t0 = std::chrono::steady_clock::now();
+        const label nB = cSorted_.size();
+        const size_t bp = size_t(blockParcels_);
+        std::vector<FreeSlot*> head(size_t(nB), nullptr), tail(size_t(nB), nullptr);
+        std::vector<label> cnt(size_t(nB), 0);
+
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (label p = 0; p < nB; ++p)
+        {
+            if (cIsE_[p])
+            {
+                continue;
+            }
+            char* base = cSorted_[p].base;
+            FreeSlot* h = nullptr;
+            FreeSlot* t = nullptr;
+            label c = 0;
+            for (size_t s = 0; s < bp; ++s)
+            {
+                if (!cUsed_[size_t(p)*bp + s])
+                {
+                    FreeSlot* f = reinterpret_cast<FreeSlot*>(base + s*slotSize_);
+                    f->next_ = nullptr;
+                    if (t) t->next_ = f; else h = f;
+                    t = f;
+                    ++c;
+                }
+            }
+            head[size_t(p)] = h;
+            tail[size_t(p)] = t;
+            cnt[size_t(p)] = c;
+        }
+        freeList_ = nullptr;
+        FreeSlot* lastTail = nullptr;
+        long long nFree = 0;
+        for (label p = 0; p < nB; ++p)
+        {
+            if (cIsE_[p] || !cnt[size_t(p)])
+            {
+                continue;
+            }
+            if (lastTail) lastTail->next_ = head[size_t(p)]; else freeList_ = head[size_t(p)];
+            lastTail = tail[size_t(p)];
+            nFree += cnt[size_t(p)];
+        }
+
+        bool ok = true;
+        if (verify)
+        {
+            long long len = 0, wrong = 0;
+            for (FreeSlot* f = freeList_; f; f = f->next_)
+            {
+                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(f);
+                auto it = std::upper_bound(cBases_.begin(), cBases_.end(), a);
+                if (it == cBases_.begin()) { ++wrong; ++len; continue; }
+                --it;
+                const size_t pos = size_t(it - cBases_.begin());
+                const std::uintptr_t off = a - *it;
+                if (cIsE_[pos] || off >= plan.blockBytes || off % slotSize_ || cUsed_[pos*bp + size_t(off/slotSize_)])
+                {
+                    ++wrong;
+                }
+                ++len;
+            }
+            ok = (wrong == 0 && len == nFree);
+        }
+
+        // unmap, drop from the block tables
+        long long nRemoved = 0;
+        std::vector<unsigned char> dropIdx(size_t(blocks_.size()), 0);
+        for (label p = 0; p < nB; ++p)
+        {
+            if (cIsE_[p])
+            {
+                munmap(cSorted_[p].base, size_t(plan.blockBytes));
+                dropIdx[size_t(cSorted_[p].idx)] = 1;
+                ++nRemoved;
+            }
+        }
+        if (nRemoved > 0)
+        {
+            DynamicList<void*> newBlocks;
+            DynamicList<char> newMapped;
+            newBlocks.setCapacity(blocks_.size());
+            newMapped.setCapacity(blocks_.size());
+            forAll(blocks_, i)
+            {
+                if (!dropIdx[size_t(i)])
+                {
+                    newBlocks.append(blocks_[i]);
+                    newMapped.append(blockMapped_[i]);
+                }
+            }
+            blocks_.transfer(newBlocks);
+            blockMapped_.transfer(newMapped);
+        }
+
+        st.blocks = nB;
+        st.trimmedBlocks = nRemoved;
+        st.freeSlotsAfter = nFree;
+        st.inUse = inUse_;
+        st.freeSlots = plan.freeSlotsBefore;
+        st.wall =
+            std::chrono::duration<double>
+            (
+                std::chrono::steady_clock::now() - t0
+            ).count();
+        compactClear();
+        return ok;
     }
 
     void* allocate()
@@ -196,6 +1291,17 @@ public:
     // arena lock, so the values are consistent).
     label blockAllocs() const { return blockAllocs_; }
     label inUse() const { return inUse_; }
+
+    // batchcompact 27.7: free-slot count from the counters (no walk of the
+    // free list; the thread magazines count as in use)
+    long long slotCapacity() const
+    {
+        return static_cast<long long>(blocks_.size())*blockParcels_;
+    }
+    long long freeSlotsApprox() const
+    {
+        return slotCapacity() - static_cast<long long>(inUse_);
+    }
 
     // M6-ratchet fix: a single global arena.  Per-thread arenas ratchet
     // when parcels are created and destroyed on different threads
@@ -355,6 +1461,43 @@ inline void controlPatchBoundaryThreadSafe
 
 Foam::label Foam::dsmcParcel::TrackedParcel::nDELETED = 0;
 
+
+// A1 parcel slimming: tracked_ is a pointer that is null for every untracked
+// parcel.  The const accessor returns this object instead (built on first
+// use, so no static-initialisation-order dependence on vector::zero).
+const Foam::dsmcParcel::TrackedParcel& Foam::dsmcParcel::defaultTracked()
+{
+    static const TrackedParcel noTracked;
+    return noTracked;
+}
+
+
+void Foam::dsmcParcel::trackedNullFatal
+(
+    const char* callerFile,
+    const int callerLine
+) const
+{
+    FatalErrorInFunction
+        << "non-const dsmcParcel::tracked() called on a parcel that has no "
+        << "TrackedParcel object (tracked_ == nullptr; the parcel is not "
+        << "tracked). There is deliberately no implicit allocation: check "
+        << "isTracked() or call setTracked(...) first, or use the const "
+        << "accessor for read-only access. Called from "
+        << (callerFile ? callerFile : "?") << ':' << callerLine << nl
+        << "    parcel position " << position() << " cell " << cell()
+        << " typeId " << typeId()
+        << abort(FatalError);
+}
+
+void Foam::dsmcParcel::vibLevelFatal(const char* what, const label value)
+{
+    FatalErrorInFunction
+        << "dsmcParcel vibrational levels: " << what << " (" << value
+        << ")"
+        << abort(FatalError);
+}
+
 const Foam::label Foam::dsmcParcel::trackingData::offloadNBuckets = 12;
 
 
@@ -478,7 +1621,7 @@ bool Foam::dsmcParcel::move
             // tracked as if they had passed the boundary face on which they
             // have been inserted in the time step in which they are inserted.
             stepFraction() = moveSample01(cloud, td);
-            newParcel() = -1;
+            setNewParcel(-1);
         }
 
         //scalar tEnd = (1.0 - stepFraction())*trackTime; // OLD FORMULATION
@@ -815,7 +1958,7 @@ namespace
 
 //- Version of the explicit non-flat migration record.  A reader rejects
 //  any other version: records from a different layout must not be mixed.
-const Foam::label dsmcTransferRecordVersion = 1;
+const Foam::label dsmcTransferRecordVersion = 2;
 
 //- Trailing marker of a complete record (truncation/misalignment check).
 const Foam::label dsmcTransferRecordEnd = 0x5A17C0DE;
@@ -868,6 +2011,7 @@ struct DsmcTransferRecordFixed
     Foam::scalar distanceTravelled[3];
     Foam::scalar msd[3];
 
+    Foam::label hasTracker, hasWall, nWallVectors;
     Foam::label nWallPoints;
     Foam::label nVibModes;
 };
@@ -903,21 +2047,25 @@ void Foam::dsmcParcel::writeBinaryFast(Ostream& os) const
     r.U[0] = U_.x();
     r.U[1] = U_.y();
     r.U[2] = U_.z();
-    r.RWF = RWF_;
+    r.RWF = RWF();
     r.ERot = ERot_;
-    r.ELevel = ELevel_;
-    r.typeId = typeId_;
-    r.newParcel = newParcel_;
-    r.classification = classification_;
+    r.ELevel = ELevel();
+    r.typeId = typeId();
+    r.newParcel = newParcel();
+    r.classification = classification();
 
-    r.tracked = tracked_.tracked() ? 1 : 0;
-    r.inPatchId = tracked_.inPatchId();
-    r.storePositions = tracked_.storePositions() ? 1 : 0;
-    r.t0 = tracked_.initialTime();
-    const vector& tIP = tracked_.initialPosition();
-    const vector& tCP = tracked_.currentPosition();
-    const vector& tDT = tracked_.distanceTravelledVector();
-    const vector& tMSD = tracked_.meanSquaredDisplacementVector();
+    // A1: a parcel without a TrackedParcel writes the state of a
+    // default-constructed one (const tracked() returns it), i.e. exactly the
+    // bytes the embedded default object produced before
+    const TrackedParcel& trk = tracked();
+    r.tracked = trk.tracked() ? 1 : 0;
+    r.inPatchId = trk.inPatchId();
+    r.storePositions = trk.storePositions() ? 1 : 0;
+    r.t0 = trk.initialTime();
+    const vector& tIP = trk.initialPosition();
+    const vector& tCP = trk.currentPosition();
+    const vector& tDT = trk.distanceTravelledVector();
+    const vector& tMSD = trk.meanSquaredDisplacementVector();
     r.initialPosition[0] = tIP.x();
     r.initialPosition[1] = tIP.y();
     r.initialPosition[2] = tIP.z();
@@ -931,15 +2079,18 @@ void Foam::dsmcParcel::writeBinaryFast(Ostream& os) const
     r.msd[1] = tMSD.y();
     r.msd[2] = tMSD.z();
 
-    r.nWallPoints = stuck_ ? stuck_->wallTemperature().size() : 0;
-    r.nVibModes = vibLevel_.size();
+    r.nWallPoints = isStuck() ? stuck().wallTemperature().size() : 0;
+    r.nVibModes = nVibLevels();
+    r.hasTracker = hasTracked();
+    r.hasWall = isStuck();
+    r.nWallVectors = isStuck() ? stuck().wallVectors().size() : 0;
 
     dsmcWriteRaw(os, r);
 
-    if (r.nWallPoints > 0)
+    if (r.hasWall)
     {
-        const scalarField& wT = stuck_->wallTemperature();
-        const vectorField& wV = stuck_->wallVectors();
+        const scalarField& wT = stuck().wallTemperature();
+        const vectorField& wV = stuck().wallVectors();
         os.write
         (
             reinterpret_cast<const char*>(wT.cdata()),
@@ -956,7 +2107,7 @@ void Foam::dsmcParcel::writeBinaryFast(Ostream& os) const
     {
         os.write
         (
-            reinterpret_cast<const char*>(vibLevel_.cdata()),
+            reinterpret_cast<const char*>(decodedVibLevels().cdata()),
             std::streamsize(r.nVibModes*sizeof(label))
         );
     }
@@ -974,7 +2125,10 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
     Istream& is
 )
 {
-    DsmcTransferRecordFixed r;
+    auto& buffer = *dynamic_cast<ISstream&>(is).stdStream().rdbuf();
+    if (buffer.in_avail() < std::streamsize(sizeof(DsmcTransferRecordFixed)+2))
+        FatalErrorInFunction << "Truncated extended parcel header" << abort(FatalError);
+    DsmcTransferRecordFixed r{};
     dsmcReadRaw(is, r);
 
     if (r.version != dsmcTransferRecordVersion)
@@ -988,9 +2142,9 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
     if
     (
         r.nWallPoints < 0
-     || r.nWallPoints > 1024
+     || r.tracked < 0 || r.tracked > 1 || r.storePositions < 0 || r.storePositions > 1
      || r.nVibModes < 0
-     || r.nVibModes > label(maxVibModes)
+     || r.nWallVectors < 0 || (r.hasWall & ~1) || (r.hasTracker & ~1)
     )
     {
         FatalErrorInFunction
@@ -999,12 +2153,19 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
             << abort(FatalError);
     }
 
+    const uint64_t variableBytes = uint64_t(r.nWallPoints)*sizeof(scalar)
+        + uint64_t(r.nWallVectors)*sizeof(vector) + uint64_t(r.nVibModes)*sizeof(label);
+    if ((!r.hasWall && (r.nWallPoints || r.nWallVectors))
+        || variableBytes + sizeof(label) + 2 + (r.hasWall ? 4 : 0) + (r.nVibModes ? 2 : 0)
+            != uint64_t(buffer.in_avail()))
+        FatalErrorInFunction << "Truncated extended parcel payload" << abort(FatalError);
+
     scalarField wallT;
     vectorField wallV;
-    if (r.nWallPoints > 0)
+    if (r.hasWall)
     {
         wallT.setSize(r.nWallPoints);
-        wallV.setSize(r.nWallPoints);
+        wallV.setSize(r.nWallVectors);
         is.read
         (
             reinterpret_cast<char*>(wallT.data()),
@@ -1013,7 +2174,7 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
         is.read
         (
             reinterpret_cast<char*>(wallV.data()),
-            std::streamsize(r.nWallPoints*sizeof(vector))
+            std::streamsize(r.nWallVectors*sizeof(vector))
         );
     }
 
@@ -1029,7 +2190,7 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
 
     label endMarker = 0;
     dsmcReadRaw(is, endMarker);
-    if (endMarker != dsmcTransferRecordEnd)
+    if (endMarker != dsmcTransferRecordEnd || !is.good() || buffer.in_avail())
     {
         FatalErrorInFunction
             << "Truncated or misaligned non-flat parcel record: end marker "
@@ -1059,7 +2220,11 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
     p->origProc() = r.origProc;
     p->origId() = r.origId;
 
-    p->tracked_.setMigrationState
+    // A1: the tracer state is restored into a temporary; a TrackedParcel
+    // object is allocated only if the record carries something other than
+    // the default state (every untracked parcel does not)
+    TrackedParcel trk;
+    trk.setMigrationState
     (
         r.tracked != 0,
         r.inPatchId,
@@ -1081,10 +2246,15 @@ Foam::dsmcParcel* Foam::dsmcParcel::readTransferRecord
         ),
         vector(r.msd[0], r.msd[1], r.msd[2])
     );
-
-    if (r.nWallPoints > 0)
+    if (r.hasTracker)
     {
-        p->stuck_ = new StuckParcel(wallT, wallV);
+        p->ensureCold().tracked.reset(new TrackedParcel(trk));
+        p->cold_->updateExtended();
+    }
+
+    if (r.hasWall)
+    {
+        p->setStuck(wallT, wallV);
     }
 
     return p;
@@ -1106,17 +2276,17 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
             << "or extend the transfer schema."
             << abort(FatalError);
     }
-    if (tracked().tracked())
+    if (hasTracked())
     {
         FatalErrorInFunction
             << "Cannot transfer a tracked parcel: the TrackedParcel tracer "
             << "state is not part of TransferData."
             << abort(FatalError);
     }
-    if (vibLevel_.size() > label(maxVibModes))
+    if (nVibLevels() > label(maxVibModes))
     {
         FatalErrorInFunction
-            << "Cannot transfer a parcel with " << vibLevel_.size()
+            << "Cannot transfer a parcel with " << nVibLevels()
             << " vibrational modes (TransferData capacity "
             << int(maxVibModes) << "): silent truncation is not allowed."
             << abort(FatalError);
@@ -1132,17 +2302,17 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
     td.U[0] = U_.x();
     td.U[1] = U_.y();
     td.U[2] = U_.z();
-    td.RWF = RWF_;
+    td.RWF = RWF();
     td.ERot = ERot_;
-    td.ELevel = ELevel_;
-    td.typeId = typeId_;
-    td.newParcel = newParcel_;
-    td.classification = classification_;
+    td.ELevel = ELevel();
+    td.typeId = typeId();
+    td.newParcel = newParcel();
+    td.classification = classification();
 
-    td.nVibModes = vibLevel_.size();
+    td.nVibModes = nVibLevels();
     for (label i = 0; i < td.nVibModes; ++i)
     {
-        td.vibLevel[i] = vibLevel_[i];
+        td.vibLevel[i] = vibLevel()[i];
     }
     for (label i = td.nVibModes; i < maxVibModes; ++i)
     {
@@ -1155,9 +2325,12 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
     // the base particle (origProc_/origId_) are not part of TransferData
     // and are re-assigned on insertion; that limitation is explicitly
     // recorded in the state contract.
-    if (dsmcVerifyTransferOn_ && dsmcVerifyTransferCount_ < dsmcVerifyTransferLimit_)
+    label ticket = dsmcVerifyTransferCount_.load();
+    while (dsmcVerifyTransferOn_ && ticket < dsmcVerifyTransferLimit_
+        && !dsmcVerifyTransferCount_.compare_exchange_weak(ticket, ticket + 1)) {}
+    if (dsmcVerifyTransferOn_ && ticket < dsmcVerifyTransferLimit_)
     {
-        ++dsmcVerifyTransferCount_;
+
 
         dsmcParcel* back = dsmcParcel::unpackTransfer(mesh(), td);
 
@@ -1175,7 +2348,7 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
                 << "H6 flat transfer round-trip mismatch: " << nDiff
                 << " field(s) differ, first " << (firstName ? firstName : "?")
                 << " unpacked " << firstA << " != packed " << firstB
-                << " (cell " << cell() << " type " << typeId_ << ")"
+                << " (cell " << cell() << " type " << typeId() << ")"
                 << abort(FatalError);
         }
     }
@@ -1243,18 +2416,18 @@ Foam::label Foam::dsmcParcel::compareTransferFields
     cmp("U.x", a.U_.x(), b.U_.x());
     cmp("U.y", a.U_.y(), b.U_.y());
     cmp("U.z", a.U_.z(), b.U_.z());
-    cmp("RWF", a.RWF_, b.RWF_);
+    cmp("RWF", a.RWF(), b.RWF());
     cmp("ERot", a.ERot_, b.ERot_);
-    cmp("ELevel", scalar(a.ELevel_), scalar(b.ELevel_));
-    cmp("typeId", scalar(a.typeId_), scalar(b.typeId_));
-    cmp("newParcel", scalar(a.newParcel_), scalar(b.newParcel_));
-    cmp("classification", scalar(a.classification_), scalar(b.classification_));
-    cmp("nVibModes", scalar(a.vibLevel_.size()), scalar(b.vibLevel_.size()));
-    if (a.vibLevel_.size() == b.vibLevel_.size())
+    cmp("ELevel", scalar(a.ELevel()), scalar(b.ELevel()));
+    cmp("typeId", scalar(a.typeId()), scalar(b.typeId()));
+    cmp("newParcel", scalar(a.newParcel()), scalar(b.newParcel()));
+    cmp("classification", scalar(a.classification()), scalar(b.classification()));
+    cmp("nVibModes", scalar(a.nVibLevels()), scalar(b.nVibLevels()));
+    if (a.nVibLevels() == b.nVibLevels())
     {
-        forAll(a.vibLevel_, i)
+        for (label i = 0; i < a.nVibLevels(); ++i)
         {
-            cmp("vibLevel", scalar(a.vibLevel_[i]), scalar(b.vibLevel_[i]));
+            cmp("vibLevel", scalar(a.vibLevel()[i]), scalar(b.vibLevel()[i]));
         }
     }
 
@@ -1287,6 +2460,7 @@ Foam::label Foam::dsmcParcel::compareTransferFields
         }
     }
 
+    cmp("hasTracked", a.hasTracked(), b.hasTracked());
     cmp("tracked", a.tracked().tracked() ? 1 : 0, b.tracked().tracked() ? 1 : 0);
     cmp
     (
@@ -1371,31 +2545,21 @@ Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
     const polyMesh& mesh,
     const TransferData& td
 ){
-    // §34.3: OF-v1706 List::setSize() reallocates whenever the size
-    // changes (List.C:283 — no capacity retention; verified), so the
-    // previous labelList scratch still allocated for every parcel whose
-    // vibrational-mode count alternated between species — which made the
-    // §26 "no benefit" measurement uninformative about allocation cost.
-    // A DynamicList keeps its storage across clear().
-    static thread_local DynamicList<label> vibScratch;
-    const label vibCapBefore = vibScratch.capacity();
-    vibScratch.clear();
-    for (label i = 0; i < td.nVibModes; ++i)
+    // A2: the vibrational levels live inside the parcel, so the record's
+    // levels are handed to the constructor as a view of the POD (no scratch
+    // list, no allocation; §34.3/§36.3 history: the former thread-local
+    // DynamicList vibScratch existed only to avoid one allocation per
+    // parcel).  td.nVibModes above maxVibModes is a FatalError (the
+    // constructor's setVibLevel; the record cannot hold more anyway).
+    if (td.nVibModes < 0 || td.nVibModes > label(maxVibModes))
     {
-        vibScratch.append(td.vibLevel[i]);
+        FatalErrorInFunction
+            << "Invalid vibrational mode count " << td.nVibModes
+            << " in a transfer record (capacity " << int(maxVibModes) << ")"
+            << abort(FatalError);
     }
-
-    // §36.3: a capacity change is a real reallocation; counting them shows
-    // whether the DynamicList actually removed the per-parcel allocation
-    // (a single growth covers every later parcel of the same/smaller size).
-    if (vibScratch.capacity() != vibCapBefore)
-    {
-        ++dsmcVibReallocCount_;
-    }
-    if (td.nVibModes > dsmcVibMaxModes_)
-    {
-        dsmcVibMaxModes_ = td.nVibModes;
-    }
+    label seen = dsmcVibMaxModes_.load();
+    while (seen < td.nVibModes && !dsmcVibMaxModes_.compare_exchange_weak(seen, td.nVibModes)) {}
 
     return new dsmcParcel
     (
@@ -1411,7 +2575,7 @@ Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
         td.typeId,
         td.newParcel,
         td.classification,
-        vibScratch
+        UList<label>(const_cast<label*>(td.vibLevel), td.nVibModes)
     );
 }
 
@@ -1428,9 +2592,10 @@ bool Foam::dsmcParcel::relocateStuckParcel
     label closestPatchi = -1;
     label closestPatchFacei = -1;
 
-    forAll(mesh.cells()[cell()], i)
+    const auto row = cloudCellFaces::faces(mesh,cell());
+    forAll(row, i)
     {
-        const label facei = mesh.cells()[cell()][i];
+        const label facei = row[i];
 
         // find corresponding boundary patch
         const label patchi = bMesh.whichPatch(facei);
@@ -1483,6 +2648,195 @@ bool Foam::dsmcParcel::relocateStuckParcel
 // * * * * * * * * * * * * * * * Operators  * * * * * * * * * * * * * * * * //
 
 std::atomic_flag Foam::dsmcParcelArena::lock_ = ATOMIC_FLAG_INIT;
+bool Foam::dsmcParcelArena::mmapBlocks_ = false;
+
+void Foam::dsmcParcel::arenaMeasure(dsmcArenaStats& st)
+{
+    dsmcParcelArena::globalArena().measure(st);
+}
+
+void Foam::dsmcParcel::arenaTrim
+(
+    const double retainFraction,
+    dsmcArenaStats& st
+)
+{
+    dsmcParcelArena::globalArena().trim(retainFraction, st);
+}
+
+void Foam::dsmcParcel::setArenaMmapBlocks(const bool on)
+{
+    dsmcParcelArena::mmapBlocks_ = on;
+}
+
+// memory_opt.md 22.3 F -------------------------------------------------
+namespace
+{
+// Return the calling thread's two magazines to the global arena
+void dsmcFlushMyMagazines()
+{
+    Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
+    Foam::dsmcParcelArena::lockArena();
+    dsmcParcelMagazine* mags[2] = {&dsmcMagazineNew_, &dsmcMagazineDel_};
+    for (int m = 0; m < 2; ++m)
+    {
+        for (int i = 0; i < mags[m]->n; ++i)
+        {
+            arena.deallocate(mags[m]->slots[i]);
+        }
+        mags[m]->n = 0;
+    }
+    Foam::dsmcParcelArena::unlockArena();
+}
+}
+
+void Foam::dsmcParcel::arenaCompactPlan
+(
+    const double retainFraction,
+    dsmcArenaCompactPlan& plan
+)
+{
+    // Every thread of the pool returns its own magazines; the barrier at
+    // the end of the region makes the arena state consistent for the scan.
+    #ifdef _OPENMP
+    if (!omp_in_parallel())
+    {
+        #pragma omp parallel
+        {
+            dsmcFlushMyMagazines();
+        }
+    }
+    else
+    #endif
+    {
+        dsmcFlushMyMagazines();
+    }
+
+    dsmcParcelArena::globalArena().compactPlan(retainFraction, plan);
+}
+
+bool Foam::dsmcParcel::arenaCompactCommit
+(
+    const dsmcArenaCompactPlan& plan,
+    const long long nTargets,
+    void** targets
+)
+{
+    return
+        dsmcParcelArena::globalArena().compactCommit(plan, nTargets, targets);
+}
+
+void Foam::dsmcParcel::arenaCompactRelease
+(
+    void* const* oldSlots,
+    const long long n
+)
+{
+    dsmcParcelArena::globalArena().compactRelease(oldSlots, n);
+}
+
+bool Foam::dsmcParcel::arenaCompactPlanFast
+(
+    const double retainFraction,
+    dsmcArenaCompactPlan& plan,
+    const void* const* parcelPtrs,
+    const long long nParcels,
+    const long long vmaNow,
+    const long long vmaLimit,
+    const bool verifyFreeList,
+    const char*& why
+)
+{
+    #ifdef _OPENMP
+    if (!omp_in_parallel())
+    {
+        #pragma omp parallel
+        {
+            dsmcFlushMyMagazines();
+        }
+    }
+    else
+    #endif
+    {
+        dsmcFlushMyMagazines();
+    }
+
+    return
+        dsmcParcelArena::globalArena().compactPlanFast
+        (
+            retainFraction, plan, parcelPtrs, nParcels, vmaNow, vmaLimit,
+            verifyFreeList, why
+        );
+}
+
+bool Foam::dsmcParcel::arenaCompactPlanFastSpans
+(
+    const double retainFraction,
+    const long long retainExtraSlots,
+    const long long maxEvacParcels,
+    dsmcArenaCompactPlan& plan,
+    const dsmcParcelSpan* spans,
+    const int nSpans,
+    const long long vmaNow,
+    const long long vmaLimit,
+    const bool verifyFreeList,
+    const char*& why
+)
+{
+    #ifdef _OPENMP
+    if (!omp_in_parallel())
+    {
+        #pragma omp parallel
+        {
+            dsmcFlushMyMagazines();
+        }
+    }
+    else
+    #endif
+    {
+        dsmcFlushMyMagazines();
+    }
+
+    return
+        dsmcParcelArena::globalArena().compactPlanFastSpans
+        (
+            retainFraction, retainExtraSlots, maxEvacParcels, plan, spans,
+            nSpans, vmaNow, vmaLimit, verifyFreeList, why
+        );
+}
+
+long long Foam::dsmcParcel::arenaFreeSlotsApprox()
+{
+    return dsmcParcelArena::globalArena().freeSlotsApprox();
+}
+
+long long Foam::dsmcParcel::arenaSlotCapacity()
+{
+    return dsmcParcelArena::globalArena().slotCapacity();
+}
+
+bool Foam::dsmcParcel::arenaCompactAssign
+(
+    const dsmcArenaCompactPlan& plan,
+    const long long nTargets,
+    void** targets
+)
+{
+    return
+        dsmcParcelArena::globalArena().compactAssign(plan, nTargets, targets);
+}
+
+bool Foam::dsmcParcel::arenaCompactFinish
+(
+    const dsmcArenaCompactPlan& plan,
+    const long long nMoved,
+    dsmcArenaStats& st,
+    const bool verify
+)
+{
+    return
+        dsmcParcelArena::globalArena().compactFinish(plan, nMoved, st, verify);
+}
 
 // §36.4: unpack-path allocation counters, read by the replicated-mesh P0
 // report.  No arena lock is needed: the per-slot counters above are
@@ -1542,6 +2896,16 @@ Foam::dsmcParcelArena& stuckParcelArena()
     return arena;
 }
 
+// A1 (separate fix, memory_opt.md 22.17): operator new and operator delete
+// used to hold a function-local static mutex each, i.e. two different locks,
+// so an allocation and a release of StuckParcel could run concurrently on
+// the same arena.  Both now take this one lock.
+std::mutex& stuckParcelMutex()
+{
+    static std::mutex m;
+    return m;
+}
+
 } // anonymous namespace
 
 
@@ -1554,8 +2918,7 @@ void* Foam::dsmcParcel::StuckParcel::operator new(size_t sz)
     {
         return std::malloc(sz);
     }
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
+    std::lock_guard<std::mutex> lock(stuckParcelMutex());
     return stuckParcelArena().allocate();
 }
 
@@ -1566,9 +2929,45 @@ void Foam::dsmcParcel::StuckParcel::operator delete(void* ptr) noexcept
     {
         return;
     }
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
+    std::lock_guard<std::mutex> lock(stuckParcelMutex());
     stuckParcelArena().deallocate(ptr);
+}
+
+
+Foam::label Foam::dsmcParcel::stuckArenaInUse()
+{
+    return stuckParcelArena().inUse();
+}
+
+
+void Foam::dsmcParcel::arenaBlockSpans
+(
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans
+)
+{
+    spans.clear();
+    dsmcParcelArena::globalArena().appendBlockSpans(spans);
+    stuckParcelArena().appendBlockSpans(spans);
+    std::sort(spans.begin(), spans.end());
+    std::size_t count = 0;
+    for (const auto& span : spans)
+    {
+        if (count && spans[count - 1].second >= span.first)
+        {
+            spans[count - 1].second = std::max(spans[count - 1].second, span.second);
+        }
+        else
+        {
+            spans[count++] = span;
+        }
+    }
+    spans.resize(count);
+}
+
+
+long long Foam::dsmcParcel::arenaBlockBytes()
+{
+    return static_cast<long long>(dsmcParcelArena::blockBytes());
 }
 
 
@@ -1597,7 +2996,7 @@ void* Foam::dsmcParcel::operator new(size_t sz)
     // touched once per 64 allocations.  The magazine is a bounded cache
     // over the SINGLE global arena — the M6 ratchet fix (no per-thread
     // pools that grow without bound) is preserved.
-    static thread_local dsmcParcelMagazine magazine;
+    dsmcParcelMagazine& magazine = dsmcMagazineNew_;
     if (magazine.n == 0)
     {
         #ifdef _OPENMP
@@ -1644,7 +3043,7 @@ void Foam::dsmcParcel::operator delete(void* ptr) noexcept
     // Slots from the fallback heap path cannot be distinguished from
     // arena slots by value; the arena only ever receives sizeof(dsmcParcel)
     // requests, so any delete of a base-size parcel is an arena slot.
-    static thread_local dsmcParcelMagazine magazine;
+    dsmcParcelMagazine& magazine = dsmcMagazineDel_;
     if (magazine.n < magazine.capacity)
     {
         magazine.slots[magazine.n++] = ptr;

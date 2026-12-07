@@ -35,6 +35,7 @@ SourceFiles
 #ifndef dsmcVolFields_H
 #define dsmcVolFields_H
 
+#include "dsmcMemProfile.H"
 #include "dsmcField.H"
 #include "vector.H"
 #include "polyMesh.H"
@@ -75,20 +76,95 @@ protected:
         labelList speciesIds_;
         labelList typeIdToSpeciesIndex_;
         
-        autoPtr<volScalarField> dsmcN_;
-        autoPtr<volScalarField> dsmcNMean_;
-        autoPtr<volScalarField> rhoN_;
-        autoPtr<volScalarField> rhoM_;
-        autoPtr<volScalarField> p_;
-        autoPtr<volScalarField> Ttra_;
-        autoPtr<volScalarField> Trot_;
-        autoPtr<volScalarField> Tvib_;
-        autoPtr<volScalarField> Telec_;
-        autoPtr<volScalarField> Tov_;
-        autoPtr<volScalarField> q_;
-        autoPtr<volScalarField> tau_;
-        autoPtr<volScalarField> Cp_;
-        autoPtr<volScalarField> Ch_;
+        // Each slot retains the legacy registry object in resident/fallback mode.
+        // A live owned slot has no full-mesh GeometricField.
+        template<class Type>
+        class OutputField
+        :
+            public autoPtr<GeometricField<Type, fvPatchField, volMesh>>
+        {
+            typedef GeometricField<Type, fvPatchField, volMesh> Geo;
+            typedef autoPtr<Geo> Base;
+        public:
+            const dsmcVolFields* model = nullptr;
+            word objectName;
+            dimensionSet dims = dimless;
+            Field<Type> internal;
+            List<Field<Type>> boundary;
+            bool selected = false;
+
+            bool live() const { return model || Base::valid(); }
+            const word& name() const
+            {
+                return model ? objectName : Base::operator()().name();
+            }
+            Type& cell(label global)
+            {
+                return model ? internal[model->toOwned(global)] : Base::operator()()[global];
+            }
+            Type& face(label patch, label globalFace, label ownedFace)
+            {
+                return model ? boundary[patch][ownedFace]
+                    : Base::operator()().boundaryFieldRef()[patch][globalFace];
+            }
+            const Type& readFace(label patch, label globalFace, label ownedFace) const
+            {
+                return model ? boundary[patch][ownedFace]
+                    : Base::operator()().boundaryField()[patch][globalFace];
+            }
+            void select(bool enabled)
+            {
+                if (model) selected = enabled;
+                else if (Base::valid()) Base::operator()().writeOpt() =
+                    enabled ? IOobject::AUTO_WRITE : IOobject::NO_WRITE;
+            }
+            void releaseOwned()
+            {
+                model = nullptr;
+                selected = false;
+                internal.clear();
+                boundary.clear();
+            }
+        };
+
+        enum class OwnedMode { fallback, wallOnly, full };
+        OwnedMode ownedMode_ = OwnedMode::fallback;
+        label ownedVersion_ = -1;
+        Map<scalar> interfaceDsmcN_;
+        word ownedReason_;
+        label constructedGlobal_ = 0;
+        label constructedOwned_ = 0;
+        std::int64_t savedInternalBytes_ = 0;
+        void chooseOwnedMode();
+        void exchangeInterfaceDsmcN();
+
+        template<class Type>
+        void constructSlot
+        (
+            OutputField<Type>&, const word&, const dimensionSet&, bool wall,
+            IOobject::writeOption = IOobject::AUTO_WRITE
+        );
+        template<class Type>
+        void writeSlot
+        (
+            const OutputField<Type>&, const fvMesh&, const labelList&,
+            const labelList&, const labelList&, bool, bool
+        ) const;
+
+        OutputField<scalar> dsmcN_;
+        OutputField<scalar> dsmcNMean_;
+        OutputField<scalar> rhoN_;
+        OutputField<scalar> rhoM_;
+        OutputField<scalar> p_;
+        OutputField<scalar> Ttra_;
+        OutputField<scalar> Trot_;
+        OutputField<scalar> Tvib_;
+        OutputField<scalar> Telec_;
+        OutputField<scalar> Tov_;
+        OutputField<scalar> q_;
+        OutputField<scalar> tau_;
+        OutputField<scalar> Cp_;
+        OutputField<scalar> Ch_;
         autoPtr<volScalarField> mfp_;
         autoPtr<volScalarField> mfpToDx_;
         autoPtr<volScalarField> DxToMfp_;
@@ -98,7 +174,7 @@ protected:
         autoPtr<volScalarField> mctToDt_;
         autoPtr<volScalarField> meanCollisionSeparation_;
         autoPtr<volScalarField> SOF_;
-        autoPtr<volScalarField> Ma_;
+        OutputField<scalar> Ma_;
         autoPtr<volScalarField> classIDistribution_;
         autoPtr<volScalarField> classIIDistribution_;
         autoPtr<volScalarField> classIIIDistribution_;
@@ -106,8 +182,8 @@ protected:
         autoPtr<volScalarField> velocityError_;
         autoPtr<volScalarField> temperatureError_;
         autoPtr<volScalarField> pressureError_;
-        autoPtr<volVectorField> UMean_;
-        autoPtr<volVectorField> fD_;
+        OutputField<vector> UMean_;
+        OutputField<vector> fD_;
         autoPtr<volVectorField> heatFluxVector_;
         autoPtr<volTensorField> pressureTensor_;
         autoPtr<volTensorField> shearStressTensor_;
@@ -191,6 +267,7 @@ protected:
         // is unfair).
         word openmpFieldSamplingSchedule_;
         bool averagingAcrossManyRuns_;
+        bool pruneUnusedCumArrays_;
         bool measureClassifications_;
         bool measureMeanFreePath_;
         bool measureErrors_;
@@ -261,18 +338,167 @@ protected:
         bool ownedStorageActive_;
         label ownedStorageOwnerVersion_;
         labelList toOwnedCell_;
+        const dsmcOwnedCellIndex* sharedIndex_;
         bool pendingResumeReadIn_;
+
+        //- mem24 S1: the per-cell cumulative arrays are NOT allocated by the
+        //  constructor (the replicated-mesh owner map is unknown there).
+        //  True once they hold their final-layout storage (owned-size or
+        //  full-size); set by allocateCumArrays().
+        bool cumStorageAllocated_;
+
+        //- cellwindow (memory_opt.md 27.10): per-cell averaging window of the
+        //  owned accumulators.  true (default, controlDict
+        //  dsmcVolFieldsCellWindow): at an owner change a cell that stays on
+        //  this rank keeps its accumulators and its window, a cell that
+        //  arrives starts a new window, a departed one is dropped.  false:
+        //  the old behaviour, every accumulator and the window restart.
+        bool cellWindowEnabled_;
+        bool migrateAccumulatorsEnabled_;
+
+        //- cellwindow: owned layout; value of nTimeSteps_ at which the
+        //  accumulators of owned cell i began.  The averaging steps of the
+        //  cell are nTimeSteps_ - cellWindowStart_[i].  Empty = all 0 (not
+        //  owned mode, or cellWindowEnabled_ false).
+        scalarField cellWindowStart_;
+
+        //- cellwindow: global ids of the cells of the current owned layout
+        //  (to find the cells that stay at the next owner change); kept only
+        //  while cellWindowEnabled_ in owned mode
+        labelList ownedCellsLayout_;
+
+        //- cellwindow: per-cell step counts read from a resume file (owned
+        //  layout, -1 = not read); consumed by readResumeOwned()
+        scalarField resumeCellSteps_;
+
+        //- cellwindow diagnostic (controlDict dsmcVolFieldsWindowDiag,
+        //  default false): shadow bookkeeping that is independent of the
+        //  per-cell windows.  diagShadow_[g] = parcels sampled in cell g by
+        //  the rank owning it at the time (full mesh, never remapped,
+        //  summed over the ranks it is the whole-window history of the
+        //  cell); diagBase_[g] = the global value of diagShadow_[g] when the
+        //  cell arrived on this rank (so that dsmcNCum_ must equal
+        //  global(diagShadow_) - diagBase_ for every owned cell)
+        bool windowDiag_;
+        scalarField diagShadow_;
+        scalarField diagBase_;
+        scalarField diagBefore_;
+        DynamicList<scalar> diagStepSampled_;
+        scalar diagDropped_;
+
+        //- avgfix: value of the time instance a per-rank resume file was read
+        //  from (0 if none); compared across ranks in resumeCheck()
+        scalar resumeInstanceValue_;
+
+        //- avgfix: time instance (directory name) current when the deferred
+        //  resume read was armed in createField(): the run's start time, i.e.
+        //  where the resume files of the run it restarts from are
+        word resumeStartInstance_;
+
+        //- avgfix: instance the last resume read took its file from
+        word resumeUsedInstance_;
+
+        //- outfields (memory_opt.md 27.4): when true (default; controlDict
+        //  dsmcVolFieldsResidentOutputFields false) the full-mesh output
+        //  GeoFields exist only for an output step: they are built at the
+        //  start of the output-step calculateField() call, written by the
+        //  solver (processor decomposition / runTime.write()), and released
+        //  by releaseOutputFields().  false restores the old behaviour
+        //  (all built once in createField() and resident for the whole run).
+        bool lazyOutputFields_;
+
+        //- outfields: Tov_ is kept resident for the whole run (it backs
+        //  overallT(), read by the binary collision model during the run)
+        //  when the collision model formulation needs it
+        //  (inverseZvFormulation 2008) or dsmcVolFieldsKeepTovResident is on
+        bool tovResident_;
+
+        bool keepDeadCumArrays() const
+        {
+            return !pruneUnusedCumArrays_;
+        }
+
+        bool allocateHeatFluxCumArrays() const
+        {
+            return !pruneUnusedCumArrays_ || measureHeatFluxShearStress_;
+        }
+
+        bool allocateClassificationCumArrays() const
+        {
+            return !pruneUnusedCumArrays_ || measureClassifications_;
+        }
+
+        bool allocateMeanFreePathCumArrays() const
+        {
+            return !pruneUnusedCumArrays_ || measureMeanFreePath_;
+        }
+
+        bool allocateOutputScratchArrays() const
+        {
+            return !pruneUnusedCumArrays_;
+        }
+
+        //- mem24 S1: allocate active per-cell cumulative array (31
+        //  scalar/vector arrays and the per-species lists) with n zeroed
+        //  entries.  ownedLayout selects the pre-S1 owned-mode initial values
+        //  (speciesTvib_ zeroed) or the pre-S1 full-size ones (speciesTvib_
+        //  left uninitialised, as createField() used to do).  The two marks
+        //  are the MemProfile labels of the first and second half.
+        void allocateCumArrays
+        (
+            const label n,
+            const bool ownedLayout,
+            const char* scalarMark,
+            const char* speciesMark
+        );
+
+        //- cellwindow: owner change in owned mode with per-cell windows.
+        //  Re-allocate every persistent accumulator at the new owned size
+        //  and copy the entries of the cells that stay (keepOld[new owned
+        //  index] = old owned index, -1 for a cell that arrives, which
+        //  starts at zero); the output scratch arrays (zetaVib_, species
+        //  Mfp/Mcr/Tvib) are zeroed as at every re-allocation
+        void resetOwnedScratch(const label n);
+        void remapCumArrays(const labelList& keepOld, const label n);
+
+        //- cellwindow: averaging steps of the owned cell with owned index o
+        inline scalar cellSteps(const label o) const
+        {
+            return
+                cellWindowStart_.size()
+              ? nTimeSteps_ - cellWindowStart_[o]
+              : nTimeSteps_;
+        }
+
+        //- cellwindow: one summary line (and, with
+        //  dsmcVolFieldsWindowHist / dsmcVolFieldsWindowDiag, the histogram
+        //  and the shadow check) at an output step; collective
+        void windowReport(const char* phase);
+
+        //- cellwindow diagnostic: the global shadow history of the cells
+        //  (collective): G[g] = sum over the ranks of diagShadow_[g]
+        void windowDiagGlobalShadow(scalarField& G) const;
 
         //- Allocate the cumulative arrays at owned-cell size (or full size in
         //  legacy modes) and rebuild the global-to-owned mapping.  A version
-        //  mismatch after a DLB rebalance reallocates and clears the
-        //  accumulators (accepted loss of one averaging window).
-        void initOwnedStorage();
+        //  mismatch after a DLB rebalance reallocates the accumulators: with
+        //  cellWindowEnabled_ the cells that stay on this rank keep their
+        //  accumulators and window, including arrivals when migration is enabled; without
+        //  it every accumulator and the window restart (old behaviour).
+        //  applyResume false (createField call): allocate only, leave the
+        //  deferred averagingAcrossManyRuns resume read for the first
+        //  sampling call.
+        void initOwnedStorage
+        (
+            const bool applyResume = true,
+            const bool allowMigrate = true
+        );
 
         //- Global cell index to cumulative-array index.  In owned mode the
         //  mapping is precomputed; otherwise it is the identity.
         inline label toOwned(const label globalCell) const
         {
+            if (sharedIndex_) return sharedIndex_->index(globalCell);
             return ownedStorageActive_ ? toOwnedCell_[globalCell] : globalCell;
         }
 
@@ -284,13 +510,88 @@ protected:
 
     // Protected Member Functions
 
-        void readIn();
+        //- Read the root (full-layout) resume file at the current time (or
+        //  the latest earlier one).  Returns true if a file was read.
+        bool readIn();
 
         void writeOut();
 
+        // avgfix: averagingAcrossManyRuns resume files in owned
+        // (replicatedMeshWriteMode processor) mode -- one file per rank in
+        // processor<rank>/<time>/uniform/, owned layout, see dsmcVolFields.C
+
+        //- Visit every accumulated per-cell array that is part of the resume
+        //  state (same set and keys as the root resume file); op(key, array)
+        template<class Op>
+        void visitResumeCellArrays(Op& op);
+
+        //- Visit every accumulated boundary array that is part of the resume
+        //  state (same set and keys as the root resume file)
+        template<class Op>
+        void visitResumeBoundaryArrays(Op& op);
+
+        //- Write this rank's owned-layout resume file (owned mode only)
+        void writeOutOwned();
+
+        //- Time directory name (<= current time) of processor<rank> that
+        //  holds this field's per-rank resume file; word::null if none
+        word findResumeInstance(const label rank) const;
+
+        //- processor<rank>/<instance>/uniform below the case directory
+        fileName resumeOwnedDir(const label rank, const word& instance) const;
+
+        //- Load one per-rank file.  tryDirect: take it as this rank's own file
+        //  if header, cell list and boundary face list equal the current ones
+        //  (returns false, nothing modified, otherwise); !tryDirect: take only
+        //  the entries of the cells/faces this rank owns now and count them
+        //  in cellFound/faceFound.  Returns the header values in the
+        //  reference arguments.
+        bool loadResumeFile
+        (
+            const fileName& path,
+            const bool tryDirect,
+            const List<boolList>& ownedFaceMask,
+            labelList& cellFound,
+            List<labelList>& faceFound,
+            scalar& fileNTimeSteps,
+            label& fileRank,
+            label& fileNRanks
+        );
+
+        //- Owned mode resume read from the per-rank files: true if per-rank
+        //  files were used (readPath 'a' own file / 'b' general path),
+        //  false if there is none (caller falls back to the root file)
+        bool readResumeOwned(char& readPath);
+
+        //- Keep only the entries of the faces this rank owns in every
+        //  boundary accumulation array (the rest is zero)
+        void maskBoundaryToOwnedFaces();
+
+        //- Replicated full layout (gathered write): zero the cell entries of
+        //  cells this rank does not own in every accumulated cell array, so
+        //  that the next output-time reduction counts a history read from the
+        //  root file exactly once
+        void maskCellsToOwned();
+
+        //- One log line per field at resume write / after resume read
+        //  (nTimeSteps and MPI-reduced checksums); readPath is 0 for a write
+        void resumeCheck(const char* phase, const char readPath);
+
         //- M2: build the GeoFields on demand (core set unconditionally,
         //  the rest behind their measure/write switches)
-        void constructOutputFields();
+        //  tovOnly: build only Tov_ (resident reader of overallT())
+        void constructOutputFields(const bool tovOnly = false);
+
+        //- outfields: build / drop the wall coefficient GeoFields (Cp_, Ch_)
+        //  according to writeWallPressureCoefficient_ and
+        //  writeForceMomentCoefficients_
+        void makeCoefficientFields();
+
+        //- outfields: the output-step set is alive
+        bool outputFieldsAlive() const
+        {
+            return dsmcN_.valid();
+        }
 
         void calculateWallUnitVectors();
 
@@ -341,15 +642,50 @@ public:
 
       virtual void updateProperties(const dictionary& dict);
 
+      //- memory_opt.md 22b.A: one MemInventory row per data member (and per
+      //  member of the static shared sample cache); collective
+      virtual void memProfileInventory(const char* tag) const;
+    void vmaMembers(dsmcMemProfile::Members&) const;
+
     // Access
 
+      //- outfields: release the output-step GeoFields (all except a
+      //  resident Tov_); no-op when none is alive or when the fields are
+      //  resident by configuration
+      virtual void releaseOutputFields();
+      void ownedOutputNames(DynamicList<word>& names) const override;
+      void writeOwnedOutput
+        (
+            const fvMesh& procMesh, const labelList& cells,
+            const labelList& faces, const labelList& patches, bool checked
+        ) const override;
+
+      //- outfields: a reader of a field that is not resident is a fatal
+      //  error, never a silent zero
       virtual scalar translationalT(const label cellI)
       {
+          if (!Ttra_.valid())
+          {
+              FatalErrorInFunction
+                  << "Ttra_ is not resident (dsmcVolFieldsResidentOutputFields"
+                  << " false builds the output fields only at output steps)."
+                  << " Set dsmcVolFieldsResidentOutputFields true."
+                  << exit(FatalError);
+          }
           return Ttra_()[cellI];
       }
 
       virtual scalar overallT(const label cellI)
       {
+          if (!Tov_.valid())
+          {
+              FatalErrorInFunction
+                  << "Tov_ is not resident but overallT() was called"
+                  << " (collision model reads the macroscopic temperature)."
+                  << " Set dsmcVolFieldsKeepTovResident true or"
+                  << " dsmcVolFieldsResidentOutputFields true."
+                  << exit(FatalError);
+          }
           return Tov_()[cellI];
       }
 };

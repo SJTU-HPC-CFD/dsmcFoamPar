@@ -3,6 +3,7 @@ parcels/dsmcParcel.C
 
 /* CLOUD */
 clouds/dsmcCloud.C
+clouds/dsmcMemProfile.C
 
 /* COORDINATE SYSTEM */
 coordinateSystem/basic/dsmcCoordinateSystem.C
@@ -16,7 +17,9 @@ coordinateSystem/timeStepModel/derived/variableTimeStepModel/dsmcVariableTimeSte
 
 /* LOAD BALANCING */
 dynamicLoadBalancing/dsmcDynamicLoadBalancing.C
-replicatedMesh/dsmcLocalMesh.C
+replicatedMesh/dsmcMeshPageShare.C
+replicatedMesh/dsmcProcessorCloudWriter.C
+replicatedMesh/dsmcProcessorMeshWriter.C
 replicatedMesh/dsmcReplicatedMesh.C
 ../../../applications/utilities/parallelProcessing/decomposePar/domainDecomposition.C
 ../../../applications/utilities/parallelProcessing/decomposePar/domainDecompositionMesh.C

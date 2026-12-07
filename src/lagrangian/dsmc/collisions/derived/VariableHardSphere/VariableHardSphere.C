@@ -234,22 +234,22 @@ void Foam::VariableHardSphere::scatter
     //  either class II or class III molecules.
     if (classificationP == 0 && classificationQ == 1)
     {
-        pP.classification() = 2;
+        pP.setClassification(2);
     }
 
     if (classificationQ == 0 && classificationP == 1)
     {
-        pQ.classification() = 2;
+        pQ.setClassification(2);
     }
 
     if (classificationP == 0 && classificationQ == 2)
     {
-        pP.classification() = 2;
+        pP.setClassification(2);
     }
 
     if (classificationQ == 0 && classificationP == 2)
     {
-        pQ.classification() = 2;
+        pQ.setClassification(2);
     }
 }
 

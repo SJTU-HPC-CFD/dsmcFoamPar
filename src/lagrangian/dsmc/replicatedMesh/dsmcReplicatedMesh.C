@@ -17,8 +17,15 @@ License
     for more details.
 \*---------------------------------------------------------------------------*/
 
+#include "staticFvMesh.H"
+#include "cloudCellFaces.H"
+#include "dsmcProcessorCloudWriter.H"
+#include "dsmcProcessorMeshWriter.H"
 #include "dsmcReplicatedMesh.H"
 #include "dsmcCloud.H"
+#include "dsmcMemProfile.H"
+#include "dsmcMeshPageShare.H"
+#include "dsmcInitialNodeMemBalance.H"
 #include "OStringStream.H"
 #include "IStringStream.H"
 #include "IFstream.H"
@@ -34,14 +41,30 @@ License
 #include "fvFieldDecomposer.H"
 #include "parmetis.h"
 #include <mpi.h>
+#include <unistd.h>
 #include <chrono>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
+#include <vector>
+
+// exact-capacity resize of a staging list (DynamicList::setSize would double the capacity)
+template<class T>
+static void s3Ensure(Foam::DynamicList<T>& l, const Foam::label n)
+{
+    if (l.capacity() < n)
+    {
+        l.setCapacity(n);
+    }
+    l.setSize(n);
+}
 
 namespace Foam
 {
@@ -75,6 +98,14 @@ struct dsmcFlatAsyncState
 
 dsmcFlatAsyncState dsmcFlatAsync_;
 
+// memory_opt.md section 19: OpenFOAM v1706 Ostream::operator<<(int64_t)
+// truncates to the 32-bit label (int64IO.C: os.write(label(i))); print
+// 64-bit counts through a word instead.
+static inline word int64Word(const int64_t v)
+{
+    return word(std::to_string(v), false);
+}
+
 // §15.5: EMA-smoothed per-cell particle counts for DLB weights.
 // Replaces the instantaneous globalCellParticles with a time-averaged
 // field to avoid chasing transient fluctuations (worklog comm_further_opt.md
@@ -84,6 +115,53 @@ List<scalar> dsmcSmoothCellParticles_;
 bool dsmcSmoothWeightEnabled_ = false;
 bool dsmcSmoothWeightRead_ = false;
 scalar dsmcSmoothWeightTheta_ = 0.3;
+
+// memory_opt.md 27.3: collision state (sigmaTcRMax_, collisionSelectionRemainder_)
+// follows the cell when the owner changes.  Controls are read once (the same
+// controlDict on every rank).  File-static: no member layout change.
+struct dsmcCollisionStateControls
+{
+    bool read;
+    bool migrate;     // replicatedMeshCollisionStateMigrate   (default true)
+    bool allreduce;   // replicatedMeshCollisionStateAllreduce (default false, debug)
+    bool diag;        // replicatedMeshCollisionStateDiag      (default false)
+    dsmcCollisionStateControls()
+    :
+        read(false), migrate(true), allreduce(false), diag(false)
+    {}
+};
+dsmcCollisionStateControls dsmcCollisionStateCtl_;
+
+static const dsmcCollisionStateControls& dsmcCollisionStateControlsOf
+(
+    const Time& runTime
+)
+{
+    if (!dsmcCollisionStateCtl_.read)
+    {
+        const dictionary& cd = runTime.controlDict();
+        dsmcCollisionStateCtl_.migrate =
+            cd.lookupOrDefault<bool>("replicatedMeshCollisionStateMigrate", true);
+        dsmcCollisionStateCtl_.allreduce =
+            cd.lookupOrDefault<bool>("replicatedMeshCollisionStateAllreduce", false);
+        dsmcCollisionStateCtl_.diag =
+            cd.lookupOrDefault<bool>("replicatedMeshCollisionStateDiag", false);
+        dsmcCollisionStateCtl_.read = true;
+    }
+    return dsmcCollisionStateCtl_;
+}
+
+static inline bool dsmcCollisionStateWanted(const Time& runTime)
+{
+    const dsmcCollisionStateControls& c = dsmcCollisionStateControlsOf(runTime);
+    return c.migrate || c.diag;
+}
+
+// per-step global counters of the diagnostic (replicatedMeshCollisionStateDiag)
+double dsmcCollStepPrevColl_ = 0.0;
+double dsmcCollStepPrevCand_ = 0.0;
+double dsmcCollStepLastGlobalColl_ = 0.0;
+double dsmcCollStepLastGlobalCand_ = 0.0;
 
 // §15.4: particles + cumulative label counters at DLB snapshot time
 // (baseline for the post-DLB window deltas).  File-static: zero header
@@ -111,6 +189,113 @@ label dsmcAccCandLastTimeIdx_ = 0;
 // estimate is reduced globally before the payback comparison so every
 // rank takes the same accept/reject branch.
 scalar dsmcRebuildLastWall_ = 0.0;
+
+// cloudarrays 3a: dsmcLocalMesh (owned cells + 1-ring halo, built at
+// initialisation, on a restore, at every rebalance; no reader) was removed.
+//   mesh.cells() (demand-driven, NOT thread-safe to build) was first forced
+//     by dsmcLocalMesh::build() on the initialisation and restore paths.  That
+//     call is kept explicit and unconditional, and it IS necessary: the
+//     in-solver parallel fill (dsmcMeshFill::setInitialConfigParallel, an
+//     OpenMP region) calls polyMeshTetDecomposition::cellTetIndices(), which
+//     uses mesh.cells(); a run with the call left out (500w, 8 x 48,
+//     results/cloudarrays-20261204 job 6132733 arm K) died with SIGSEGV
+//     there.  (The conditional switch used for that test was removed.)
+//   replicatedMeshLocalMeshProbe (default false, diagnostic): run a copy of the
+//     removed build algorithm on a throw-away object at the four former call
+//     sites and print its wall (min/max over ranks), to quantify what the
+//     removal saves per rebalance.  Collective.
+static inline void dsmcForceMeshCells(const fvMesh& mesh)
+{
+    if (&mesh != cloudCellFaces::boundMesh) (void)mesh.cells();
+}
+
+static void dsmcLocalMeshProbe
+(
+    const fvMesh& mesh,
+    const labelList& myCells,
+    const char* context
+)
+{
+    if
+    (
+        !mesh.time().controlDict().lookupOrDefault<bool>
+        (
+            "replicatedMeshLocalMeshProbe", false
+        )
+    )
+    {
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const label nGlobalCells = mesh.nCells();
+    // the removed dsmcLocalMesh::build(), unchanged in substance
+    List<bool> includeCell(nGlobalCells, false);
+    forAll(myCells, i) includeCell[myCells[i]] = true;
+    forAll(myCells, i)
+    {
+        const label cellI = myCells[i];
+        const auto c = cloudCellFaces::faces(mesh,cellI);
+        forAll(c, j)
+        {
+            const label faceI = c[j];
+            const label own = mesh.faceOwner()[faceI];
+            const label nei =
+                mesh.isInternalFace(faceI) ? mesh.faceNeighbour()[faceI] : -1;
+            const label other = (own == cellI) ? nei : own;
+            if (other >= 0) includeCell[other] = true;
+        }
+    }
+    label nTotal = 0;
+    forAll(includeCell, cellI) if (includeCell[cellI]) ++nTotal;
+    labelList localToGlobalCell(nTotal, -1);
+    labelList globalToLocalCell(nGlobalCells, -1);
+    label localIdx = 0;
+    for (label globalI = 0; globalI < nGlobalCells; ++globalI)
+    {
+        if (includeCell[globalI])
+        {
+            localToGlobalCell[localIdx] = globalI;
+            globalToLocalCell[globalI] = localIdx;
+            ++localIdx;
+        }
+    }
+    List<bool> isOwnedCell(nGlobalCells, false);
+    forAll(myCells, i) isOwnedCell[myCells[i]] = true;
+    List<bool> isHaloCell(nTotal, false);
+    for (label localI = 0; localI < nTotal; ++localI)
+    {
+        isHaloCell[localI] = !isOwnedCell[localToGlobalCell[localI]];
+    }
+    double wall =
+        std::chrono::duration<double>
+        (
+            std::chrono::steady_clock::now() - t0
+        ).count();
+    // keep the work observable so that it cannot be optimised away
+    volatile label sink = isHaloCell.size() + globalToLocalCell[0];
+    (void)sink;
+
+    double wmax = wall, wmin = wall;
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Allreduce(MPI_IN_PLACE, &wmax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &wmin, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    if (rank == 0)
+    {
+        char buf[256];
+        std::snprintf
+        (
+            buf, sizeof(buf),
+            "LOCALMESHPROBE %s: removed dsmcLocalMesh::build would take "
+            "wall max %.6f s min %.6f s (nOwned rank0 %d, transient %.1f MiB)",
+            context, wmax, wmin, int(myCells.size()),
+            double(2*nGlobalCells + nGlobalCells*sizeof(label)
+                 + nTotal*(sizeof(label) + 1))/(1024.0*1024.0)
+        );
+        Info<< buf << endl;
+    }
+}
 
 // §34.5: pending particle-count gather posted at the migration tail and
 // completed by updateParticleCounts().  File-static: zero header change.
@@ -176,6 +361,7 @@ double dsmcMigUpcWaitPrev_ = 0.0;
 // against a DLB storm pinning memory.  `kept` is deliberately NOT
 // persistent: its storage is handed to the cloud by
 // takeMoveOrderedParcels().
+static dsmcMemProfile::Members observedGraph;
 List<DynamicList<dsmcParcel::TransferData>> dsmcMigSendBuf_;
 List<DynamicList<dsmcParcel::TransferData>> dsmcMigRecvChunks_;
 DynamicList<dsmcParcel*> dsmcMigDeleteBuf_;
@@ -233,12 +419,25 @@ static Foam::word dsmcOccSelfTestMode_("none");
 
 
 //- Append one parcel as <length><record>; returns the record byte size.
-static Foam::label dsmcWriteNonFlatRecord(Ostream& os, const dsmcParcel& p)
+label dsmcReplicatedMesh::writeMigrationFrame(Ostream& os, const dsmcParcel& p,
+    label ordinal, bool allowFlat)
 {
+    const bool flat = allowFlat && p.canPackFlat();
+    const label header[] = {2, ordinal, flat ? 1 : 0};
+    os.write(reinterpret_cast<const char*>(header), sizeof(header));
+    if (flat)
+    {
+        dsmcParcel::TransferData td{};
+        p.packTransfer(td);
+        os.write(reinterpret_cast<const char*>(&td), sizeof(td));
+        return sizeof(td);
+    }
     OStringStream rec(IOstream::BINARY);
     p.writeBinaryFast(rec);
     const string s = rec.str();
 
+    if (!rec.good() || s.empty() || s.size() >= size_t(labelMax))
+        FatalErrorInFunction << "Invalid encoded parcel size" << abort(FatalError);
     os << label(s.size()) << token::SPACE;
     if (s.size())
     {
@@ -271,7 +470,7 @@ static Foam::label dsmcWriteNonFlatRecord(Ostream& os, const dsmcParcel& p)
                 << "N1 non-flat record round-trip mismatch: " << nDiff
                 << " field(s) differ, first " << (firstName ? firstName : "?")
                 << " read " << firstA << " != written " << firstB
-                << " (record " << s.size() << " bytes)"
+                << " (record " << std::to_string(s.size()).c_str() << " bytes)"
                 << abort(FatalError);
         }
     }
@@ -289,6 +488,9 @@ static Foam::label dsmcWriteNonFlatRecord(Ostream& os, const dsmcParcel& p)
         ++dsmcNFSyntheticDone_;
 
         dsmcParcel scratch(p);
+        // A1: p has no TrackedParcel; the non-const accessor does not
+        // allocate one implicitly
+        scratch.setTracked();
         scratch.tracked().setMigrationState
         (
             true,                    // tracked
@@ -340,11 +542,11 @@ static Foam::label dsmcWriteNonFlatRecord(Ostream& os, const dsmcParcel& p)
 
 
 //- Read the parcel count of one framed stream.
-static Foam::label dsmcReadNonFlatCount(Istream& is, const label maxBytes)
+static Foam::label dsmcReadNonFlatCount(ISpanStream& is, const label maxBytes)
 {
     label nParcels = 0;
     is >> nParcels;
-    if (nParcels < 0 || nParcels > maxBytes)
+    if (!is.good() || is.stdStream().get() != ' ' || nParcels < 0 || nParcels > maxBytes)
     {
         FatalErrorInFunction
             << "Invalid non-flat parcel count " << nParcels
@@ -355,21 +557,59 @@ static Foam::label dsmcReadNonFlatCount(Istream& is, const label maxBytes)
 }
 
 
+static void checkMigrationPacketEnd(ISpanStream& is, const label recvBytes)
+{
+    if (!is.good() || is.stdStream().tellg() != std::streampos(recvBytes))
+        FatalErrorInFunction << "Migration packet not consumed exactly (expected "
+            << recvBytes << " bytes)" << abort(FatalError);
+}
+
+
+static void checkMigrationRecvBytes
+(
+    const MPI_Status& status,
+    const label expectedBytes,
+    const label peer,
+    const char* route
+)
+{
+    int actualBytes = MPI_UNDEFINED;
+    if (MPI_Get_count(&status, MPI_BYTE, &actualBytes) != MPI_SUCCESS
+     || actualBytes != expectedBytes)
+    {
+        FatalErrorInFunction << "MPI received byte count mismatch on " << route
+            << " from rank " << peer << " (announced " << expectedBytes
+            << ", received " << actualBytes << ")" << abort(FatalError);
+    }
+}
+
+
 //- Read one length-framed record and return the parcel.
-static Foam::dsmcParcel* dsmcReadNonFlatRecord
+dsmcParcel* dsmcReplicatedMesh::readMigrationFrame
 (
     const polyMesh& mesh,
     Istream& is,
-    const label maxBytes,
-    const label recordi,
-    const label nRecords
+    label maxBytes,
+    label recordi,
+    label nRecords
 )
 {
     static thread_local DynamicList<char> recScratch;
 
+    label header[3]{};
+    is.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (!is.good() || header[0] != 2 || header[1] != recordi || (header[2] & ~1))
+        FatalErrorInFunction << "Invalid parcel frame version, ordinal or kind" << abort(FatalError);
+    if (header[2])
+    {
+        dsmcParcel::TransferData td{};
+        is.read(reinterpret_cast<char*>(&td), sizeof(td));
+        is.check("flat record in extended stream");
+        return dsmcParcel::unpackTransfer(mesh, td);
+    }
     label recLen = 0;
     is >> recLen;
-    if (recLen <= 0 || recLen > maxBytes)
+    if (recLen <= 0 || recLen > maxBytes || recLen > dynamic_cast<ISstream&>(is).stdStream().rdbuf()->in_avail())
     {
         FatalErrorInFunction
             << "Invalid non-flat record length " << recLen
@@ -378,6 +618,9 @@ static Foam::dsmcParcel* dsmcReadNonFlatRecord
             << abort(FatalError);
     }
 
+    // The length token is followed by a space and a parenthesized binary block.
+    if (dynamic_cast<ISstream&>(is).stdStream().rdbuf()->in_avail() - 3 < recLen)
+        FatalErrorInFunction << "Truncated migration frame" << abort(FatalError);
     recScratch.setSize(recLen);
     is.read(recScratch.data(), recLen);
 
@@ -389,11 +632,41 @@ static Foam::dsmcParcel* dsmcReadNonFlatRecord
 }
 
 
+// Runtime-only fvMesh data. Retain the declaration protocol for subsequent
+// checkpoints after a declared restart, even when local mesh generation is off.
+static const word declaredCheckpointKey("dsmcDeclaredProcessorCheckpoint");
+
+template<class Object>
+class CheckedProcessorObject : public Object
+{
+public:
+    using Object::Object;
+
+    bool writeObject(IOstream::streamFormat format, IOstream::versionNumber,
+        IOstream::compressionType compression) const override
+    {
+        return processorCloudIO::writeObjectChecked(*this, format, compression, this->type());
+    }
+};
+
+template<class T>
+using ProcessorField = CheckedProcessorObject<IOField<T>>;
+
+template<class GeoField>
+void addRegistryOutputNames(const fvMesh& mesh, wordHashSet& names)
+{
+    const auto fields = mesh.lookupClass<GeoField>();
+    for (auto it = fields.cbegin(); it != fields.cend(); ++it)
+        if (it()->writeOpt() == IOobject::AUTO_WRITE)
+            names.insert(it()->name());
+}
+
 template<class GeoField>
 label writeProcessorVolumeFields
 (
     const fvMesh& completeMesh,
-    const fvFieldDecomposer& decomposer
+    const fvFieldDecomposer& decomposer,
+    bool checkOutput
 )
 {
     HashTable<const GeoField*> fields = completeMesh.lookupClass<GeoField>();
@@ -412,7 +685,13 @@ label writeProcessorVolumeFields
         {
             continue;
         }
-        decomposer.decomposeField(field)().write();
+        const auto local = decomposer.decomposeField(field);
+        const bool written = checkOutput
+            ? processorCloudIO::writeObjectChecked(local(), local().time().writeFormat(),
+                local().time().writeCompression(), local().type())
+            : local().write();
+        if (checkOutput && !written)
+            FatalErrorInFunction << "Failed writing " << local().objectPath() << exit(FatalError);
         ++nWritten;
     }
 
@@ -506,7 +785,7 @@ dsmcReplicatedMesh::dsmcReplicatedMesh(dsmcCloud& cloud, const fvMesh& mesh)
     offloadChunkRecvReqs_(),
     offloadSendsPending_(false),
     offloadDispatchRate_(60e-9),
-    cellOwner_(mesh.nCells(), -1), localMesh_(mesh), myCells_(0),
+    cellOwner_(mesh.nCells(), -1), myCells_(0),
     localParticleCount_(0), allParticleCounts_(0),
     migrationWallTime_(0.0),
     migrationPackWallTime_(0.0),
@@ -581,6 +860,9 @@ dsmcReplicatedMesh::dsmcReplicatedMesh(dsmcCloud& cloud, const fvMesh& mesh)
     asyncRecvSize_(0),
     useNoAlltoall_(false),
     useFlatTransfer_(false),
+    dlbMigBatchBytes_(0),
+    dlbMigBatchRecordsTest_(0),
+    dlbMigVerify_(false),
     transferChunkBytes_(256*1024*1024),
     gatherCandidates_(false),
     overlapSizeExchange_(false),
@@ -633,7 +915,474 @@ dsmcReplicatedMesh::dsmcReplicatedMesh(dsmcCloud& cloud, const fvMesh& mesh)
 
 
 dsmcReplicatedMesh::~dsmcReplicatedMesh()
-{}
+{
+    if (cloudCellFaces::offsets == &cellFaceOffsets_)
+    {
+        cloudCellFaces::boundMesh = nullptr;
+        cloudCellFaces::offsets = cloudCellFaces::indices = nullptr;
+    }
+}
+
+
+// ============================================================================
+// Node-memory-aware initial partition (replicatedMeshInitialNodeMemoryBalance)
+// ============================================================================
+
+namespace
+{
+
+// Status broadcast with the METIS status when the node-memory plan failed
+// (distinct from every METIS_* code).
+constexpr int nodeMemErrorStatus = -1000;
+
+struct NodeMemPlan
+{
+    std::vector<std::string> hosts;        // per node, order of first rank
+    std::vector<int> nodeOfRank;
+    std::vector<int> ranksPerNode;
+    std::vector<int> firstRank, lastRank;  // per node
+    std::vector<double> totalBytes;        // per node (measured)
+    std::vector<double> availBytes;        // per node, used by the model
+    std::vector<double> measuredBytes;     // per node, measured (min over ranks)
+    std::vector<double> rankSpreadBytes;   // per node, max-min over its ranks
+    bool overridden;
+    double nParticles;
+    std::string nSource;
+    double bytesPerParcel;
+    double bytesPerCell;                   // d of the cell term, 0 = off
+    double minImbalanceBytes;
+    double toleranceBytes;                 // iteration stops at this predicted spread
+    int maxCalls;                          // 1 = single pass with the parcel-only shares
+    double maxShift;
+    dsmcNodeMem::ShareResult shares;       // parcel-only levelling (dead band, box)
+    std::vector<real_t> tpwgts;            // single pass only: empty unless shares.active
+    std::vector<double> cellExpected;      // expected parcels per cell, may be empty
+    dsmcNodeMem::IterationResult iter;     // maxCalls >= 2 and shares.active
+    std::vector<double> iterEdgecut, iterWall;   // per METIS call of the iteration
+    NodeMemPlan()
+    :
+        overridden(false), nParticles(0), bytesPerParcel(0), bytesPerCell(0),
+        minImbalanceBytes(0), toleranceBytes(0), maxCalls(1), maxShift(0)
+    {}
+};
+
+constexpr double GiBytes = 1073741824.0;
+
+// Global parcel count of the initial fill and, when known, the expected
+// parcels per cell.  Returns 0 when the count cannot be determined.
+double nodeMemInitialParticles
+(
+    const fvMesh& mesh,
+    dsmcCloud& cloud,
+    const dictionary& controls,
+    const scalar nOverride,
+    std::vector<double>& cellExpected,
+    std::string& source
+)
+{
+    cellExpected.clear();
+    const label nCells = mesh.nCells();
+
+    if (nOverride > 0)
+    {
+        source = "replicatedMeshInitialNodeMemParticles";
+        return nOverride;
+    }
+
+    if (cloud.size() > 0)
+    {
+        // Restart / full initial read: every rank holds the whole cloud
+        // when the partition is computed.
+        cellExpected.assign(nCells, 0.0);
+        double n = 0;
+        forAllIter(dsmcCloud, cloud, iter)
+        {
+            const label c = iter().cell();
+            if (c >= 0 && c < nCells)
+            {
+                cellExpected[c] += 1.0;
+            }
+            n += 1.0;
+        }
+        source = "actual parcels of the cloud held by rank 0";
+        return n;
+    }
+
+    // Same conditions as the in-solver fill selection in dsmcCloud.C
+    // (dsmcInSolverFill): key on, not a latestTime restart, no positions file.
+    if
+    (
+        controls.lookupOrDefault<bool>("dsmcInSolverFill", false)
+     && controls.lookupOrDefault<word>("startFrom", "startTime") != "latestTime"
+     && !isFile
+        (
+            mesh.time().path()/mesh.time().timeName()/"lagrangian"
+           /cloud.name()/"positions"
+        )
+    )
+    {
+        const fileName dictFile
+        (
+            mesh.time().path()/mesh.time().system()/"dsmcInitialiseDict"
+        );
+        if (!isFile(dictFile))
+        {
+            source = "unknown: dsmcInitialiseDict not found";
+            return 0;
+        }
+        scalar totalDensity = 0;
+        {
+            // Plain local file read, deliberately not an IOdictionary: this
+            // function runs on rank 0 only, and a registered IOdictionary read
+            // goes through Pstream once UPstream::init has run, which
+            // mismatches with the other ranks (message truncated).
+            IFstream dictStream(dictFile);
+            if (!dictStream.good())
+            {
+                source = "unknown: cannot open dsmcInitialiseDict";
+                return 0;
+            }
+            const dictionary initDict(dictStream);
+            if (!initDict.found("configurations"))
+            {
+                source = "unknown: no configurations entry in dsmcInitialiseDict";
+                return 0;
+            }
+            const PtrList<entry> configurations
+            (
+                initDict.lookup("configurations")
+            );
+            if (configurations.size() == 0)
+            {
+                source = "unknown: empty configurations list";
+                return 0;
+            }
+            forAll(configurations, i)
+            {
+                const dictionary& cd = configurations[i].dict();
+                const word type(cd.lookup("type"));
+                if (type != "dsmcMeshFill" || !cd.found("numberDensities"))
+                {
+                    source = "unknown: configuration type " + std::string(type)
+                           + " is not predicted";
+                    return 0;
+                }
+                const dictionary& nd = cd.subDict("numberDensities");
+                forAllConstIter(dictionary, nd, iter)
+                {
+                    totalDensity += readScalar(nd.lookup(iter().keyword()));
+                }
+            }
+        }
+        const scalarField& volumes = mesh.cellVolumes();
+        cellExpected.assign(nCells, 0.0);
+        double n = 0;
+        for (label c = 0; c < nCells; ++c)
+        {
+            const scalar weight = cloud.nParticles(c);
+            if (!(weight > 0))
+            {
+                cellExpected.clear();
+                source = "unknown: non-positive parcel weight in cell "
+                       + std::to_string(c);
+                return 0;
+            }
+            cellExpected[c] = totalDensity*volumes[c]/weight;
+            n += cellExpected[c];
+        }
+        source = "dsmcInitialiseDict dsmcMeshFill, sum over cells of "
+                 "n*V/nParticles (expectation of the stochastic rounding)";
+        return n;
+    }
+
+    source = "unknown: no cloud and no in-solver fill";
+    return 0;
+}
+
+// Rank 0 only.  Fills the plan from the gathered host / memory data, prints
+// the input half of the log block.  Returns METIS_OK, or nodeMemErrorStatus after
+// printing the reason.
+int nodeMemBuildPlan
+(
+    NodeMemPlan& plan,
+    const std::vector<std::string>& hostOfRank,
+    const std::vector<long long>& totalKiB,
+    const std::vector<long long>& availKiB,
+    const scalarList& testAvailGiB,
+    const fvMesh& mesh,
+    dsmcCloud& cloud,
+    const dictionary& controls,
+    const scalar nOverride,
+    const scalar bytesPerParcel,
+    const scalar bytesPerCell,
+    const scalar minImbalanceGiB,
+    const scalar toleranceGiB,
+    const label maxCalls,
+    const scalar maxShift
+)
+{
+    const int nRanks = int(hostOfRank.size());
+    dsmcNodeMem::groupByHost
+    (
+        hostOfRank, plan.nodeOfRank, plan.hosts, plan.ranksPerNode
+    );
+    const int K = int(plan.hosts.size());
+    plan.totalBytes.assign(K, 0.0);
+    plan.measuredBytes.assign(K, 1e300);
+    plan.rankSpreadBytes.assign(K, 0.0);
+    plan.firstRank.assign(K, nRanks);
+    plan.lastRank.assign(K, -1);
+    std::vector<double> maxAvail(K, 0.0);
+    for (int r = 0; r < nRanks; ++r)
+    {
+        const int n = plan.nodeOfRank[r];
+        if (totalKiB[r] < 0 || availKiB[r] < 0)
+        {
+            Info<< "Initial node memory: ERROR: rank " << r << " on host "
+                << hostOfRank[r].c_str() << " could not read MemTotal/MemAvailable"
+                << " from /proc/meminfo" << endl;
+            return nodeMemErrorStatus;
+        }
+        plan.totalBytes[n] = std::max(plan.totalBytes[n], 1024.0*totalKiB[r]);
+        plan.measuredBytes[n] = std::min(plan.measuredBytes[n], 1024.0*availKiB[r]);
+        maxAvail[n] = std::max(maxAvail[n], 1024.0*availKiB[r]);
+        plan.firstRank[n] = std::min(plan.firstRank[n], r);
+        plan.lastRank[n] = std::max(plan.lastRank[n], r);
+    }
+    for (int n = 0; n < K; ++n)
+    {
+        plan.rankSpreadBytes[n] = maxAvail[n] - plan.measuredBytes[n];
+    }
+    plan.availBytes = plan.measuredBytes;
+    plan.overridden = testAvailGiB.size() > 0;
+    if (plan.overridden)
+    {
+        if (testAvailGiB.size() != K)
+        {
+            Info<< "Initial node memory: ERROR: "
+                << "replicatedMeshInitialNodeMemTestAvailableGiB has "
+                << testAvailGiB.size() << " values but " << K
+                << " node(s) were found" << endl;
+            return nodeMemErrorStatus;
+        }
+        for (int n = 0; n < K; ++n)
+        {
+            if (!(testAvailGiB[n] >= 0) || !std::isfinite(testAvailGiB[n]))
+            {
+                Info<< "Initial node memory: ERROR: invalid test value "
+                    << testAvailGiB[n] << endl;
+                return nodeMemErrorStatus;
+            }
+            plan.availBytes[n] = testAvailGiB[n]*GiBytes;
+        }
+    }
+
+    plan.bytesPerParcel = bytesPerParcel;
+    plan.bytesPerCell = bytesPerCell;
+    plan.minImbalanceBytes = minImbalanceGiB*GiBytes;
+    plan.toleranceBytes = toleranceGiB*GiBytes;
+    plan.maxCalls = int(maxCalls);
+    plan.maxShift = maxShift;
+    plan.nParticles = nodeMemInitialParticles
+    (
+        mesh, cloud, controls, nOverride, plan.cellExpected, plan.nSource
+    );
+
+    Info<< "Initial node memory: " << nRanks << " ranks on " << K
+        << " node(s); MemAvailable " << (plan.overridden
+            ? "OVERRIDDEN by replicatedMeshInitialNodeMemTestAvailableGiB"
+            : "measured from /proc/meminfo (not cgroup-aware) after a barrier,"
+              " minimum over the ranks of the node") << endl;
+    for (int n = 0; n < K; ++n)
+    {
+        Info<< "Initial node memory: node " << n << " host=" << plan.hosts[n].c_str()
+            << " ranks=" << plan.firstRank[n] << ".." << plan.lastRank[n]
+            << " (" << plan.ranksPerNode[n] << ")"
+            << " MemTotal=" << plan.totalBytes[n]/GiBytes << " GiB"
+            << " MemAvailable.measured=" << plan.measuredBytes[n]/GiBytes
+            << " GiB (rank spread " << plan.rankSpreadBytes[n]/GiBytes << ")"
+            << " MemAvailable.used=" << plan.availBytes[n]/GiBytes << " GiB"
+            << endl;
+    }
+    Info<< "Initial node memory: model F_n = A_n - c*P_n - d*C_n (P_n parcels, "
+        << "C_n owned cells of node n; the fixed part common to equal nodes "
+        << "is not included); N="
+        << int64Word(int64_t(plan.nParticles)) << " (" << plan.nSource.c_str() << ") c="
+        << plan.bytesPerParcel << " B/parcel (c*N="
+        << plan.bytesPerParcel*plan.nParticles/GiBytes << " GiB) d="
+        << plan.bytesPerCell << " B/cell"
+        << " deadBand=" << minImbalanceGiB << " GiB maxShift=" << maxShift
+        << " tolerance=" << toleranceGiB << " GiB maxMetisCalls=" << maxCalls
+        << (maxCalls <= 1 ? " (single pass, parcel term only, cell term used"
+                            " for the report only)" : " (iteration with the "
+                            "cell term)")
+        << endl;
+
+    if (K < 2)
+    {
+        plan.shares = dsmcNodeMem::computeNodeShares
+        (
+            plan.ranksPerNode, plan.availBytes, 0, bytesPerParcel, 0, maxShift
+        );
+        Info<< "Initial node memory: no-op, " << plan.shares.reason.c_str()
+            << " (shares stay uniform, METIS called without tpwgts)" << endl;
+        return METIS_OK;
+    }
+    if (!(plan.nParticles > 0))
+    {
+        plan.shares = dsmcNodeMem::computeNodeShares
+        (
+            plan.ranksPerNode, plan.availBytes, 0, bytesPerParcel, 0, maxShift
+        );
+        Info<< "Initial node memory: no-op, the particle count N is "
+            << "unknown or zero (" << plan.nSource.c_str()
+            << "); shares stay uniform, METIS called without tpwgts" << endl;
+        return METIS_OK;
+    }
+
+    plan.shares = dsmcNodeMem::computeNodeShares
+    (
+        plan.ranksPerNode, plan.availBytes, plan.nParticles,
+        bytesPerParcel, plan.minImbalanceBytes, maxShift
+    );
+    Info<< "Initial node memory: spread max-min MemAvailable = "
+        << plan.shares.spreadBytes/GiBytes << " GiB, decision: "
+        << (plan.shares.active ? "ACTIVE" : "inactive") << " ("
+        << plan.shares.reason.c_str() << ")" << endl;
+    for (int n = 0; n < K; ++n)
+    {
+        Info<< "Initial node memory: node " << n
+            << " uniform=" << plan.shares.uniform[n]
+            << " raw=" << plan.shares.raw[n]
+            << " final=" << plan.shares.shares[n]
+            << (plan.shares.atBound[n] ? " (at MaxShift bound)" : "")
+            << " target growth c*N*s=" << plan.bytesPerParcel*plan.nParticles
+               *plan.shares.shares[n]/GiBytes << " GiB"
+            << " predicted free after fill="
+            << (plan.availBytes[n] - plan.bytesPerParcel*plan.nParticles
+               *plan.shares.shares[n])/GiBytes << " GiB" << endl;
+    }
+    if (plan.shares.active && plan.maxCalls >= 2)
+    {
+        Info<< "Initial node memory: the shares above are the parcel-only "
+            << "levelling (the stage-1 shares); they are METIS call 1, and "
+            << "the owned cells of every METIS result correct them in the "
+            << "following calls" << endl;
+    }
+    else if (plan.shares.active)
+    {
+        std::vector<double> w = dsmcNodeMem::partWeights
+        (
+            plan.nodeOfRank, plan.ranksPerNode, plan.shares.shares
+        );
+        plan.tpwgts.resize(w.size());
+        long double sum = 0;
+        for (std::size_t i = 0; i < w.size(); ++i)
+        {
+            plan.tpwgts[i] = real_t(w[i]);
+            sum += plan.tpwgts[i];
+        }
+        Info<< "Initial node memory: METIS tpwgts (real_t " << label(8*sizeof(real_t))
+            << " bit, sum " << double(sum) << "):";
+        for (std::size_t i = 0; i < w.size(); ++i)
+        {
+            Info<< " r" << i << "=" << plan.tpwgts[i];
+        }
+        Info<< endl;
+    }
+    else
+    {
+        Info<< "Initial node memory: METIS called without tpwgts, the "
+            << "partition is the volume-weighted one" << endl;
+    }
+    return METIS_OK;
+}
+
+// Rank 0 only: owned cells, volume share and predicted parcels per node of
+// one METIS result (parcels = N x the per-cell expectation share, or the
+// volume share where no per-cell expectation exists).
+template<class PartList, class VolumeField>
+void nodeMemCount
+(
+    const NodeMemPlan& plan,
+    const PartList& part,
+    const VolumeField& volumes,
+    const label nCells,
+    std::vector<double>& cellsOut,
+    std::vector<double>& parcelsOut,
+    std::vector<double>& volShareOut,
+    bool& haveParcels
+)
+{
+    const int K = int(plan.hosts.size());
+    std::vector<label> cells(K, 0);
+    std::vector<long double> vol(K, 0.0L), parcels(K, 0.0L);
+    long double totalVol = 0, totalParcels = 0;
+    for (label c = 0; c < nCells; ++c)
+    {
+        const int n = plan.nodeOfRank[part[c]];
+        ++cells[n];
+        vol[n] += volumes[c];
+        totalVol += volumes[c];
+        if (!plan.cellExpected.empty())
+        {
+            parcels[n] += plan.cellExpected[c];
+            totalParcels += plan.cellExpected[c];
+        }
+    }
+    haveParcels = !plan.cellExpected.empty() && totalParcels > 0;
+    cellsOut.assign(K, 0.0);
+    parcelsOut.assign(K, 0.0);
+    volShareOut.assign(K, 0.0);
+    for (int n = 0; n < K; ++n)
+    {
+        volShareOut[n] = double(vol[n]/totalVol);
+        const double parcelShare = haveParcels ? double(parcels[n]/totalParcels)
+                                                : volShareOut[n];
+        cellsOut[n] = double(cells[n]);
+        parcelsOut[n] = plan.nParticles*parcelShare;
+    }
+}
+
+// Rank 0 only, after METIS (final partition): achieved volume, cells, predicted
+// parcels and predicted free memory per node.  target = the shares handed to
+// METIS for this partition.
+template<class PartList, class VolumeField>
+void nodeMemReport
+(
+    const NodeMemPlan& plan,
+    const PartList& part,
+    const VolumeField& volumes,
+    const label nCells,
+    const std::vector<double>& target
+)
+{
+    const int K = int(plan.hosts.size());
+    std::vector<double> cells, parcels, volShare;
+    bool haveParcels = false;
+    nodeMemCount(plan, part, volumes, nCells, cells, parcels, volShare, haveParcels);
+    for (int n = 0; n < K; ++n)
+    {
+        const double parcelShare =
+            plan.nParticles > 0 ? parcels[n]/plan.nParticles : volShare[n];
+        const double growth = plan.bytesPerParcel*parcels[n]
+                            + plan.bytesPerCell*cells[n];
+        Info<< "Initial node memory: achieved node " << n
+            << " cells=" << label(cells[n])
+            << " volumeShare=" << volShare[n]
+            << " parcelShare=" << parcelShare
+            << (haveParcels ? " (per-cell expectation)"
+                            : " (= volume share, no per-cell expectation)")
+            << " target=" << target[n]
+            << " predicted growth c*P+d*C=" << growth/GiBytes << " GiB"
+            << " predicted free after fill (without the common fixed part)="
+            << (plan.availBytes[n] - growth)/GiBytes << " GiB"
+            << " predicted parcels="
+            << int64Word(int64_t(parcels[n] + 0.5)) << endl;
+    }
+}
+
+} // End anonymous namespace
 
 
 // ============================================================================
@@ -643,69 +1392,524 @@ dsmcReplicatedMesh::~dsmcReplicatedMesh()
 void dsmcReplicatedMesh::computeCellOwnerScotch()
 {
     const label nCells = mesh_.nCells();
+    const dictionary& controls = mesh_.time().controlDict();
     const word decompMethod =
-        mesh_.time().controlDict().lookupOrDefault<word>
-        ("replicatedMeshDecompMethod", "block");
+        controls.lookupOrDefault<word>("replicatedMeshDecompMethod", "block");
+    const bool volumeWeights = controls.lookupOrDefault<bool>
+    (
+        "replicatedMeshInitialVolumeWeights", false
+    );
+    if (volumeWeights && decompMethod != "metis")
+    {
+        FatalErrorInFunction
+            << "replicatedMeshInitialVolumeWeights requires "
+            << "replicatedMeshDecompMethod metis"
+            << exit(FatalError);
+    }
+
+    // Node-memory-aware target part weights on top of the volume weights.
+    // Every rank reads the same controlDict, so every rank takes the same
+    // branch (the collectives below are entered by all ranks or by none).
+    const bool nodeMemBalance = controls.lookupOrDefault<bool>
+    (
+        "replicatedMeshInitialNodeMemoryBalance", false
+    );
+    if (nodeMemBalance && !volumeWeights)
+    {
+        FatalErrorInFunction
+            << "replicatedMeshInitialNodeMemoryBalance requires "
+            << "replicatedMeshInitialVolumeWeights true and "
+            << "replicatedMeshDecompMethod metis (more than one rank)"
+            << exit(FatalError);
+    }
+    scalar nmBytesPerParcel = 200;
+    scalar nmBytesPerCell = 950;
+    scalar nmToleranceGiB = 4;
+    label nmMaxCalls = 3;
+    scalar nmMinImbalanceGiB = 16;
+    scalar nmMaxShift = 0.15;
+    scalar nmParticlesOverride = 0;
+    label nmTestRanksPerNode = 0;
+    scalarList nmTestAvailGiB;
+    if (nodeMemBalance)
+    {
+        nmBytesPerParcel = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemBytesPerParcel", 200);
+        nmBytesPerCell = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemBytesPerCell", 950);
+        nmToleranceGiB = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemToleranceGiB", 4);
+        nmMaxCalls = controls.lookupOrDefault<label>
+            ("replicatedMeshInitialNodeMemMaxMetisCalls", 3);
+        nmMinImbalanceGiB = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemMinImbalanceGiB", 16);
+        nmMaxShift = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemMaxShift", 0.15);
+        nmParticlesOverride = controls.lookupOrDefault<scalar>
+            ("replicatedMeshInitialNodeMemParticles", 0);
+        nmTestRanksPerNode = controls.lookupOrDefault<label>
+            ("replicatedMeshInitialNodeMemTestRanksPerNode", 0);
+        if (controls.found("replicatedMeshInitialNodeMemTestAvailableGiB"))
+        {
+            nmTestAvailGiB = scalarList
+            (
+                controls.lookup("replicatedMeshInitialNodeMemTestAvailableGiB")
+            );
+        }
+        if
+        (
+            !std::isfinite(nmBytesPerParcel) || nmBytesPerParcel <= 0
+         || !std::isfinite(nmBytesPerCell) || nmBytesPerCell < 0
+         || !std::isfinite(nmToleranceGiB) || nmToleranceGiB < 0
+         || nmMaxCalls < 1 || nmMaxCalls > 10
+         || !std::isfinite(nmMinImbalanceGiB) || nmMinImbalanceGiB < 0
+         || !std::isfinite(nmMaxShift) || nmMaxShift <= 0 || nmMaxShift >= 1
+         || !std::isfinite(nmParticlesOverride) || nmParticlesOverride < 0
+         || nmTestRanksPerNode < 0
+        )
+        {
+            FatalErrorInFunction
+                << "invalid replicatedMeshInitialNodeMem* value: "
+                << "BytesPerParcel " << nmBytesPerParcel << " (must be > 0), "
+                << "BytesPerCell " << nmBytesPerCell << " (>= 0), "
+                << "ToleranceGiB " << nmToleranceGiB << " (>= 0), "
+                << "MaxMetisCalls " << nmMaxCalls << " (1 <= n <= 10), "
+                << "MinImbalanceGiB " << nmMinImbalanceGiB << " (>= 0), "
+                << "MaxShift " << nmMaxShift << " (0 < x < 1), "
+                << "Particles " << nmParticlesOverride << " (>= 0), "
+                << "TestRanksPerNode " << nmTestRanksPerNode << " (>= 0)"
+                << exit(FatalError);
+        }
+    }
 
     if (decompMethod == "metis")
     {
-        // Serial METIS on rank 0, broadcast result
+        static_assert(std::is_same<idx_t, int>::value, "METIS requires int32 idx_t");
+        constexpr auto idxMax = std::numeric_limits<idx_t>::max();
         const label nIntFaces = mesh_.nInternalFaces();
-        const labelList& faceOwner = mesh_.faceOwner();
-        const labelList& faceNei = mesh_.faceNeighbour();
-
-        // Build CSR adjacency
-        labelList cellDeg(nCells, 0);
-        for (label fi = 0; fi < nIntFaces; ++fi)
+        if (nCells < nProcs_ || nCells >= idxMax || nIntFaces > idxMax/2)
         {
-            ++cellDeg[faceOwner[fi]];
-            ++cellDeg[faceNei[fi]];
+            FatalErrorInFunction
+                << "Invalid initial METIS graph size: cells=" << nCells
+                << ", internal faces=" << nIntFaces << ", ranks=" << nProcs_
+                << exit(FatalError);
         }
-        List<idx_t> xadj(nCells + 1);
-        xadj[0] = 0;
-        for (label i = 0; i < nCells; ++i)
-            xadj[i+1] = xadj[i] + cellDeg[i];
 
-        List<idx_t> adjncy(xadj[nCells]);
-        labelList off(nCells, 0);
-        for (label i = 0; i < nCells; ++i) off[i] = xadj[i];
-        for (label fi = 0; fi < nIntFaces; ++fi)
+        labelList cellDeg, off;
+        List<idx_t> xadj, adjncy;
+        int status = METIS_OK;
+        if (myRank_ == 0)
         {
-            const label own = faceOwner[fi];
-            const label nei = faceNei[fi];
-            adjncy[off[own]++] = nei;
-            adjncy[off[nei]++] = own;
+            try
+            {
+                const labelList& faceOwner = mesh_.faceOwner();
+                const labelList& faceNei = mesh_.faceNeighbour();
+
+                cellDeg.setSize(nCells, 0);
+                for (label fi = 0; fi < nIntFaces; ++fi)
+                {
+                    ++cellDeg[faceOwner[fi]];
+                    ++cellDeg[faceNei[fi]];
+                }
+                xadj.setSize(nCells + 1);
+                xadj[0] = 0;
+                for (label i = 0; i < nCells; ++i)
+                    xadj[i+1] = xadj[i] + cellDeg[i];
+
+                adjncy.setSize(xadj[nCells]);
+                off.setSize(nCells);
+                for (label i = 0; i < nCells; ++i) off[i] = xadj[i];
+                for (label fi = 0; fi < nIntFaces; ++fi)
+                {
+                    const label own = faceOwner[fi];
+                    const label nei = faceNei[fi];
+                    adjncy[off[own]++] = nei;
+                    adjncy[off[nei]++] = own;
+                }
+            }
+            catch (const std::bad_alloc&)
+            {
+                status = METIS_ERROR_MEMORY;
+            }
+        }
+        if (controls.lookupOrDefault<bool>("replicatedMeshInitialCSRDiagnostics", false))
+        {
+            std::fprintf(stderr, "Initial METIS: rank=%d csrBuilt=%d cellDeg=%d xadj=%d adjncy=%d off=%d\n",
+                int(myRank_), int(myRank_ == 0 && status == METIS_OK),
+                cellDeg.size(), xadj.size(), adjncy.size(), off.size());
+        }
+
+        dsmcMemProfile::mark("RM decomposition: metis CSR (cellDeg/xadj/adjncy/off) built");
+
+        // Host name and MemTotal / MemAvailable of every rank, gathered on
+        // rank 0 (two collectives, entered by all ranks iff the switch is on).
+        std::vector<std::string> nmHostOfRank;
+        std::vector<long long> nmTotalKiB;
+        std::vector<long long> nmAvailKiB;
+        if (nodeMemBalance)
+        {
+            MPI_Barrier(MPI_COMM_WORLD);
+            char host[64];
+            std::memset(host, 0, sizeof(host));
+            if (nmTestRanksPerNode > 0)
+            {
+                std::snprintf
+                (
+                    host, sizeof(host), "vnode%d",
+                    int(myRank_/nmTestRanksPerNode)
+                );
+            }
+            else
+            {
+                ::gethostname(host, sizeof(host) - 1);
+            }
+            long long mem[2] =
+            {
+                dsmcNodeMem::readMeminfoKiB("MemTotal"),
+                dsmcNodeMem::readMeminfoKiB("MemAvailable")
+            };
+            std::vector<char> hostAll(myRank_ == 0 ? 64*nProcs_ : 0);
+            std::vector<long long> memAll(myRank_ == 0 ? 2*nProcs_ : 0);
+            MPI_Gather
+            (
+                host, 64, MPI_CHAR, hostAll.data(), 64, MPI_CHAR,
+                0, MPI_COMM_WORLD
+            );
+            MPI_Gather
+            (
+                mem, 2, MPI_LONG_LONG, memAll.data(), 2, MPI_LONG_LONG,
+                0, MPI_COMM_WORLD
+            );
+            if (myRank_ == 0)
+            {
+                for (label r = 0; r < nProcs_; ++r)
+                {
+                    hostAll[64*r + 63] = '\0';
+                    nmHostOfRank.push_back(std::string(&hostAll[64*r]));
+                    nmTotalKiB.push_back(memAll[2*r]);
+                    nmAvailKiB.push_back(memAll[2*r + 1]);
+                }
+            }
         }
 
         List<idx_t> part(nCells, 0);
+        NodeMemPlan nmPlan;
         if (myRank_ == 0)
         {
-            idx_t nvtxs = nCells;
-            idx_t nparts = nProcs_;
-            idx_t ncon = 1;
+            const auto start = std::chrono::steady_clock::now();
+            const bool volumeDiagnostics = volumeWeights
+                || controls.lookupOrDefault<bool>
+                (
+                    "replicatedMeshInitialVolumeDiagnostics", false
+                );
+            const scalarField* volumes = nullptr;
+            long double totalVolume = 0;
+            if (status == METIS_OK && volumeDiagnostics)
+            {
+                volumes = &mesh_.cellVolumes();
+                forAll(*volumes, cellI)
+                {
+                    const scalar volume = (*volumes)[cellI];
+                    if (!std::isfinite(volume) || volume <= 0)
+                    {
+                        Info<< "Initial METIS: invalid volume in cell "
+                            << cellI << ": " << volume << endl;
+                        status = METIS_ERROR_INPUT;
+                        break;
+                    }
+                    totalVolume += volume;
+                }
+                if (!std::isfinite(totalVolume) || totalVolume <= 0)
+                {
+                    status = METIS_ERROR_INPUT;
+                }
+            }
+
+            List<idx_t> weights;
+            std::int64_t weightSum = 0;
+            if (status == METIS_OK && volumeWeights)
+            {
+                weights.setSize(nCells);
+                const std::int64_t budget = std::int64_t(idxMax) - nCells;
+                forAll(weights, cellI)
+                {
+                    // Reserve one unit per vertex. Floor each fractional
+                    // share to keep the aggregate within METIS's idx_t.
+                    const long double increment =
+                        ((*volumes)[cellI]/totalVolume)*budget;
+                    const std::int64_t weight = 1 + std::int64_t(increment);
+                    weightSum += weight;
+                    if (weightSum > idxMax)
+                    {
+                        status = METIS_ERROR_INPUT;
+                        break;
+                    }
+                    weights[cellI] = idx_t(weight);
+                }
+            }
+
+            if (status == METIS_OK && nodeMemBalance)
+            {
+                status = nodeMemBuildPlan
+                (
+                    nmPlan, nmHostOfRank, nmTotalKiB, nmAvailKiB,
+                    nmTestAvailGiB, mesh_, cloud_, controls,
+                    nmParticlesOverride, nmBytesPerParcel, nmBytesPerCell,
+                    nmMinImbalanceGiB, nmToleranceGiB, nmMaxCalls, nmMaxShift
+                );
+            }
+
             idx_t edgecut = 0;
-            idx_t options[METIS_NOPTIONS];
-            METIS_SetDefaultOptions(options);
-            options[METIS_OPTION_SEED] = 42;
 
-            METIS_PartGraphKway
-            (
-                &nvtxs, &ncon, xadj.data(), adjncy.data(),
-                nullptr, nullptr, nullptr,
-                &nparts, nullptr, nullptr, options,
-                &edgecut, part.data()
-            );
+            // One METIS call with the given part weights (nullptr = equal).
+            auto runMetis = [&](real_t* tp, List<idx_t>& partOut, idx_t& ec)
+            {
+                idx_t nvtxs = nCells;
+                idx_t nparts = nProcs_;
+                idx_t ncon = 1;
+                idx_t options[METIS_NOPTIONS];
+                METIS_SetDefaultOptions(options);
+                options[METIS_OPTION_SEED] = 42;
 
+                return METIS_PartGraphKway
+                (
+                    &nvtxs, &ncon, xadj.data(), adjncy.data(),
+                    volumeWeights ? weights.data() : nullptr, nullptr, nullptr,
+                    &nparts, tp, nullptr, options,
+                    &ec, partOut.data()
+                );
+            };
+            auto ownersValid = [&](const List<idx_t>& partIn)
+            {
+                forAll(partIn, cellI)
+                {
+                    if (partIn[cellI] < 0 || partIn[cellI] >= nProcs_)
+                    {
+                        Info<< "Initial METIS: invalid owner in cell "
+                            << cellI << ": " << partIn[cellI] << endl;
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            std::vector<double> chosenTarget;   // shares handed to METIS for `part`
+            const bool nmIterate = status == METIS_OK && nodeMemBalance
+                && nmPlan.shares.active && nmPlan.maxCalls >= 2;
+            if (nmIterate)
+            {
+                // Node-memory iteration: METIS with tpwgts -> owned cells and
+                // predicted parcels per node -> predicted free memory ->
+                // corrected shares -> METIS again.  Rank 0 only, no collective
+                // inside; the status and the partition are broadcast below.
+                std::vector<List<idx_t>> iterParts;
+                std::vector<idx_t> iterEdgecut;
+                int evalStatus = METIS_OK;
+                const int K = int(nmPlan.hosts.size());
+                dsmcNodeMem::IterationSetup setup;
+                setup.ranks = nmPlan.ranksPerNode;
+                setup.avail = nmPlan.availBytes;
+                setup.nParticles = nmPlan.nParticles;
+                setup.bytesPerParcel = nmPlan.bytesPerParcel;
+                setup.bytesPerCell = nmPlan.bytesPerCell;
+                setup.toleranceBytes = nmPlan.toleranceBytes;
+                setup.maxShift = nmPlan.maxShift;
+                setup.maxCalls = nmPlan.maxCalls;
+                // call 1 = the parcel-only levelling (the stage-1 shares), so that
+                // MaxMetisCalls 1 and the first call of the iteration are the same
+                // METIS call; the cell term corrects from there
+                setup.firstShares = nmPlan.shares.shares;
+                dsmcNodeMem::NodeEvaluator evaluator =
+                [&](const std::vector<double>& shares, bool uniform,
+                    std::vector<double>& cellsOut, std::vector<double>& parcelsOut)
+                {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::vector<real_t> tp;
+                    if (!uniform)
+                    {
+                        const std::vector<double> w = dsmcNodeMem::partWeights
+                        (
+                            nmPlan.nodeOfRank, nmPlan.ranksPerNode, shares
+                        );
+                        tp.resize(w.size());
+                        for (std::size_t i = 0; i < w.size(); ++i)
+                        {
+                            tp[i] = real_t(w[i]);
+                        }
+                    }
+                    List<idx_t> partNow(nCells, 0);
+                    idx_t ec = 0;
+                    evalStatus = runMetis(uniform ? nullptr : tp.data(), partNow, ec);
+                    if (evalStatus != METIS_OK)
+                    {
+                        return false;
+                    }
+                    if (!ownersValid(partNow))
+                    {
+                        evalStatus = METIS_ERROR;
+                        return false;
+                    }
+                    std::vector<double> volShare;
+                    bool haveParcels = false;
+                    nodeMemCount
+                    (
+                        nmPlan, partNow, *volumes, nCells,
+                        cellsOut, parcelsOut, volShare, haveParcels
+                    );
+                    const double wall = std::chrono::duration<double>
+                        (std::chrono::steady_clock::now() - t0).count();
+                    nmPlan.iterEdgecut.push_back(double(ec));
+                    nmPlan.iterWall.push_back(wall);
+                    Info<< "Initial node memory: METIS call "
+                        << label(iterParts.size() + 1) << " of at most "
+                        << nmPlan.maxCalls << ": "
+                        << (uniform ? "uniform shares (volume-weighted partition)"
+                            : (iterParts.empty()
+                                ? "parcel-only levelled shares (the stage-1 shares)"
+                                : "corrected shares"))
+                        << " edgecut=" << ec << " wall=" << wall << " s" << endl;
+                    for (int n = 0; n < K; ++n)
+                    {
+                        Info<< "Initial node memory:   call "
+                            << label(iterParts.size() + 1) << " node " << n
+                            << " target=" << shares[n]
+                            << " achieved cells=" << label(cellsOut[n])
+                            << " volumeShare=" << volShare[n]
+                            << " predicted parcels="
+                            << int64Word(int64_t(parcelsOut[n] + 0.5))
+                            << " predicted free (c*P+d*C, without the common "
+                            << "fixed part)="
+                            << (nmPlan.availBytes[n]
+                               - nmPlan.bytesPerParcel*parcelsOut[n]
+                               - nmPlan.bytesPerCell*cellsOut[n])/GiBytes
+                            << " GiB" << endl;
+                    }
+                    iterParts.push_back(partNow);
+                    iterEdgecut.push_back(ec);
+                    return true;
+                };
+                nmPlan.iter = dsmcNodeMem::iterateShares(setup, evaluator);
+                if (nmPlan.iter.failed)
+                {
+                    status = (evalStatus != METIS_OK) ? evalStatus : METIS_ERROR;
+                }
+                else
+                {
+                    const dsmcNodeMem::IterationResult& it = nmPlan.iter;
+                    Info<< "Initial node memory: iteration summary ("
+                        << it.points.size() << " METIS call(s), stop: "
+                        << it.stopReason.c_str() << ")" << endl;
+                    for (std::size_t k = 0; k < it.points.size(); ++k)
+                    {
+                        const dsmcNodeMem::NodePoint& pt = it.points[k];
+                        Info<< "Initial node memory:   call " << label(k + 1)
+                            << (label(k) == it.best ? " (CHOSEN)" : "")
+                            << " predicted spread max-min free="
+                            << pt.spread/GiBytes << " GiB; shares";
+                        for (int n = 0; n < K; ++n)
+                        {
+                            Info<< " " << pt.shares[n]
+                                << (pt.atBound[n] ? "(bound)" : "");
+                        }
+                        Info<< "; cells";
+                        for (int n = 0; n < K; ++n)
+                        {
+                            Info<< " " << label(pt.cells[n]);
+                        }
+                        Info<< "; sensitivity W=-dF/ds [GiB]";
+                        for (int n = 0; n < K; ++n)
+                        {
+                            Info<< " " << pt.W[n]/GiBytes;
+                        }
+                        Info<< endl;
+                    }
+                    const std::size_t best = std::size_t(it.best);
+                    part = iterParts[best];
+                    edgecut = iterEdgecut[best];
+                    chosenTarget = it.points[best].shares;
+                    Info<< "Initial node memory: chosen call " << label(best + 1)
+                        << " (smallest predicted spread "
+                        << it.points[best].spread/GiBytes << " GiB; tolerance "
+                        << nmPlan.toleranceBytes/GiBytes << " GiB; call 1: "
+                        << it.points[0].spread/GiBytes << " GiB)" << endl;
+                }
+            }
+            else if (status == METIS_OK)
+            {
+                status = runMetis
+                (
+                    nmPlan.tpwgts.empty() ? nullptr : nmPlan.tpwgts.data(),
+                    part, edgecut
+                );
+                if (status == METIS_OK && !ownersValid(part))
+                {
+                    status = METIS_ERROR;
+                }
+                chosenTarget = nmPlan.shares.shares;
+            }
+            if (status == METIS_OK && volumeDiagnostics)
+            {
+                labelList cellCounts(nProcs_, 0);
+                List<long double> rankVolumes(nProcs_, 0.0L);
+                List<idx_t> rankWeights(nProcs_, 0);
+                forAll(part, cellI)
+                {
+                    const label rank = part[cellI];
+                    ++cellCounts[rank];
+                    rankVolumes[rank] += (*volumes)[cellI];
+                    rankWeights[rank] += volumeWeights ? weights[cellI] : 1;
+                }
+                Info<< "Initial METIS: volumeWeights=" << volumeWeights
+                    << " edgecut=" << edgecut
+                    << " weightSum=" << int64Word(volumeWeights ? weightSum : nCells)
+                    << " wall=" << std::chrono::duration<double>
+                       (std::chrono::steady_clock::now() - start).count()
+                    << endl;
+                forAll(cellCounts, rank)
+                {
+                    Info<< "Initial METIS: rank=" << rank
+                        << " cells=" << cellCounts[rank]
+                        << " volume=" << scalar(rankVolumes[rank])
+                        << " volumeFraction=" << scalar(rankVolumes[rank]/totalVolume)
+                        << " weight=" << rankWeights[rank] << endl;
+                }
+                if (nodeMemBalance)
+                {
+                    nodeMemReport(nmPlan, part, *volumes, nCells, chosenTarget);
+                }
+            }
+        }
+        MPI_Bcast(&status, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (status == nodeMemErrorStatus)
+        {
+            FatalErrorInFunction
+                << "replicatedMeshInitialNodeMemoryBalance failed (invalid "
+                << "node memory measurement or test values, see the "
+                << "'Initial node memory: ERROR' line of rank 0)"
+                << exit(FatalError);
+        }
+        if (status != METIS_OK)
+        {
+            FatalErrorInFunction
+                << "Initial METIS partition failed, status " << status
+                << exit(FatalError);
+        }
+        MPI_Bcast(part.data(), nCells, MPI_INT, 0, MPI_COMM_WORLD);
+        forAll(cellOwner_, i)
+        {
+            cellOwner_[i] = label(part[i]);
+        }
+        if (myRank_ == 0)
+        {
             Info<< "Replicated mesh: METIS decomposition complete, "
                 << nCells << " cells -> " << nProcs_ << " ranks" << endl;
         }
-        MPI_Bcast(part.data(), nCells, MPI_INT, 0, MPI_COMM_WORLD);
-        forAll(cellOwner_, i) cellOwner_[i] = label(part[i]);
+        dsmcMemProfile::mark("RM decomposition: after METIS (rank 0) + Bcast + cellOwner_ filled");
     }
     else if (decompMethod == "scotch")
     {
         pointField cellCentres(nCells);
-        forAll(mesh_.cells(), cellI) cellCentres[cellI] = mesh_.cellCentres()[cellI];
+        for (label cellI=0; cellI<mesh_.nCells(); ++cellI) cellCentres[cellI] = mesh_.cellCentres()[cellI];
         dictionary decompDict;
         decompDict.set("method", "scotch");
         decompDict.set("numberOfSubdomains", nProcs_);
@@ -831,6 +2035,10 @@ void dsmcReplicatedMesh::rebuildMyCells()
 
     Info<< "Replicated mesh: rank " << myRank_ << " owns "
         << myCells_.size() << " / " << nCells << " cells" << endl;
+
+    // cloudarrays 3d: the cloud's owned-indexed occupancy counts follow the
+    // owned set (ascending, as built above)
+    cloud_.noteOwnedCellsChanged(myCells_);
 }
 
 
@@ -998,6 +2206,9 @@ void dsmcReplicatedMesh::validateCellOwnerMap(const char* context) const
 
 void dsmcReplicatedMesh::initialize()
 {
+    const bool enteredInParRun = Pstream::parRun();
+    dsmcMemProfile::mark("RM initialize: entry (before MPI_Init)");
+
     int mpiInit = 0;
     MPI_Initialized(&mpiInit);
     if (!mpiInit)
@@ -1009,6 +2220,7 @@ void dsmcReplicatedMesh::initialize()
     MPI_Comm_size(MPI_COMM_WORLD, &nProcs_);
     MPI_Comm_rank(MPI_COMM_WORLD, &myRank_);
     allParticleCounts_.setSize(nProcs_, 0);
+    dsmcMemProfile::mark("RM initialize: after MPI_Init (first collective mark; earlier marks deferred)", cloud_.size());
 
     dlbAlpha_ = mesh_.time().controlDict().lookupOrDefault<scalar>
         ("replicatedMeshDLBAlpha", 1.0);
@@ -1032,23 +2244,103 @@ void dsmcReplicatedMesh::initialize()
     }
     dlbAlpha_ = max(adaptiveAlphaMin_, min(adaptiveAlphaMax_, dlbAlpha_));
 
+    // The node-memory balance of the initial partition has nothing to
+    // balance with a single rank; the single-rank early return below would
+    // otherwise skip every check of computeCellOwnerScotch().
+    if
+    (
+        nProcs_ < 2
+     && mesh_.time().controlDict().lookupOrDefault<bool>
+        ("replicatedMeshInitialNodeMemoryBalance", false)
+    )
+    {
+        FatalErrorInFunction
+            << "replicatedMeshInitialNodeMemoryBalance requires more than "
+            << "one MPI rank (and replicatedMeshInitialVolumeWeights true, "
+            << "replicatedMeshDecompMethod metis)"
+            << exit(FatalError);
+    }
 
     if (nProcs_ < 2)
     {
         cellOwner_ = 0;
         myCells_.setSize(mesh_.nCells());
-        forAll(mesh_.cells(), cellI) myCells_.append(cellI);
+        for (label cellI=0; cellI<mesh_.nCells(); ++cellI) myCells_.append(cellI);
         Info<< "Replicated mesh: single-rank run, all "
             << mesh_.nCells() << " cells owned" << endl;
         active_ = false;
         return;
     }
 
+    const dictionary& dict = mesh_.time().controlDict();
+    const bool useCsr = dict.lookupOrDefault<bool>("replicatedMeshCellFacesCsr", false);
+    const bool validateCsr = dict.lookupOrDefault<bool>("replicatedMeshCellFacesCsrValidate", false);
+    const char* fallback = nullptr;
+    if (useCsr || validateCsr)
+    {
+        if (!isA<staticFvMesh>(mesh_)) fallback = "non_static_mesh";
+        else if (cloudCellFaces::boundMesh) fallback = "already_bound";
+        else if (enteredInParRun) fallback = "par_run";
+    }
+    if (fallback)
+    {
+        Info<< "sec32c_cellfaces_csr: enabled=0 reason=" << fallback << endl;
+    }
+    else if (useCsr || validateCsr)
+    {
+        const auto& own = mesh_.faceOwner();
+        const auto& nei = mesh_.faceNeighbour();
+        if (int64_t(own.size()) + nei.size() > labelMax)
+            FatalErrorInFunction << "CSR exceeds label range" << exit(FatalError);
+        cellFaceOffsets_.setSize(mesh_.nCells()+1,0);
+        forAll(own,f) ++cellFaceOffsets_[own[f]+1];
+        forAll(nei,f) if (nei[f]>=0) ++cellFaceOffsets_[nei[f]+1];
+        for (label i=1;i<cellFaceOffsets_.size();++i) cellFaceOffsets_[i]+=cellFaceOffsets_[i-1];
+        cellFaceIndices_.setSize(cellFaceOffsets_.last());
+        {
+            labelList cursor(cellFaceOffsets_);
+            forAll(own,f) cellFaceIndices_[cursor[own[f]]++]=f;
+            forAll(nei,f) if(nei[f]>=0) cellFaceIndices_[cursor[nei[f]]++]=f;
+        }
+        cloudCellFaces::boundMesh=&mesh_;
+        cloudCellFaces::offsets=&cellFaceOffsets_;
+        cloudCellFaces::indices=&cellFaceIndices_;
+        if (useCsr) dsmcMeshPageShare::shareCsr(mesh_,dict);
+        cloudCellFaces::audit(mesh_,"before shadow validation");
+        if (validateCsr)
+        {
+            const auto& old=mesh_.cells();
+            label mismatches=0;
+            forAll(old,c) if (old[c] != cloudCellFaces::faces(mesh_,c).labels()) ++mismatches;
+            MPI_Allreduce(MPI_IN_PLACE, &mismatches, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            Info<< "sec32c_cellfaces_csr_validate: cells=" << old.size()
+                << " mismatches=" << mismatches << endl;
+            if (mismatches) FatalErrorInFunction << "CSR differs" << exit(FatalError);
+            cloudCellFaces::audit(mesh_,"shadow validation");
+        }
+        if (!useCsr)
+        {
+            cloudCellFaces::boundMesh = nullptr;
+            cloudCellFaces::offsets = cloudCellFaces::indices = nullptr;
+            cellFaceIndices_.clear();
+            cellFaceOffsets_.clear();
+        }
+    }
     computeCellOwnerScotch();
+    cloudCellFaces::audit(mesh_,"computeCellOwnerScotch");
+    dsmcMemProfile::mark("RM initialize: after computeCellOwnerScotch (decomposition)", cloud_.size());
     rebuildMyCells();
+    dsmcMemProfile::mark("RM initialize: after rebuildMyCells", cloud_.size());
 
-    // Build local mesh view (owned cells + 1-ring halo)
-    localMesh_.build(myCells_);
+    // cloudarrays 3a: the former dsmcLocalMesh (owned cells + 1-ring halo,
+    // no reader) is removed.  Its build() was the point where the
+    // demand-driven mesh.cells() was first forced on this path; that stays
+    // explicit and is NECESSARY: the in-solver parallel fill that follows
+    // needs it (see dsmcForceMeshCells).
+    dsmcForceMeshCells(mesh_);
+    cloudCellFaces::audit(mesh_,"after cell prewarm");
+    dsmcLocalMeshProbe(mesh_, myCells_, "initialize");
+    dsmcMemProfile::mark("RM initialize: after mesh.cells() (explicit; replaces localMesh_.build)", cloud_.size());
 
     // Fixed to 1 — every-step migration is required for correctness.
     // Larger intervals cause particles to drift into non-owned cells
@@ -1406,6 +2698,62 @@ void dsmcReplicatedMesh::initialize()
         << transferChunkBytes_/(1024*1024) << " MiB"
         << " (" << transferChunkBytes_ << " bytes)" << endl;
 
+    {
+        // mem24 S3 option A (bounded-batch DLB migration)
+        const label reqMB =
+            mesh_.time().controlDict().lookupOrDefault<label>
+            ("replicatedMeshDLBMigrationBatchMB", 256);
+        const label batchMB = max(label(0), min(reqMB, label(1024)));
+        if (batchMB != reqMB)
+        {
+            WarningInFunction
+                << "replicatedMeshDLBMigrationBatchMB=" << reqMB
+                << " is outside [0, 1024]; using " << batchMB << endl;
+        }
+        dlbMigBatchBytes_ = batchMB*1024*1024;
+        if (batchMB == 1024)
+        {
+            dlbMigBatchBytes_ = 1024*1024*1024 - 1;     // int32 byte count of one message
+        }
+        dlbMigBatchRecordsTest_ =
+            max
+            (
+                label(0),
+                mesh_.time().controlDict().lookupOrDefault<label>
+                ("replicatedMeshDLBMigrationBatchRecordsTest", 0)
+            );
+        dlbMigVerify_ =
+            mesh_.time().controlDict().lookupOrDefault<bool>
+            ("replicatedMeshDLBMigrationVerify", false);
+        Info<< "Replicated mesh: DLB migration batch = ";
+        if (useFlatTransfer_ && (dlbMigBatchBytes_ > 0 || dlbMigBatchRecordsTest_ > 0))
+        {
+            if (dlbMigBatchRecordsTest_ > 0)
+            {
+                Info<< dlbMigBatchRecordsTest_ << " records per destination per round (TEST)";
+            }
+            else
+            {
+                Info<< batchMB << " MiB per destination per round";
+            }
+        }
+        else
+        {
+            Info<< "off (today's single-exchange path)";
+            dlbMigBatchBytes_ = 0;
+            dlbMigBatchRecordsTest_ = 0;
+        }
+        Info<< ", verify " << dlbMigVerify_ << endl;
+    }
+
+    {
+        const dsmcCollisionStateControls& cs =
+            dsmcCollisionStateControlsOf(mesh_.time());
+        Info<< "Replicated mesh: collision state follows the cell on a rebalance = "
+            << (cs.migrate ? (cs.allreduce ? "on (debug: full-mesh MAX allreduce)" : "on (exchange)") : "off")
+            << ", diagnostic " << cs.diag << endl;
+    }
+
     gatherCandidates_ =
         mesh_.time().controlDict().lookupOrDefault<bool>
         ("replicatedMeshGatherCandidates", false);
@@ -1503,9 +2851,22 @@ void dsmcReplicatedMesh::initialize()
         restoreProcessorCheckpoint();
     }
 
+    dsmcMemProfile::mark("RM initialize: end (config read, processor restore done)", cloud_.size());
+
+    // mem22s: same-node ranks share one physical copy of the large read-only
+    // mesh arrays (replicatedMeshShareMeshPages, default false; no-op and no
+    // collective call when off)
+    cloudCellFaces::audit(mesh_,"before mesh page sharing");
+    dsmcMeshPageShare::run(mesh_, mesh_.time().controlDict());
+
     active_ = true;
     Info<< "Replicated mesh: initialized with " << nProcs_ << " MPI ranks"
         << ", migrate interval " << migrateInterval_ << endl;
+
+    // cloudarrays 3c: the owned set is final (a restore above may have
+    // changed it) and active_ / migrateInterval_ are set: the cloud may
+    // switch its NTC remainder to owned storage
+    cloud_.adoptOwnedCollisionRemainder(true);
 }
 
 
@@ -1549,12 +2910,12 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
         ++nCheckpointProcs;
     }
 
-    if (!nCheckpointProcs)
+    if (dsmcProcessorMeshWriter::allRanks(!nCheckpointProcs))
     {
         return false;
     }
 
-    if (nCheckpointProcs != nProcs_)
+    if (!dsmcProcessorMeshWriter::allRanks(nCheckpointProcs == nProcs_))
     {
         FatalErrorInFunction
             << "Processor checkpoint at time " << timeName
@@ -1573,7 +2934,21 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
         processorDir/runTime.constant()/polyMesh::meshSubDir;
 
     word procMeshInstance;
-    if (isFile(timePolyMeshDir/"cellProcAddressing"))
+    const fileName declaration(processorDir/timeName/"uniform"/"dsmcProcessorMeshInstance");
+    const bool anyDeclaration = !dsmcProcessorMeshWriter::allRanks(!exists(declaration, true, false));
+    const bool localCheckpoint = anyDeclaration || dsmcProcessorMeshWriter::allRanks
+    (
+        runTime.controlDict().lookupOrDefault<bool>("replicatedMeshProcessorLocalMesh",false)
+    );
+    label declaredCells = -1;
+    if (localCheckpoint)
+    {
+        procMeshInstance = dsmcProcessorMeshWriter::readCheckpoint(runTime,processorDir,declaredCells);
+        if (anyDeclaration && !dsmcProcessorMeshWriter::allRanks(declaredCells > 0))
+            FatalErrorInFunction << "Checkpoint declaration disappeared at " << declaration
+                << exit(FatalError);
+    }
+    else if (isFile(timePolyMeshDir/"cellProcAddressing"))
     {
         procMeshInstance = timeName;
     }
@@ -1601,33 +2976,74 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
         word("system"),
         word("constant")
     );
-    processorDb.setTime(runTime);
-
-    fvMesh procMesh
-    (
-        IOobject
-        (
-            mesh_.name(),
-            procMeshInstance,
-            processorDb,
-            IOobject::MUST_READ,
-            IOobject::NO_WRITE,
-            false
-        )
-    );
-
-    labelIOList cellProcAddressing
-    (
-        IOobject
-        (
-            "cellProcAddressing",
-            procMesh.facesInstance(),
-            procMesh.meshSubDir,
-            procMesh,
-            IOobject::MUST_READ,
-            IOobject::NO_WRITE
-        )
-    );
+    autoPtr<fvMesh> meshPtr;
+    autoPtr<labelIOList> cellsPtr;
+    auto readMesh = [&]()
+    {
+        meshPtr.reset(new fvMesh(IOobject(mesh_.name(), procMeshInstance, processorDb,
+            IOobject::MUST_READ, IOobject::NO_WRITE, false)));
+        const fvMesh& mesh = meshPtr();
+        cellsPtr.reset(new labelIOList(IOobject("cellProcAddressing", mesh.facesInstance(),
+            mesh.meshSubDir, mesh, IOobject::MUST_READ, IOobject::NO_WRITE)));
+    };
+    if (localCheckpoint)
+    {
+        processorDb.setTime(instant(procMeshInstance), runTime.timeIndex());
+        // These processor databases use serial Foam I/O under replicated MPI.
+        // Keep a bad local header or truncated payload from bypassing the vote.
+        FatalError.throwExceptions();
+        FatalIOError.throwExceptions();
+        bool valid = true;
+        try
+        {
+            for (const char* name : {"points","faces","owner","neighbour","boundary",
+                "pointProcAddressing","faceProcAddressing","cellProcAddressing","boundaryProcAddressing"})
+            {
+                IOobject io(name, procMeshInstance, polyMesh::meshSubDir, processorDb,
+                    IOobject::NO_READ, IOobject::NO_WRITE, false);
+                IFstream in(io.objectPath());
+                if (!in.good() || !io.readHeader(in)) { valid = false; break; }
+            }
+            if (valid)
+            {
+                readMesh();
+                const fvMesh& mesh = meshPtr();
+                auto addressingSize = [&](const word& name)
+                {
+                    const labelIOList addressing(IOobject(name, procMeshInstance, mesh.meshSubDir,
+                        mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false));
+                    return addressing.size();
+                };
+                valid = mesh.pointsInstance() == procMeshInstance
+                    && mesh.facesInstance() == procMeshInstance
+                    && mesh.boundaryMesh().instance() == procMeshInstance
+                    && addressingSize("pointProcAddressing") == mesh.nPoints()
+                    && addressingSize("faceProcAddressing") == mesh.nFaces()
+                    && addressingSize("boundaryProcAddressing") == mesh.boundaryMesh().size()
+                    && cellsPtr().size() == mesh.nCells()
+                    && (declaredCells < 0 || declaredCells == mesh.nCells());
+            }
+        }
+        catch (const Foam::error& err)
+        {
+            Perr << err.what() << endl;
+            valid = false;
+        }
+        FatalIOError.dontThrowExceptions();
+        FatalError.dontThrowExceptions();
+        if (!dsmcProcessorMeshWriter::allRanks(valid))
+            FatalErrorInFunction << "Invalid processor checkpoint mesh/addressing at "
+                << processorDir/procMeshInstance << ", declared cells=" << declaredCells
+                << exit(FatalError);
+        processorDb.setTime(runTime);
+    }
+    else
+    {
+        processorDb.setTime(runTime);
+        readMesh();
+    }
+    fvMesh& procMesh = meshPtr();
+    const labelIOList& cellProcAddressing = cellsPtr();
 
     if (!cellProcAddressing.size())
     {
@@ -1653,7 +3069,7 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
         }
 
         localOwner[globalCellI] = myRank_;
-        localOwnerCount[globalCellI] = 1;
+        ++localOwnerCount[globalCellI];
     }
 
     labelList ownerCount(nCells, 0);
@@ -1691,7 +3107,9 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
     }
 
     rebuildMyCells();
-    localMesh_.build(myCells_);
+    dsmcForceMeshCells(mesh_);
+    cloudCellFaces::audit(mesh_,"after cell prewarm");
+    dsmcLocalMeshProbe(mesh_, myCells_, "restore");
 
     volScalarField processorSigma
     (
@@ -1954,8 +3372,7 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
             const label globalCellI = cellProcAddressing[localCellI];
             label tetFaceI = -1;
             label tetPtI = -1;
-            mesh_.findTetFacePt
-            (
+            cloudCellFaces::findTet(mesh_, 
                 globalCellI,
                 position.position(),
                 tetFaceI,
@@ -2064,6 +3481,13 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
         MPI_COMM_WORLD
     );
 
+    if (localCheckpoint)
+    {
+        processorWriteMeshInstance_ = procMeshInstance;
+        processorWriteDecompVersion_ = rebalanceCount_ + autoRebalanceCount_;
+        if (anyDeclaration)
+            mesh_.lookupObjectRef<IOdictionary>("data").set(declaredCheckpointKey, true);
+    }
     Info<< "Replicated mesh: rank " << myRank_
         << " restored processor checkpoint " << timeName
         << " with " << localParticleCount_ << " parcels and "
@@ -2090,6 +3514,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         "replicatedMeshDLBProfile",
         false
     );
+    dsmcMemProfile::mark("DLB: reassignByParMetis entry", cloud_.size());
 
     // OMP thread count for DLB mesh-side bookkeeping loops.  Mirrors the
     // migration-path convention: controlDict openmpThreads, degrading to
@@ -2156,17 +3581,98 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     // After a DLB step those two layouts differ, so local cellOccupancy() is
     // not valid for all vertices in this rank's vtxdist range.  Build a
     // replicated global particle-count field before constructing weights.
-    List<idx_t> localCellParticles(nCells, 0);
+    static_assert(std::is_same<idx_t, int>::value,
+        "particle-count MPI_INT reduction requires idx_t == int");
     List<idx_t> globalCellParticles(nCells, 0);
     // cellOccupancy() lazily materialises: resolve the reference serially
     // before entering any parallel region.
-    const DynamicList<DynamicList<dsmcParcel*>>& occCells =
-        cloud_.cellOccupancy();
-    const label nOcc = min(label(occCells.size()), nCells);
-    #pragma omp parallel for num_threads(nT) if (nT > 1) schedule(static)
-    for (label cellI = 0; cellI < nOcc; ++cellI)
+    // mem24 S3 option D: the per-cell parcel counts come from the flat
+    // occupancy view (occupancyCellOffsets() differences) whenever that view
+    // is current.  The accessor cellOccupancy() materialises the legacy
+    // per-cell DynamicList table (24 B/cell outer + ~10 B/parcel inner) and
+    // that memory stays allocated afterwards (measured, job 6018892); it is
+    // kept only as the fallback for a stale flat view.
+    const bool flatCounts =
+        cloud_.hasOccupancyOrderedParcels()
+     && cloud_.occupancyCellOffsets().size() == nCells + 1
+     && cloud_.occupancyCellOffsets().last() == cloud_.size();
+    const bool verifyWeights =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        ("replicatedMeshDLBVerifyWeights", false);
+    if (flatCounts)
     {
-        localCellParticles[cellI] = idx_t(occCells[cellI].size());
+        const labelList& offs = cloud_.occupancyCellOffsets();
+        #pragma omp parallel for num_threads(nT) if (nT > 1) schedule(static)
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            globalCellParticles[cellI] = idx_t(offs[cellI + 1] - offs[cellI]);
+        }
+    }
+    else
+    {
+        const DynamicList<DynamicList<dsmcParcel*>>& occCells =
+            cloud_.cellOccupancy();
+        const label nOcc = min(label(occCells.size()), nCells);
+        #pragma omp parallel for num_threads(nT) if (nT > 1) schedule(static)
+        for (label cellI = 0; cellI < nOcc; ++cellI)
+        {
+            globalCellParticles[cellI] = idx_t(occCells[cellI].size());
+        }
+    }
+    if (myRank_ == 0)
+    {
+        Info<< "Phase C ParMETIS weights: per-cell parcel counts from the "
+            << (flatCounts ? "flat occupancy view" : "legacy per-cell table (flat view not current)")
+            << endl;
+    }
+    if (verifyWeights)
+    {
+        // debug only: independent recount by walking the cloud list; aborts on
+        // the first mismatch (and compares with the legacy table as well)
+        labelList recount(nCells, 0);
+        forAllConstIter(Cloud<dsmcParcel>, cloud_, iter)
+        {
+            ++recount[iter().cell()];
+        }
+        label nBad = 0;
+        label firstBad = -1;
+        for (label cellI = 0; cellI < nCells; ++cellI)
+        {
+            if (recount[cellI] != label(globalCellParticles[cellI]))
+            {
+                if (firstBad < 0) firstBad = cellI;
+                ++nBad;
+            }
+        }
+        if (nBad)
+        {
+            FatalErrorInFunction
+                << "replicatedMeshDLBVerifyWeights: " << nBad
+                << " cells differ between the weight source ("
+                << (flatCounts ? "flat view" : "legacy table")
+                << ") and the recount over the cloud list; first cell "
+                << firstBad << ": source " << globalCellParticles[firstBad]
+                << ", recount " << recount[firstBad] << abort(FatalError);
+        }
+        const DynamicList<DynamicList<dsmcParcel*>>& occCheck =
+            cloud_.cellOccupancy();
+        for (label cellI = 0; cellI < min(label(occCheck.size()), nCells); ++cellI)
+        {
+            if (label(occCheck[cellI].size()) != recount[cellI])
+            {
+                FatalErrorInFunction
+                    << "replicatedMeshDLBVerifyWeights: legacy table cell "
+                    << cellI << " has " << occCheck[cellI].size()
+                    << " parcels, recount " << recount[cellI]
+                    << abort(FatalError);
+            }
+        }
+        if (myRank_ == 0)
+        {
+            Info<< "replicatedMeshDLBVerifyWeights: per-cell counts verified"
+                << " (flat view, cloud-list recount and legacy table agree)"
+                << endl;
+        }
     }
     if (dlbProfile && myRank_ == 0)
     {
@@ -2176,7 +3682,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     const auto tParticleAllreduce0 = std::chrono::steady_clock::now();
     MPI_Allreduce
     (
-        localCellParticles.data(),
+        MPI_IN_PLACE,
         globalCellParticles.data(),
         nCells,
         MPI_INT,
@@ -2293,7 +3799,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     {
         idx_t maxCellParticles = 0;
         label activeCells = 0;
-        label totalParticles = 0;
+        int64_t totalParticles = 0;  // memory_opt.md section 19: 64-bit
         #pragma omp parallel for num_threads(nT) if (nT > 1) schedule(static) \
             reduction(+:activeCells) reduction(+:totalParticles) \
             reduction(max:maxCellParticles)
@@ -2303,14 +3809,14 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
             if (nPart > 0)
             {
                 ++activeCells;
-                totalParticles += label(nPart);
+                totalParticles += int64_t(nPart);
                 if (nPart > maxCellParticles)
                 {
                     maxCellParticles = nPart;
                 }
             }
         }
-        Info<< "Phase C ParMETIS weights: particles=" << totalParticles
+        Info<< "Phase C ParMETIS weights: particles=" << int64Word(totalParticles)
             << " activeCells=" << activeCells
             << " maxCellParticles=" << maxCellParticles << endl;
     }
@@ -2675,6 +4181,155 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         }
     }
 
+    // memory_opt.md section 19: ParMETIS accumulates vwgt/vsize in idx_t
+    // (32 bit on this build), so their global sums must stay well below
+    // 2^31-1.  If the sum of a constraint exceeds the limit, every weight of
+    // that constraint (for vsize: every size) is divided by the integer
+    // s = ceil(sum/limit); positive weights stay >= 1, zero weights stay 0.
+    // s == 1 leaves the array untouched.  The allreduces below are
+    // collective: every rank executes this block, before any ParMETIS call
+    // (PartKway and AdaptiveRepart both consume the arrays scaled here).
+    const double weightSumLimit = mesh_.time().controlDict().lookupOrDefault<scalar>
+        ("replicatedMeshDLBWeightSumLimit", 1.0e9);
+    const int64_t idxSumCap = int64_t(std::numeric_limits<idx_t>::max())/2;
+    // Scaled sums are <= limit + nCells (rounding can lift zeros-to-ones and
+    // small weights up to 1), so the limit must leave nCells of headroom
+    // below the idx_t cap.
+    const double weightSumLimitMax = double(idxSumCap - int64_t(nCells));
+    if (weightSumLimit < 1.0e6 || weightSumLimit > weightSumLimitMax)
+    {
+        FatalErrorInFunction
+            << "replicatedMeshDLBWeightSumLimit = " << weightSumLimit
+            << " is outside the allowed range [1e6, " << weightSumLimitMax
+            << "] (idx_t cap " << int64Word(idxSumCap)
+            << " minus nCells " << nCells
+            << ")" << exit(FatalError);
+    }
+
+    auto scaleIdxWeight = [](const idx_t w, const int64_t s) -> idx_t
+    {
+        if (w <= 0)
+        {
+            return idx_t(0);
+        }
+        return idx_t
+        (
+            std::max<long long>(1LL, std::llround(double(w)/double(s)))
+        );
+    };
+
+    // Global per-constraint sums of an interleaved array (nc constraints).
+    auto globalWeightSums =
+        [&](const List<idx_t>& arr, const label nc) -> List<int64_t>
+    {
+        List<int64_t> sums(nc, int64_t(0));
+        for (label i = 0; i < myN; ++i)
+        {
+            for (label c = 0; c < nc; ++c)
+            {
+                sums[c] += int64_t(arr[i*nc + c]);
+            }
+        }
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, sums.data(), int(nc), MPI_INT64_T, MPI_SUM,
+            MPI_COMM_WORLD
+        );
+        return sums;
+    };
+
+    List<int64_t> vwgtSums = globalWeightSums(vwgt, ncon);
+    List<int64_t> vsizeSums = globalWeightSums(vsize, 1);
+
+    List<int64_t> vwgtScale(ncon, int64_t(1));
+    int64_t vsizeScale = 1;
+    bool weightsScaled = false;
+    for (label c = 0; c < ncon; ++c)
+    {
+        if (double(vwgtSums[c]) > weightSumLimit)
+        {
+            vwgtScale[c] = int64_t
+            (
+                std::ceil(double(vwgtSums[c])/weightSumLimit)
+            );
+            weightsScaled = true;
+        }
+    }
+    if (double(vsizeSums[0]) > weightSumLimit)
+    {
+        vsizeScale = int64_t(std::ceil(double(vsizeSums[0])/weightSumLimit));
+        weightsScaled = true;
+    }
+
+    if (myRank_ == 0)
+    {
+        Info<< "Phase C ParMETIS weight sum: vwgt="
+            << int64Word(vwgtSums[0]) << " s=" << int64Word(vwgtScale[0]);
+        for (label c = 1; c < ncon; ++c)
+        {
+            Info<< " vwgt" << c << "=" << int64Word(vwgtSums[c])
+                << " s=" << int64Word(vwgtScale[c]);
+        }
+        Info<< " vsize=" << int64Word(vsizeSums[0])
+            << " s=" << int64Word(vsizeScale)
+            << " limit=" << weightSumLimit << endl;
+    }
+
+    if (weightsScaled)
+    {
+        for (label i = 0; i < myN; ++i)
+        {
+            for (label c = 0; c < ncon; ++c)
+            {
+                if (vwgtScale[c] > 1)
+                {
+                    idx_t& wv = vwgt[i*ncon + c];
+                    wv = scaleIdxWeight(wv, vwgtScale[c]);
+                }
+            }
+            if (vsizeScale > 1)
+            {
+                vsize[i] = scaleIdxWeight(vsize[i], vsizeScale);
+            }
+        }
+
+        // Recompute the sums actually handed to ParMETIS (cheap).
+        vwgtSums = globalWeightSums(vwgt, ncon);
+        vsizeSums = globalWeightSums(vsize, 1);
+
+        if (myRank_ == 0)
+        {
+            Info<< "Phase C ParMETIS weight sum after scaling: vwgt="
+                << int64Word(vwgtSums[0]);
+            for (label c = 1; c < ncon; ++c)
+            {
+                Info<< " vwgt" << c << "=" << int64Word(vwgtSums[c]);
+            }
+            Info<< " vsize=" << int64Word(vsizeSums[0]) << endl;
+        }
+    }
+
+    for (label c = 0; c < ncon; ++c)
+    {
+        if (vwgtSums[c] > idxSumCap)
+        {
+            FatalErrorInFunction
+                << "ParMETIS vwgt sum " << int64Word(vwgtSums[c])
+                << " (constraint " << c << ") exceeds "
+                << int64Word(idxSumCap)
+                << " even after scaling; refusing to call ParMETIS"
+                << exit(FatalError);
+        }
+    }
+    if (vsizeSums[0] > idxSumCap)
+    {
+        FatalErrorInFunction
+            << "ParMETIS vsize sum " << int64Word(vsizeSums[0]) << " exceeds "
+            << int64Word(idxSumCap)
+            << " even after scaling; refusing to call ParMETIS"
+            << exit(FatalError);
+    }
+
     MPI_Comm comm = MPI_COMM_WORLD;
 
     Info<< "Phase C ParMETIS: AdaptiveRepart (" << nCells << " cells, "
@@ -2709,6 +4364,8 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
      && cellCostEventCount_ == cellCostInterveneEvent_
      && nProcs_ > 1
     );
+    dsmcMemProfile::mark("DLB: before ParMETIS call (graph + weights + vsize built)", cloud_.size());
+
     if (interveneNow)
     {
         cellCostInterveneDone_ = true;
@@ -2780,6 +4437,8 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
             << " complete" << endl;
     }
 
+    dsmcMemProfile::mark("DLB: after ParMETIS call", cloud_.size());
+
     // ---- Gather new partition from all ranks --------------------------------
     // Each rank has its LOCAL portion of the new partition.
     // Allgather to reconstruct the full cellOwner_.
@@ -2795,6 +4454,30 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     {
         Info<< "Phase C ParMETIS profile: entering partition allgatherv"
             << endl;
+    }
+    if (dsmcMemProfile::observeVma)
+    {
+        observedGraph.clear();
+        dsmcMemProfile::leaf(observedGraph, "parmetis_xadj", xadj);
+        dsmcMemProfile::leaf(observedGraph, "parmetis_adjncy", adjncy);
+        dsmcMemProfile::Members scratch;
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.fullPart", fullPart);
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.vwgt", vwgt);
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.vsize", vsize);
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.part", part);
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.recvCounts", recvCounts);
+        dsmcMemProfile::leaf(scratch, "dlb_scratch.displs", displs);
+        dsmcMemProfile::peak("partition_allocated", scratch);
+    }
+    if (mesh_.time().controlDict().lookupOrDefault<bool>("replicatedMeshReleaseParmetisGraph", false))
+    {
+        const auto bytes = (std::size_t(xadj.size()) + adjncy.size())*sizeof(idx_t);
+        xadj.clear();
+        adjncy.clear();
+        graphBuiltCells = -1;
+        observedGraph.clear();
+        if (myRank_ == 0)
+            Info<< "sec32b_parmetis_release: released=1 bytes=" << bytes << endl;
     }
     const auto tPartitionAllgather0 = std::chrono::steady_clock::now();
     MPI_Allgatherv(part.data(), myN, MPI_INT,
@@ -2818,17 +4501,48 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     // the integer truncation below mirrors the vwgt actually passed to
     // ParMETIS (idx_t(kR) + positiveWeight(w)).
     // §20: mirrors the work-feedback per-rank cell-weight base.
-    List<scalar> globalVWgt(nCells, 0.0);
-    for (label c = 0; c < nCells; ++c)
+    List<scalar> globalVWgt;
+    if (dlbProfile && myRank_ == 0)
     {
-        const idx_t nPart = globalCellParticles[c];
-        scalar w = (nPart > 1)
-            ? std::pow(scalar(nPart), dlbAlpha_) : scalar(nPart);
-        const label owner = cellOwner_[c];
-        const scalar kR =
-            (rankKActive_ && owner >= 0 && owner < nProcs_)
-          ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
-        globalVWgt[c] = scalar(idx_t(kR) + positiveWeight(w));
+        globalVWgt.setSize(nCells, 0.0);
+        for (label c = 0; c < nCells; ++c)
+        {
+            const idx_t nPart = globalCellParticles[c];
+            scalar w = (nPart > 1)
+                ? std::pow(scalar(nPart), dlbAlpha_) : scalar(nPart);
+            const label owner = cellOwner_[c];
+            const scalar kR =
+                (rankKActive_ && owner >= 0 && owner < nProcs_)
+              ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
+            idx_t gw = idx_t(kR) + positiveWeight(w);
+            // memory_opt.md section 19: mirror the ParMETIS weight scaling
+            // (constraint 0); unchanged when s == 1.
+            if (vwgtScale[0] > 1)
+            {
+                gw = scaleIdxWeight(gw, vwgtScale[0]);
+            }
+            globalVWgt[c] = scalar(gw);
+        }
+    }
+
+    {
+        const int localDiag[3] =
+        {
+            myRank_ == 0 ? int(globalVWgt.size()) : 0,
+            myRank_ != 0 ? int(globalVWgt.size()) : 0,
+            int(dlbProfile || dsmcMemProfile::observeVma)
+        };
+        int maxDiag[3] = {};
+        MPI_Reduce(localDiag, maxDiag, 3, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+        if (myRank_ == 0 && maxDiag[2])
+        {
+            Info<< "sec36_dlb_buffers: step=" << mesh_.time().timeIndex()
+                << " particleAllreduceInPlace=1 localBufRemoved=1"
+                << " globalCellParticlesSize=" << globalCellParticles.size()
+                << " rootVWgtSize=" << maxDiag[0]
+                << " nonRootVWgtMaxSize=" << maxDiag[1]
+                << " dlbProfile=" << int(dlbProfile) << endl;
+        }
     }
 
     // ---- comm_further_opt.md §8: ParMETIS chain diagnostics ----
@@ -3331,7 +5045,8 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         // validateCellOwnerMap() would abort the run.  Reduce the
         // threshold (MAX = worst-case cost) so every rank takes the same
         // branch.  The estimate also includes the local rebuild
-        // (rebuildMyCells + localMesh_.build) measured at the previous
+        // (rebuildMyCells; the localMesh_.build that used to be part of it
+        // was removed in cloudarrays 3a) measured at the previous
         // accepted event, which the migration timer does not cover.
         const scalar tMigLocal =
             autoRebalanceMigrationWallTime_
@@ -3428,6 +5143,8 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
             << pMax / max(pMin, SMALL) << nl;
     }
 
+    globalVWgt.clear();
+
     // ---- Rebuild local structures only when ownership changed --------------
     // ParMETIS can return the current partition (especially after a remap).
     // Avoid invalidating local state and rebuilding the local mesh in that case.
@@ -3437,17 +5154,18 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         // migration timer covers migrate+updateParticleCounts only).
         const auto dsmcRebuild0 = std::chrono::steady_clock::now();
         rebuildMyCells();
-        localMesh_.build(myCells_);
         dsmcRebuildLastWall_ =
             std::chrono::duration<scalar>
             (
                 std::chrono::steady_clock::now() - dsmcRebuild0
             ).count();
+        dsmcLocalMeshProbe(mesh_, myCells_, "ParMETIS DLB");
     }
 
     // The ParMETIS output is globally reconstructed above. Validate the
     // resulting replicated map before particles are migrated to it.
     validateCellOwnerMap("ParMETIS AdaptiveRepart");
+    dsmcMemProfile::mark("DLB: after owner-map update + rebuildMyCells + validate", cloud_.size());
 
     totalCellsChanged_ += nChanged;
 
@@ -3474,8 +5192,8 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
 // 仅在 observe 模式且复制网格活动时生效。
 void dsmcReplicatedMesh::accumulateCellCostCandidates
 (
-    const labelList& counts,
-    const labelList& touched
+    const labelList& cells,
+    const labelList& counts
 )
 {
     if (cellCostMode_ == "off") return;
@@ -3484,12 +5202,14 @@ void dsmcReplicatedMesh::accumulateCellCostCandidates
     {
         cellCostTouchedMask_.setSize(mesh_.nCells(), false);
     }
-    for (label i = 0; i < touched.size(); ++i)
+    // cloudarrays 3c: (cells[i], counts[i]) pairs of the last collision step
+    // (a cell can be listed more than once; every entry is added)
+    for (label i = 0; i < cells.size(); ++i)
     {
-        const label c = touched[i];
+        const label c = cells[i];
         if (c >= 0 && c < cellCostQ_.size())
         {
-            cellCostQ_[c] += scalar(counts[c]);
+            cellCostQ_[c] += scalar(counts[i]);
             if (!cellCostTouchedMask_[c])
             {
                 cellCostTouchedMask_[c] = true;
@@ -4341,7 +6061,14 @@ void dsmcReplicatedMesh::autoRebalance()
             lastExecChangedRatio_ < backOffChangedRatio_
          && checkImbalance >= lastExecImbalance_ - backOffTol_;
         futileCount_ = futile ? (futileCount_ + 1) : 0;
-        if (futileCount_ >= backOffFutileRuns_ && backOffRemaining_ <= 0)
+        // backOffRemaining_ == -1 marks "skip window just expired": this
+        // trigger is the probe and must execute.  Without it the window was
+        // re-armed immediately (futile is evaluated against the last
+        // executed rebalance, which cannot change while skipping), so the
+        // back-off never ended unless the imbalance improved by itself or
+        // reached the escalate level (pal-phd mpi16_omp4_check, jobs
+        // 5742195 / 5742198: 155 consecutive skips, particles max/min 2.1).
+        if (futileCount_ >= backOffFutileRuns_ && backOffRemaining_ == 0)
         {
             backOffRemaining_ = backOffSkipChecks_;
         }
@@ -4360,6 +6087,11 @@ void dsmcReplicatedMesh::autoRebalance()
                     << nl;
             }
             --backOffRemaining_;
+            if (backOffRemaining_ == 0)
+            {
+                // Window expired: the next auto trigger is a probe.
+                backOffRemaining_ = -1;
+            }
             triggered = false;
         }
         else if (backOffRemaining_ > 0)
@@ -4430,8 +6162,17 @@ void dsmcReplicatedMesh::autoRebalance()
     // Time the decomposition for cost accounting
     const auto tDecStart = std::chrono::steady_clock::now();
 
+    // memory_opt.md 27.3: owned cells before the owner map is updated (the
+    // old owner sends the collision state of the cells that move)
+    labelList collStateOldOwned;
+    if (dsmcCollisionStateWanted(mesh_.time()))
+    {
+        collStateOldOwned = labelList(myCells_);
+    }
+
     // Reassign by ParMETIS AdaptiveRepart
     const label nChanged = reassignByParMetisAdaptiveRepart(checkImbalance);
+    if (dsmcMemProfile::observeVma) dsmcMemProfile::peak("partition_released");
 
     // Record the executed rebalance for back-off bookkeeping (§5.3) and
     // reset the back-off state: a fresh partition needs re-evaluation.
@@ -4456,6 +6197,11 @@ void dsmcReplicatedMesh::autoRebalance()
     // Skip migration if partition unchanged
     if (nChanged > 0)
     {
+        // memory_opt.md 27.3: nChanged is identical on every rank, so every
+        // rank reaches this collective together.
+        migrateCollisionState(collStateOldOwned, "ParMETIS DLB");
+
+        dsmcMemProfile::mark("DLB: before particle migration", cloud_.size());
         const auto tMigrate0 = std::chrono::steady_clock::now();
         const label oldMigrationContext = migrationProfileContext_;
         setMigrationProfileContext(migrationProfileDLB);
@@ -4463,6 +6209,7 @@ void dsmcReplicatedMesh::autoRebalance()
         updateParticleCounts();
         setMigrationProfileContext(oldMigrationContext);
         const auto tMigrate1 = std::chrono::steady_clock::now();
+        dsmcMemProfile::mark("DLB: after particle migration + updateParticleCounts", cloud_.size());
         autoRebalanceMigrationWallTime_ +=
             std::chrono::duration<scalar>(tMigrate1 - tMigrate0).count();
 
@@ -4551,11 +6298,12 @@ void dsmcReplicatedMesh::autoRebalance()
         lastMigrationTime_ = migrationWallTime_;
     }
 
-    // Reset per-cell move iteration counter after DLB uses it
-    cloud_.moveItersPerCell() = 0;
+    // (cloudarrays 3c: the per-cell move iteration counter that was reset
+    // here had no reader and no writer; removed)
 
     if (nChanged > 0)
     {
+        cloudCellFaces::audit(mesh_,"dlb");
         Info<< "Phase C auto DLB complete: rebalance #"
             << autoRebalanceCount_ << nl << endl;
     }
@@ -4941,7 +6689,7 @@ void dsmcReplicatedMesh::writeGatheredCloudOnRank0() const
         U[i] = p.U();
         RWF[i] = p.RWF();
         ERot[i] = p.ERot();
-        vibLevel[i] = p.vibLevel();
+        vibLevel[i] = p.decodedVibLevels();
         ELevel[i] = p.ELevel();
         typeId[i] = p.typeId();
         newParcel[i] = p.newParcel();
@@ -4974,7 +6722,7 @@ void dsmcReplicatedMesh::writeGatheredCloudOnRank0() const
             tracerDistanceTravelled[i] = vector::zero;
         }
 
-        hasRWF = hasRWF || RWF[i] > 1.0;
+        hasRWF = hasRWF || RWF[i] != 1.0;
         hasERot = hasERot || ERot[i] > 0.0;
         hasELevel = hasELevel || ELevel[i] > 0;
 
@@ -5037,6 +6785,17 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
     if (!active_) return;
 
     const Time& runTime = mesh_.time();
+    const auto& dict = runTime.controlDict();
+    const bool profile = dict.lookupOrDefault<bool>("replicatedMeshProcessorWriteProfile",false);
+    const bool stream = dsmcProcessorMeshWriter::allRanks
+        (dict.lookupOrDefault<bool>("replicatedMeshProcessorStreamCloud",false));
+    const bool wantLocal = dsmcProcessorMeshWriter::allRanks
+        (dict.lookupOrDefault<bool>("replicatedMeshProcessorLocalMesh",false));
+    const bool localMesh = dsmcProcessorMeshWriter::allRanks
+        (wantLocal && isA<staticFvMesh>(mesh_) && !mesh_.changing()
+        && mesh_.pointsInstance() == mesh_.facesInstance());
+    if (wantLocal && !localMesh)
+        Info<< "sec33_local_mesh: enabled=0 reason=dynamic_or_split_instance" << endl;
     const word timeName = runTime.timeName();
     const bool writeTimeMesh = runTime.controlDict().lookupOrDefault<bool>
     (
@@ -5056,26 +6815,17 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         procMeshInstance = processorWriteMeshInstance_;
     }
 
-    if (myRank_ == 0)
-    {
-        Info<< "Replicated mesh: processor output begin at time "
-            << timeName << " (read mesh instance " << meshReadInstance
-            << ", processor mesh instance " << procMeshInstance << ")"
-            << endl;
-    }
-
-    Info<< "Replicated mesh: constructing processor mesh/addressing"
-        << endl;
-
     const fileName processorDir =
         runTime.path()/fileName(word("processor") + Foam::name(myRank_));
 
+    const bool declareMesh = wantLocal || mesh_.data::found(declaredCheckpointKey);
     auto processorPolyMeshComplete =
         [&](const word& instance)
         {
             const fileName procPolyMeshDir =
                 processorDir/instance/polyMesh::meshSubDir;
 
+            if (declareMesh) return dsmcProcessorMeshWriter::complete(procPolyMeshDir);
             return
                 isFile(procPolyMeshDir/"cellProcAddressing")
              && isFile(procPolyMeshDir/"faceProcAddressing")
@@ -5090,6 +6840,14 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
     auto writeProcessorMesh =
         [&](const word& instance, const char* role)
         {
+            if (localMesh)
+            {
+                dsmcProcessorMeshWriter::write(mesh_,cellOwner_,myCells_,myRank_,nProcs_,
+                    instance,cloud_,profile);
+                if (!dsmcProcessorMeshWriter::allRanks(processorPolyMeshComplete(instance)))
+                    FatalErrorInFunction << "Incomplete mesh " << processorDir/instance << exit(FatalError);
+                return;
+            }
             domainDecomposition decomposition
             (
                 IOobject
@@ -5117,7 +6875,10 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
             decomposition.setProcessorMeshWriteProc(myRank_);
             decomposition.setProcessorMeshAllProcPatches(true);
             decomposition.decomposeMesh();
-            decomposition.writeDecomposition(false);
+            if (!decomposition.writeDecomposition(false))
+                FatalErrorInFunction << "Cannot write decomposition at " << processorDir/instance
+                    << exit(FatalError);
+            if (profile) cloud_.processorWriteProfile("decomposition_live");
 
             Info<< "Replicated mesh: rank " << myRank_
                 << " wrote processor" << myRank_ << " " << role
@@ -5125,25 +6886,48 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         };
 
     const word constantInstance = runTime.constant();
-    if
-    (
-        procMeshInstance != constantInstance
-     && !processorPolyMeshComplete(constantInstance)
-    )
+    const bool constantComplete = dsmcProcessorMeshWriter::allRanks
+        (processorPolyMeshComplete(constantInstance));
+    const bool versionMatches = dsmcProcessorMeshWriter::allRanks
+        (processorWriteDecompVersion_ == ownerVersion);
+    dsmcProcessorMeshWriter::requireSameInstance(procMeshInstance);
+    if (declareMesh && !versionMatches && constantComplete && procMeshInstance == constantInstance)
+        procMeshInstance = timeName;
+
+    const bool needBootstrap = procMeshInstance != constantInstance && !constantComplete;
+    const bool outputComplete = procMeshInstance == constantInstance ? constantComplete
+        : dsmcProcessorMeshWriter::allRanks(processorPolyMeshComplete(procMeshInstance));
+    const bool needWriteMesh = !versionMatches || !outputComplete;
+    // Surviving constant files may belong to an earlier partition.
+    if (declareMesh && !constantComplete && !dsmcProcessorMeshWriter::allRanks
+        (!isDir(processorDir/constantInstance/polyMesh::meshSubDir)))
+        FatalErrorInFunction << "Incomplete existing constant processor mesh at "
+            << processorDir << "; cannot safely rebuild a historical partition" << exit(FatalError);
+
+    if (myRank_ == 0)
+    {
+        Info<< "Replicated mesh: processor output begin at time "
+            << timeName << " (read mesh instance " << meshReadInstance
+            << ", processor mesh instance " << procMeshInstance << ")"
+            << endl;
+    }
+
+    Info<< "Replicated mesh: constructing processor mesh/addressing"
+        << endl;
+
+    if (needBootstrap)
     {
         // reconstructPar constructs processorMeshes before stepping through
         // output times, so it requires a bootstrap processor constant mesh even
         // when the first valid owner partition is time-specific after DLB.
         writeProcessorMesh(constantInstance, "bootstrap");
+        if (profile) cloud_.processorWriteProfile("bootstrap_decomposition_destroyed");
     }
 
-    if
-    (
-        processorWriteDecompVersion_ != ownerVersion
-     || !processorPolyMeshComplete(procMeshInstance)
-    )
+    if (needWriteMesh)
     {
         writeProcessorMesh(procMeshInstance, "output");
+        if (profile) cloud_.processorWriteProfile("output_decomposition_destroyed");
 
         processorWriteDecompVersion_ = ownerVersion;
         processorWriteMeshInstance_ = procMeshInstance;
@@ -5180,8 +6964,10 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         word("system"),
         word("constant")
     );
-    processorDb.setTime(runTime);
-
+    if (declareMesh)
+        processorDb.setTime(instant(procMeshInstance), runTime.timeIndex());
+    else
+        processorDb.setTime(runTime);
     fvMesh procMesh
     (
         IOobject
@@ -5195,6 +6981,15 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         )
     );
 
+    if (declareMesh)
+    {
+        if (!dsmcProcessorMeshWriter::allRanks(procMesh.facesInstance() == procMeshInstance
+            && procMesh.pointsInstance() == procMeshInstance
+            && procMesh.boundaryMesh().instance() == procMeshInstance))
+            FatalErrorInFunction << "Mesh reader changed output instance " << procMeshInstance
+                << " for " << processorDir << exit(FatalError);
+        processorDb.setTime(runTime);
+    }
     Info<< "Replicated mesh: rank " << myRank_
         << " loaded processor" << myRank_ << " mesh from instance "
         << procMeshInstance << endl;
@@ -5212,61 +7007,87 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         )
     );
 
-    labelIOList faceProcAddressing
-    (
-        IOobject
-        (
-            "faceProcAddressing",
-            procMesh.facesInstance(),
-            procMesh.meshSubDir,
-            procMesh,
-            IOobject::MUST_READ,
-            IOobject::NO_WRITE
-        )
-    );
-
-    labelIOList boundaryProcAddressing
-    (
-        IOobject
-        (
-            "boundaryProcAddressing",
-            procMesh.facesInstance(),
-            procMesh.meshSubDir,
-            procMesh,
-            IOobject::MUST_READ,
-            IOobject::NO_WRITE
-        )
-    );
-
+    const bool reuse = runTime.controlDict().lookupOrDefault<bool>
+        ("replicatedMeshProcessorUseOwnedCellLookup", false);
+    const auto& ownedIndex = cloud_.ownedCellIndex();
+    bool borrow = reuse && ownedIndex.valid() && ownedIndex.nCells() == mesh_.nCells()
+        && ownedIndex.nOwned() == myCells_.size() && cellProcAddressing.size() == myCells_.size();
+    labelList dense;
+    if (reuse)
+    {
+        if (cellProcAddressing.size() != procMesh.nCells())
+            FatalErrorInFunction << "cellProcAddressing length differs from processor mesh" << exit(FatalError);
+        forAll(cellProcAddressing,i)
+        {
+            const label c = cellProcAddressing[i];
+            if (c < 0 || c >= mesh_.nCells())
+                FatalErrorInFunction << "cellProcAddressing outside global mesh: " << c << exit(FatalError);
+            borrow = borrow && myCells_[i] == c && ownedIndex.index(c) == i;
+        }
+        // An exact inverse at each position already proves uniqueness.
+        if (!borrow)
+        {
+            dense.setSize(mesh_.nCells(), -1);
+            forAll(cellProcAddressing,i)
+            {
+                label& pos = dense[cellProcAddressing[i]];
+                if (pos >= 0) FatalErrorInFunction << "Duplicate cellProcAddressing at " << i << exit(FatalError);
+                pos = i;
+            }
+        }
+        Info<< "sec34_p3_4c2: rank=" << myRank_ << " mode="
+            << (borrow ? "owned" : "dense_fallback") << endl;
+    }
+    struct VolumeMaps
+    {
+        labelIOList face, boundary;
+        fvFieldDecomposer decomposer;
+        VolumeMaps(const fvMesh& mesh,const fvMesh& proc,const labelList& cells)
+        :
+            face(IOobject("faceProcAddressing",proc.facesInstance(),proc.meshSubDir,
+                          proc,IOobject::MUST_READ,IOobject::NO_WRITE)),
+            boundary(IOobject("boundaryProcAddressing",proc.facesInstance(),proc.meshSubDir,
+                              proc,IOobject::MUST_READ,IOobject::NO_WRITE)),
+            decomposer(mesh,proc,face,cells,boundary)
+        {}
+    };
+    autoPtr<VolumeMaps> maps(new VolumeMaps(mesh_,procMesh,cellProcAddressing));
     Info<< "Replicated mesh: rank " << myRank_
-        << " loaded processor addressing with "
-        << cellProcAddressing.size() << " cells, "
-        << faceProcAddressing.size() << " faces, "
-        << boundaryProcAddressing.size() << " patches" << endl;
+        << " loaded processor addressing with " << cellProcAddressing.size() << " cells, "
+        << maps->face.size() << " faces, " << maps->boundary.size() << " patches" << endl;
+    const auto& fieldDecomposer = maps->decomposer;
 
-    fvFieldDecomposer fieldDecomposer
-    (
-        mesh_,
-        procMesh,
-        faceProcAddressing,
-        cellProcAddressing,
-        boundaryProcAddressing
-    );
-
+    if (dsmcMemProfile::observeVma) dsmcMemProfile::peak("processor_write_fields");
+    const auto& models = cloud_.fields().fields();
+    DynamicList<word> ownedNames;
+    forAll(models, i) models[i]().ownedOutputNames(ownedNames);
+    if (!ownedNames.empty())
+    {
+        wordHashSet names;
+        addRegistryOutputNames<volScalarField>(mesh_, names);
+        addRegistryOutputNames<volVectorField>(mesh_, names);
+        addRegistryOutputNames<volSphericalTensorField>(mesh_, names);
+        addRegistryOutputNames<volSymmTensorField>(mesh_, names);
+        addRegistryOutputNames<volTensorField>(mesh_, names);
+        forAll(ownedNames, i)
+            if (!names.insert(ownedNames[i]))
+                FatalErrorInFunction << "Duplicate processor output object " << ownedNames[i] << exit(FatalError);
+    }
     const label nVolScalar =
-        writeProcessorVolumeFields<volScalarField>(mesh_, fieldDecomposer);
+        writeProcessorVolumeFields<volScalarField>(mesh_, fieldDecomposer, declareMesh);
     const label nVolVector =
-        writeProcessorVolumeFields<volVectorField>(mesh_, fieldDecomposer);
+        writeProcessorVolumeFields<volVectorField>(mesh_, fieldDecomposer, declareMesh);
     const label nVolSphericalTensor =
         writeProcessorVolumeFields<volSphericalTensorField>
         (
             mesh_,
-            fieldDecomposer
+            fieldDecomposer,
+            declareMesh
         );
     const label nVolSymmTensor =
-        writeProcessorVolumeFields<volSymmTensorField>(mesh_, fieldDecomposer);
+        writeProcessorVolumeFields<volSymmTensorField>(mesh_, fieldDecomposer, declareMesh);
     const label nVolTensor =
-        writeProcessorVolumeFields<volTensorField>(mesh_, fieldDecomposer);
+        writeProcessorVolumeFields<volTensorField>(mesh_, fieldDecomposer, declareMesh);
 
     Info<< "Replicated mesh: rank " << myRank_
         << " wrote processor" << myRank_ << " volume fields at output time "
@@ -5277,11 +7098,20 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         << ", symmTensor=" << nVolSymmTensor
         << ", tensor=" << nVolTensor << ")" << endl;
 
+    forAll(models, i)
+        models[i]().writeOwnedOutput(procMesh, cellProcAddressing, maps->face, maps->boundary, declareMesh);
+    if (localMesh) maps.clear();
+    if (profile) cloud_.processorWriteProfile("after_vol_fields",procMesh.nCells(),
+        procMesh.nFaces(),procMesh.nInternalFaces(),procMesh.nPoints());
+
     const bool writeCloud = runTime.controlDict().lookupOrDefault<bool>
     (
         "replicatedMeshProcessorWriteCloud",
         true
     );
+    if (declareMesh && !dsmcProcessorMeshWriter::allRanks(writeCloud)
+        && !dsmcProcessorMeshWriter::allRanks(!writeCloud))
+        FatalErrorInFunction << "Inconsistent processor cloud output across ranks" << exit(FatalError);
     if (!writeCloud)
     {
         Info<< "Replicated mesh: rank " << myRank_
@@ -5290,16 +7120,18 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         return;
     }
 
-    labelList globalToLocal(mesh_.nCells(), -1);
-    forAll(cellProcAddressing, procCellI)
+    if (!reuse)
     {
-        const label globalCellI = cellProcAddressing[procCellI];
-        if (globalCellI >= 0 && globalCellI < globalToLocal.size())
+        dense.setSize(mesh_.nCells(), -1);
+        forAll(cellProcAddressing,i)
         {
-            globalToLocal[globalCellI] = procCellI;
+            const label c = cellProcAddressing[i];
+            if (c >= 0 && c < dense.size()) dense[c] = i;
         }
     }
+    const ProcessorParcelCells globalToLocal(borrow ? &ownedIndex : nullptr, dense);
 
+    dsmcProcessorCloudWriter streamWriter;
     label nParcels = 0;
     label nInvalid = 0;
     bool hasRWF = false;
@@ -5313,13 +7145,12 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         const dsmcParcel& p = iter();
         if
         (
-            p.cell() >= 0
-         && p.cell() < globalToLocal.size()
-         && globalToLocal[p.cell()] >= 0
+            globalToLocal[p.cell()] >= 0
         )
         {
             ++nParcels;
-            hasRWF = hasRWF || p.RWF() > 1.0;
+            if (stream && processorDb.writeFormat() == IOstream::ASCII) streamWriter.observe(p);
+            hasRWF = hasRWF || p.RWF() != 1.0;
             hasERot = hasERot || p.ERot() > 0.0;
             hasELevel = hasELevel || p.ELevel() > 0;
             hasStuck = hasStuck || p.isStuck();
@@ -5356,7 +7187,7 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         globalFieldFlags,
         5,
         MPI_INT,
-        MPI_MAX,
+        MPI_LOR,
         MPI_COMM_WORLD
     );
 
@@ -5373,117 +7204,197 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         IDLList<passiveParticle>()
     );
 
-    IOField<vector> U(positions.fieldIOobject("U", IOobject::NO_READ), nParcels);
-    IOField<labelField> vibLevel
+    if (!hasRWF)
+    {
+        dsmcParcel::removeRadialWeight
+        (
+            positions.fieldIOobject("radialWeight", IOobject::NO_READ).objectPath()
+        );
+    }
+
+    auto writeProperties = [&]()
+    {
+        IOdictionary uniformPropsDict
+        (
+            IOobject
+            (
+                Cloud<dsmcParcel>::cloudPropertiesName,
+                processorDb.timeName(),
+                "uniform"/cloud::prefix/cloud_.name(),
+                procMesh,
+                IOobject::NO_READ,
+                IOobject::NO_WRITE,
+                false
+            )
+        );
+
+        labelList processorParticleCounts(nProcs_, 0);
+        label myParticleCount = dsmcParcel::particleCount_;
+        MPI_Allgather
+        (
+            &myParticleCount,
+            1,
+            MPI_INT,
+            processorParticleCounts.data(),
+            1,
+            MPI_INT,
+            MPI_COMM_WORLD
+        );
+
+        forAll(processorParticleCounts, procI)
+        {
+            const word procName("processor" + Foam::name(procI));
+            uniformPropsDict.add(procName, dictionary());
+            uniformPropsDict.subDict(procName).add
+            (
+                "particleCount",
+                processorParticleCounts[procI]
+            );
+        }
+        return processorCloudIO::writeObjectChecked(uniformPropsDict, IOstream::ASCII,
+            processorDb.writeCompression(), uniformPropsDict.type());
+    };
+    auto finishCheckpoint = [&]()
+    {
+        const bool propertiesWritten = writeProperties();
+        // Each rank reaches this vote only after its mesh, fields and cloud succeeded.
+        if (!dsmcProcessorMeshWriter::allRanks(propertiesWritten))
+            FatalErrorInFunction << "Failed writing processor cloudProperties at " << timeName
+                << exit(FatalError);
+        if (declareMesh)
+            dsmcProcessorMeshWriter::writeCheckpoint(processorDir/timeName, procMeshInstance,
+                procMesh.nCells());
+    };
+    if (profile)
+    {
+        cloud_.processorWriteProfile("before_particles");
+        Info<< "sec33_write_profile: stage=particle_fields rank=" << myRank_
+            << " parcels=" << nParcels << " radialWeight=" << hasRWF << " ERot=" << hasERot
+            << " ELevel=" << hasELevel << " stuck=" << hasStuck << " tracked=" << hasTracked << endl;
+    }
+    if (stream)
+    {
+        Info<< "sec33_stream_cloud: enabled=1 parcels=" << nParcels << " rank=" << myRank_
+            << " radialWeight=" << hasRWF << " ERot=" << hasERot << " ELevel=" << hasELevel
+            << " stuck=" << hasStuck << " tracked=" << hasTracked << endl;
+        streamWriter.write(cloud_,positions,globalToLocal,nParcels,globalFieldFlags,
+            processorDb.writeFormat(),processorDb.writeCompression());
+        finishCheckpoint();
+        if (profile) cloud_.processorWriteProfile("after_particles");
+        MPI_Barrier(MPI_COMM_WORLD);
+        return;
+    }
+    ProcessorField<vector> U(positions.fieldIOobject("U", IOobject::NO_READ), nParcels);
+    ProcessorField<labelField> vibLevel
     (
         positions.fieldIOobject("vibLevel", IOobject::NO_READ),
         nParcels
     );
-    IOField<label> typeId
+    ProcessorField<label> typeId
     (
         positions.fieldIOobject("typeId", IOobject::NO_READ),
         nParcels
     );
-    IOField<label> newParcel
+    ProcessorField<label> newParcel
     (
         positions.fieldIOobject("newParcel", IOobject::NO_READ),
         nParcels
     );
-    IOField<label> classification
+    ProcessorField<label> classification
     (
         positions.fieldIOobject("classification", IOobject::NO_READ),
         nParcels
     );
-    IOField<label> origProcId
+    ProcessorField<label> origProcId
     (
         positions.fieldIOobject("origProcId", IOobject::NO_READ),
         nParcels
     );
-    IOField<label> origId
+    ProcessorField<label> origId
     (
         positions.fieldIOobject("origId", IOobject::NO_READ),
         nParcels
     );
 
-    IOField<scalar>* RWFPtr = hasRWF
-      ? new IOField<scalar>
+    ProcessorField<scalar>* RWFPtr = hasRWF
+      ? new ProcessorField<scalar>
         (
             positions.fieldIOobject("radialWeight", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<scalar>* ERotPtr = hasERot
-      ? new IOField<scalar>
+    ProcessorField<scalar>* ERotPtr = hasERot
+      ? new ProcessorField<scalar>
         (
             positions.fieldIOobject("ERot", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<label>* ELevelPtr = hasELevel
-      ? new IOField<label>
+    ProcessorField<label>* ELevelPtr = hasELevel
+      ? new ProcessorField<label>
         (
             positions.fieldIOobject("ELevel", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<label>* stuckToWallPtr = hasStuck
-      ? new IOField<label>
+    ProcessorField<label>* stuckToWallPtr = hasStuck
+      ? new ProcessorField<label>
         (
             positions.fieldIOobject("stuckToWall", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<scalarField>* wallTemperaturePtr = hasStuck
-      ? new IOField<scalarField>
+    ProcessorField<scalarField>* wallTemperaturePtr = hasStuck
+      ? new ProcessorField<scalarField>
         (
             positions.fieldIOobject("wallTemperature", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<vectorField>* wallVectorsPtr = hasStuck
-      ? new IOField<vectorField>
+    ProcessorField<vectorField>* wallVectorsPtr = hasStuck
+      ? new ProcessorField<vectorField>
         (
             positions.fieldIOobject("wallVectors", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<label>* isTrackedPtr = hasTracked
-      ? new IOField<label>
+    ProcessorField<label>* isTrackedPtr = hasTracked
+      ? new ProcessorField<label>
         (
             positions.fieldIOobject("isTracked", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<label>* inPatchIdPtr = hasTracked
-      ? new IOField<label>
+    ProcessorField<label>* inPatchIdPtr = hasTracked
+      ? new ProcessorField<label>
         (
             positions.fieldIOobject("inPatchId", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<scalar>* tracerInitialTimePtr = hasTracked
-      ? new IOField<scalar>
+    ProcessorField<scalar>* tracerInitialTimePtr = hasTracked
+      ? new ProcessorField<scalar>
         (
             positions.fieldIOobject("tracerInitialTime", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<vector>* tracerInitialPositionPtr = hasTracked
-      ? new IOField<vector>
+    ProcessorField<vector>* tracerInitialPositionPtr = hasTracked
+      ? new ProcessorField<vector>
         (
             positions.fieldIOobject("tracerInitialPosition", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<vector>* tracerCurrentPositionPtr = hasTracked
-      ? new IOField<vector>
+    ProcessorField<vector>* tracerCurrentPositionPtr = hasTracked
+      ? new ProcessorField<vector>
         (
             positions.fieldIOobject("tracerCurrentPosition", IOobject::NO_READ),
             nParcels
         )
       : nullptr;
-    IOField<vector>* tracerDistanceTravelledPtr = hasTracked
-      ? new IOField<vector>
+    ProcessorField<vector>* tracerDistanceTravelledPtr = hasTracked
+      ? new ProcessorField<vector>
         (
             positions.fieldIOobject("tracerDistanceTravelled", IOobject::NO_READ),
             nParcels
@@ -5508,7 +7419,7 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         );
 
         U[i] = p.U();
-        vibLevel[i] = p.vibLevel();
+        vibLevel[i] = p.decodedVibLevels();
         typeId[i] = p.typeId();
         newParcel[i] = p.newParcel();
         classification[i] = p.classification();
@@ -5570,89 +7481,54 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         ++i;
     }
 
-    IOdictionary uniformPropsDict
-    (
-        IOobject
-        (
-            Cloud<dsmcParcel>::cloudPropertiesName,
-            processorDb.timeName(),
-            "uniform"/cloud::prefix/cloud_.name(),
-            procMesh,
-            IOobject::NO_READ,
-            IOobject::NO_WRITE,
-            false
-        )
-    );
-
-    labelList processorParticleCounts(nProcs_, 0);
-    label myParticleCount = dsmcParcel::particleCount_;
-    MPI_Allgather
-    (
-        &myParticleCount,
-        1,
-        MPI_INT,
-        processorParticleCounts.data(),
-        1,
-        MPI_INT,
-        MPI_COMM_WORLD
-    );
-
-    forAll(processorParticleCounts, procI)
-    {
-        const word procName("processor" + Foam::name(procI));
-        uniformPropsDict.add(procName, dictionary());
-        uniformPropsDict.subDict(procName).add
-        (
-            "particleCount",
-            processorParticleCounts[procI]
-        );
-    }
-    uniformPropsDict.writeObject
-    (
-        IOstream::ASCII,
-        IOstream::currentVersion,
-        processorDb.writeCompression()
-    );
-
+    if (profile) cloud_.processorWriteProfile("legacy_particles_filled");
     Info<< "Replicated mesh: rank " << myRank_
         << " writing processor" << myRank_ << " lagrangian cloud"
         << endl;
 
-    IOPosition<Cloud<passiveParticle>>(positions).write();
-    origProcId.write();
-    origId.write();
-    U.write();
+    auto writeParticle = [&](const regIOobject& object)
+    {
+        const bool written = object.write();
+        if (declareMesh && !written)
+            FatalErrorInFunction << "Failed writing " << object.objectPath() << exit(FatalError);
+    };
+    writeParticle(CheckedProcessorObject<IOPosition<Cloud<passiveParticle>>>(positions));
+    writeParticle(origProcId);
+    writeParticle(origId);
+    writeParticle(U);
     if (RWFPtr)
     {
-        RWFPtr->write();
+        writeParticle(*RWFPtr);
     }
     if (ERotPtr)
     {
-        ERotPtr->write();
+        writeParticle(*ERotPtr);
     }
     if (ELevelPtr)
     {
-        ELevelPtr->write();
+        writeParticle(*ELevelPtr);
     }
-    typeId.write();
-    newParcel.write();
-    classification.write();
+    writeParticle(typeId);
+    writeParticle(newParcel);
+    writeParticle(classification);
     if (stuckToWallPtr)
     {
-        stuckToWallPtr->write();
-        wallTemperaturePtr->write();
-        wallVectorsPtr->write();
+        writeParticle(*stuckToWallPtr);
+        writeParticle(*wallTemperaturePtr);
+        writeParticle(*wallVectorsPtr);
     }
     if (isTrackedPtr)
     {
-        isTrackedPtr->write();
-        inPatchIdPtr->write();
-        tracerInitialTimePtr->write();
-        tracerInitialPositionPtr->write();
-        tracerCurrentPositionPtr->write();
-        tracerDistanceTravelledPtr->write();
+        writeParticle(*isTrackedPtr);
+        writeParticle(*inPatchIdPtr);
+        writeParticle(*tracerInitialTimePtr);
+        writeParticle(*tracerInitialPositionPtr);
+        writeParticle(*tracerCurrentPositionPtr);
+        writeParticle(*tracerDistanceTravelledPtr);
     }
-    vibLevel.write();
+    writeParticle(vibLevel);
+
+    finishCheckpoint();
 
     delete RWFPtr;
     delete ERotPtr;
@@ -5671,6 +7547,7 @@ void dsmcReplicatedMesh::writeProcessorOutput() const
         << " wrote processor" << myRank_ << " cloud at output time "
         << timeName << " with " << nParcels << " parcels" << endl;
 
+    if (profile) cloud_.processorWriteProfile("after_particles");
     MPI_Barrier(MPI_COMM_WORLD);
 }
 
@@ -5711,12 +7588,935 @@ void dsmcReplicatedMesh::distributeInitialParticles()
 // migrateParticlesByCellOwner — Phase A
 // ============================================================================
 
+
+// Only the classification passes borrow this view. Batched compaction
+// subsequently uses the classified kept and pending outbound spans.
+static const List<dsmcParcel*>* migrationOccupancyInput
+(
+    dsmcCloud& cloud,
+    const bool maintainMoveOrdered
+)
+{
+    if (maintainMoveOrdered && !cloud.hasMoveOrderedParcels()
+     && cloud.unifyMoveOccupancyView() && cloud.hasOccupancyOrderedParcels()
+     && cloud.occupancyOrderedParcels().size() == cloud.size())
+    {
+        cloud.noteUnifyDlbOccInput();
+        return &cloud.occupancyOrderedParcels();
+    }
+    return nullptr;
+}
+
+
+// ============================================================================
+// migrateParticlesBatched -- mem24 S3 option A
+// ============================================================================
+// DLB migration in bounded rounds (replaces the flat synchronous path for the
+// rebalance only; see migrateParticlesByCellOwner for the dispatch):
+//   1. classify every parcel by destination (parallel, two passes, from the
+//      move-ordered view PLUS the move-appended list, which is how
+//      buildCellOccupancy() reads the same view; serial walk of the cloud list
+//      only if neither is current) into per-destination pointer lists
+//      (8 B per sent parcel) and the kept list;
+//   2. one Alltoall of the per-pair totals and one Allreduce(max) for the
+//      number of rounds;
+//   3. per round: Alltoall of the round counts, Irecv per source (buffers
+//      bounded by the batch), parallel pack of <= batch records per
+//      destination from the pointer lists, Isend, wait, parallel unpack and
+//      serial append, wait for the sends, then delete the parcels of THIS
+//      round (their slots can serve the unpack of the next round).
+// Staging memory per rank is bounded by (nProcs-1) x batch on each side.
+void dsmcReplicatedMesh::migrateParticlesBatched()
+{
+    const bool extended = needsExtendedTransfer();
+    typedef dsmcParcel::TransferData TD;
+    typedef std::chrono::steady_clock clk;
+    typedef std::int64_t I64;
+    const auto tStart = clk::now();
+    const bool verify = dlbMigVerify_;
+    const label nP = nProcs_;
+    const I64 recBytes = (I64)sizeof(TD);
+    const I64 mpiMaxBytes = 2147483647L;
+
+    I64 recPerRound =
+        (dlbMigBatchRecordsTest_ > 0)
+      ? (I64)dlbMigBatchRecordsTest_
+      : max(1L, (I64)dlbMigBatchBytes_ / recBytes);
+    if (recPerRound*recBytes > mpiMaxBytes)
+    {
+        recPerRound = mpiMaxBytes/recBytes;     // int32 byte count of one message
+    }
+
+    // ---- source sequence: ordered view (+ appended list), else serial gather
+    const bool maintainMoveOrdered =
+        cloud_.openmpEnabled()
+     && cloud_.openmpMoveEnabled()
+     && cloud_.ompNumThreads() > 1;
+    const label nCloud0 = cloud_.size();
+    const label nOrd0 = cloud_.moveOrderedParcels().size();
+    const label nApp0 = cloud_.moveAppendedParcels().size();
+    const bool haveOrdered = maintainMoveOrdered && cloud_.hasMoveOrderedParcels();
+    int srcMode = 3;
+    if (haveOrdered && nOrd0 == nCloud0)
+    {
+        srcMode = 1;
+    }
+    else if (haveOrdered && nOrd0 + nApp0 == nCloud0)
+    {
+        srcMode = 2;
+    }
+    List<dsmcParcel*> gathered;
+    const List<dsmcParcel*>* seq1 = &cloud_.moveOrderedParcels();
+    const DynamicList<dsmcParcel*>* seq2 = &cloud_.moveAppendedParcels();
+    I64 n1 = nOrd0;
+    I64 n2 = (srcMode == 2) ? (I64)nApp0 : 0L;
+    if (const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered))
+    {
+        seq1 = occ;
+        n1 = occ->size();
+        srcMode = 4;
+    }
+    else if (srcMode == 3)
+    {
+        gathered.setSize(nCloud0);
+        label gi = 0;
+        forAllIter(Cloud<dsmcParcel>, cloud_, iter)
+        {
+            gathered[gi++] = &iter();
+        }
+        seq1 = &gathered;
+        n1 = nCloud0;
+        n2 = 0;
+    }
+    const I64 nSeq = n1 + n2;
+    const label nT = maintainMoveOrdered ? max(cloud_.ompNumThreads(), label(1)) : label(1);
+
+    // ---- pass 1: count per (thread, destination)
+    List<List<I64>> thrCnt(nT);
+    for (label t = 0; t < nT; ++t)
+    {
+        thrCnt[t].setSize(nP, 0L);
+    }
+    #pragma omp parallel num_threads(nT) if (nT > 1)
+    {
+        #ifdef _OPENMP
+        const label tid = omp_get_thread_num();
+        #else
+        const label tid = 0;
+        #endif
+        const I64 b = (nSeq*(I64)tid)/(I64)nT;
+        const I64 e = (nSeq*(I64)(tid + 1))/(I64)nT;
+        List<I64>& c = thrCnt[tid];
+        for (I64 i = b; i < e; ++i)
+        {
+            dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
+            ++c[cellOwner_[p->cell()]];
+        }
+    }
+    List<I64> outCount(nP, 0L);
+    for (label t = 0; t < nT; ++t)
+    {
+        for (label d = 0; d < nP; ++d)
+        {
+            outCount[d] += thrCnt[t][d];
+        }
+    }
+    const I64 nKept = outCount[myRank_];
+    List<std::int64_t> sendTot(nP, std::int64_t(0)), recvTot(nP, std::int64_t(0));
+    I64 nOutTotal = 0;
+    for (label d = 0; d < nP; ++d)
+    {
+        if (d != myRank_)
+        {
+            sendTot[d] = outCount[d];
+            nOutTotal += outCount[d];
+            if (outCount[d] > (I64)labelMax)
+            {
+                FatalErrorInFunction
+                    << "batched migration: " << outCount[d] << " parcels for rank "
+                    << d << " exceed the 32-bit label range" << abort(FatalError);
+            }
+        }
+    }
+
+    // ---- collective 1: per-pair totals; collective 2: number of rounds
+    MPI_Alltoall(sendTot.data(), 1, MPI_INT64_T, recvTot.data(), 1, MPI_INT64_T, MPI_COMM_WORLD);
+    I64 nRecvTotal = 0;
+    for (label s = 0; s < nP; ++s)
+    {
+        nRecvTotal += recvTot[s];
+    }
+    if (nKept + nRecvTotal > (I64)labelMax)
+    {
+        FatalErrorInFunction
+            << "batched migration: kept + incoming parcels " << (nKept + nRecvTotal)
+            << " exceed the 32-bit label range" << abort(FatalError);
+    }
+    std::int64_t myRounds = 0;
+    for (label d = 0; d < nP; ++d)
+    {
+        if (extended)
+        {
+            if (sendTot[d]) myRounds = 1;
+        }
+        else
+        {
+            myRounds = max(myRounds, std::int64_t((sendTot[d] + recPerRound - 1)/recPerRound));
+        }
+    }
+    std::int64_t nRounds = myRounds;
+    MPI_Allreduce(&myRounds, &nRounds, 1, MPI_INT64_T, MPI_MAX, MPI_COMM_WORLD);
+    I64 globalCloud0 = nCloud0;
+    if (verify)
+    {
+        I64 loc = nCloud0;
+        MPI_Allreduce(&loc, &globalCloud0, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    }
+
+    // ---- pass 2: fill the pointer lists and the kept list
+    List<List<dsmcParcel*>> outList(nP);
+    for (label d = 0; d < nP; ++d)
+    {
+        if (d != myRank_)
+        {
+            outList[d].setSize(label(sendTot[d]));
+        }
+    }
+    DynamicList<dsmcParcel*> kept;
+    kept.setCapacity(label(nKept + nRecvTotal));
+    kept.setSize(label(nKept));
+    List<List<I64>> thrOff(nT);
+    List<I64> thrKeptOff(nT, 0L);
+    {
+        List<I64> run(nP, 0L);
+        I64 keptRun = 0;
+        for (label t = 0; t < nT; ++t)
+        {
+            thrOff[t].setSize(nP, 0L);
+            for (label d = 0; d < nP; ++d)
+            {
+                thrOff[t][d] = run[d];
+                run[d] += thrCnt[t][d];
+            }
+            thrKeptOff[t] = keptRun;
+            keptRun += thrCnt[t][myRank_];
+        }
+    }
+    #pragma omp parallel num_threads(nT) if (nT > 1)
+    {
+        #ifdef _OPENMP
+        const label tid = omp_get_thread_num();
+        #else
+        const label tid = 0;
+        #endif
+        const I64 b = (nSeq*(I64)tid)/(I64)nT;
+        const I64 e = (nSeq*(I64)(tid + 1))/(I64)nT;
+        List<I64>& off = thrOff[tid];
+        I64 keptI = thrKeptOff[tid];
+        for (I64 i = b; i < e; ++i)
+        {
+            dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
+            const label dst = cellOwner_[p->cell()];
+            if (dst == myRank_)
+            {
+                kept[label(keptI++)] = p;
+            }
+            else
+            {
+                outList[dst][label(off[dst]++)] = p;
+            }
+        }
+    }
+    gathered.clear();
+
+    if (verify)
+    {
+        // every parcel of the cloud appears exactly once in kept + the lists
+        std::vector<dsmcParcel*> all;
+        all.reserve(size_t(nCloud0));
+        for (label i = 0; i < kept.size(); ++i) all.push_back(kept[i]);
+        for (label d = 0; d < nP; ++d)
+        {
+            for (label i = 0; i < outList[d].size(); ++i) all.push_back(outList[d][i]);
+        }
+        if (label(all.size()) != nCloud0)
+        {
+            FatalErrorInFunction
+                << "batched migration verify: classified " << all.size()
+                << " parcels, cloud has " << nCloud0 << abort(FatalError);
+        }
+        std::sort(all.begin(), all.end());
+        for (size_t i = 1; i < all.size(); ++i)
+        {
+            if (all[i] == all[i - 1])
+            {
+                FatalErrorInFunction
+                    << "batched migration verify: a parcel is classified twice"
+                    << abort(FatalError);
+            }
+        }
+        forAllIter(Cloud<dsmcParcel>, cloud_, iter)
+        {
+            if (!std::binary_search(all.begin(), all.end(), &iter()))
+            {
+                FatalErrorInFunction
+                    << "batched migration verify: a cloud parcel is missing from the classification"
+                    << abort(FatalError);
+            }
+        }
+    }
+
+    // ---- rounds
+    List<DynamicList<TD>> sendBuf(nP), recvBuf(nP);
+    DynamicList<dsmcParcel*> recvPtrs;
+    List<I64> cursor(nP, 0L), delCursor(nP, 0L), recvCum(nP, 0L);
+    List<std::int64_t> cnt(nP, std::int64_t(0)), rcnt(nP, std::int64_t(0));
+    DynamicList<MPI_Request> recvReqs, sendReqs;
+    DynamicList<label> recvSrc;
+    I64 nRecv = 0;
+    I64 stagePeak = 0;
+    double tPack = 0, tWait = 0, tUnpack = 0, tAppend = 0, tCount = 0;
+
+    // batchcompact 27.7: a rank that sends more than it receives compacts
+    // its parcel arena between the rounds (local decision from the local
+    // totals, local work, no MPI call: all sends and receives of the round
+    // are complete when it runs; the other ranks only see the time)
+    const bool batchCompact =
+        cloud_.arenaBatchCompactEnabled() && nOutTotal > nRecvTotal;
+    I64 nBatchCompact = 0, movedBatchCompact = 0, bytesBatchCompact = 0;
+    double tBatchCompact = 0;
+
+    for (std::int64_t round = 0; round < nRounds; ++round)
+    {
+        I64 sentThis = 0, recvThis = 0;
+        List<string> messages(extended ? nP : 0);
+        int moreLocal = 0;
+        for (label d = 0; d < nP; ++d)
+        {
+            const I64 remaining = sendTot[d] - cursor[d];
+            if (extended)
+            {
+                const size_t budget = dlbMigBatchBytes_ > 0
+                    ? size_t(dlbMigBatchBytes_) : size_t(mpiMaxBytes - 1);
+                cnt[d] = 0;
+                while (cnt[d] < remaining
+                    && (!dlbMigBatchRecordsTest_ || cnt[d] < dlbMigBatchRecordsTest_))
+                {
+                    const dsmcParcel& parcel = *outList[d][label(cursor[d] + cnt[d])];
+                    // Reject oversize arrays before writeBinaryFast creates any copies.
+                    std::uint64_t rawBytes = std::uint64_t(parcel.nVibLevels())*sizeof(label);
+                    if (parcel.isStuck())
+                        rawBytes += std::uint64_t(parcel.stuck().wallTemperature().size())*sizeof(scalar)
+                            + std::uint64_t(parcel.stuck().wallVectors().size())*sizeof(vector);
+                    if (rawBytes >= budget)
+                        FatalErrorInFunction << "Extended parcel exceeds batch byte budget"
+                            << abort(FatalError);
+                    OStringStream frame(IOstream::BINARY);
+                    writeMigrationFrame(frame, parcel, label(cnt[d]), true);
+                    const string encoded = frame.str();
+                    if (!frame.good() || encoded.empty() || encoded.size() >= size_t(mpiMaxBytes)
+                        || encoded.size() > budget)
+                        FatalErrorInFunction << "Invalid extended frame size "
+                            << std::to_string(encoded.size()).c_str() << " for batch budget "
+                            << std::to_string(budget).c_str() << abort(FatalError);
+                    if (encoded.size() > budget - messages[d].size()) break;
+                    messages[d].append(encoded);
+                    ++cnt[d];
+                }
+                if (cnt[d] < remaining) moreLocal = 1;
+            }
+            else
+            {
+                cnt[d] = min(recPerRound, remaining);
+            }
+            sentThis += cnt[d];
+        }
+        if (extended)
+        {
+            int moreGlobal = 0;
+            MPI_Allreduce(&moreLocal, &moreGlobal, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+            nRounds = round + 1 + moreGlobal;
+        }
+        const auto tc0 = clk::now();
+        MPI_Alltoall(cnt.data(), 1, MPI_INT64_T, rcnt.data(), 1, MPI_INT64_T, MPI_COMM_WORLD);
+        tCount += std::chrono::duration<double>(clk::now() - tc0).count();
+
+        if (extended)
+        {
+            labelList bytes(nP, 0), incoming(nP, 0);
+            forAll(messages, d) bytes[d] = label(messages[d].size());
+            MPI_Alltoall(bytes.data(), 1, MPI_INT, incoming.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            sendReqs.clear();
+            forAll(messages, d)
+            {
+                if (!bytes[d]) continue;
+                MPI_Request req;
+                MPI_Isend(messages[d].data(), bytes[d], MPI_BYTE, d, 4101, MPI_COMM_WORLD, &req);
+                sendReqs.append(req);
+            }
+            forAll(incoming, src)
+            {
+                if (!incoming[src]) continue;
+                List<char> buffer(incoming[src]);
+                MPI_Status status{};
+                MPI_Recv(buffer.data(), incoming[src], MPI_BYTE, src, 4101,
+                    MPI_COMM_WORLD, &status);
+                checkMigrationRecvBytes(status, incoming[src], src, "extended-dlb");
+                ISpanStream is(buffer.cdata(), incoming[src]);
+                for (label j = 0; j < rcnt[src]; ++j)
+                {
+                    auto* parcel = readMigrationFrame(mesh_, is, incoming[src], j, label(rcnt[src]));
+                    cloud_.Cloud<dsmcParcel>::addParticle(parcel);
+                    kept.append(parcel);
+                }
+                checkMigrationPacketEnd(is, incoming[src]);
+                recvThis += rcnt[src];
+                recvCum[src] += rcnt[src];
+                nRecv += rcnt[src];
+            }
+            if (sendReqs.size())
+                MPI_Waitall(sendReqs.size(), sendReqs.data(), MPI_STATUSES_IGNORE);
+        }
+        else
+        {
+            // receives first (no unexpected messages)
+            recvReqs.clear();
+            recvSrc.clear();
+            for (label s = 0; s < nP; ++s)
+            {
+                if (s != myRank_ && rcnt[s] > 0)
+                {
+                    recvThis += rcnt[s];
+                    s3Ensure(recvBuf[s], label(rcnt[s]));
+                    MPI_Request rq;
+                    MPI_Irecv
+                    (
+                        recvBuf[s].data(), int(rcnt[s]*recBytes), MPI_BYTE, s,
+                        4101, MPI_COMM_WORLD, &rq
+                    );
+                    recvReqs.append(rq);
+                    recvSrc.append(s);
+                }
+            }
+
+            // pack from the pointer lists (parallel), then post the sends
+            const auto tp0 = clk::now();
+            sendReqs.clear();
+            for (label d = 0; d < nP; ++d)
+            {
+                if (cnt[d] > 0)
+                {
+                    if (verify && delCursor[d] != cursor[d])
+                    {
+                        FatalErrorInFunction
+                            << "batched migration verify: round " << round
+                            << " would pack parcels of destination " << d
+                            << " that were not deleted/accounted yet" << abort(FatalError);
+                    }
+                    s3Ensure(sendBuf[d], label(cnt[d]));
+                    const I64 base = cursor[d];
+                    List<dsmcParcel*>& ol = outList[d];
+                    List<TD>& sb = static_cast<List<TD>&>(sendBuf[d]);
+                    const I64 nc = cnt[d];
+                    #pragma omp parallel for num_threads(nT) if (nT > 1 && nc > 4096) schedule(static)
+                    for (I64 j = 0; j < nc; ++j)
+                    {
+                        ol[label(base + j)]->packTransfer(sb[label(j)]);
+                    }
+                    MPI_Request rq;
+                    MPI_Isend
+                    (
+                        sendBuf[d].data(), int(cnt[d]*recBytes), MPI_BYTE, d,
+                        4101, MPI_COMM_WORLD, &rq
+                    );
+                    sendReqs.append(rq);
+                }
+            }
+            tPack += std::chrono::duration<double>(clk::now() - tp0).count();
+
+            // stage memory of this round (both sides)
+            {
+                I64 st = (I64)recvPtrs.capacity()*8L;
+                for (label d = 0; d < nP; ++d)
+                {
+                    st += ((I64)sendBuf[d].capacity() + (I64)recvBuf[d].capacity())*recBytes;
+                }
+                stagePeak = max(stagePeak, st);
+            }
+
+            // receive, unpack (parallel), append (serial)
+            const auto tw0 = clk::now();
+            if (dsmcMemProfile::observeVma)
+            {
+                dsmcMemProfile::Members scratch;
+                forAll(sendBuf, d)
+                {
+                    dsmcMemProfile::member(scratch, "dlb_scratch.send." + std::to_string(d),
+                        sendBuf[d].cdata(), sendBuf[d].size(), sendBuf[d].capacity());
+                    dsmcMemProfile::member(scratch, "dlb_scratch.recv." + std::to_string(d),
+                        recvBuf[d].cdata(), recvBuf[d].size(), recvBuf[d].capacity());
+                    dsmcMemProfile::leaf(scratch, "dlb_scratch.outList." + std::to_string(d), outList[d]);
+                }
+                dsmcMemProfile::leaf(scratch, "dlb_scratch.kept", kept);
+                dsmcMemProfile::peak("migration_allocated", scratch);
+            }
+            std::vector<MPI_Status> rst(size_t(recvReqs.size()) + 1);
+            if (recvReqs.size() > 0)
+            {
+                MPI_Waitall(recvReqs.size(), recvReqs.data(), rst.data());
+            }
+            tWait += std::chrono::duration<double>(clk::now() - tw0).count();
+            for (label k = 0; k < recvSrc.size(); ++k)
+            {
+                const label s = recvSrc[k];
+                const label n = label(rcnt[s]);
+                if (verify)
+                {
+                    int got = 0;
+                    MPI_Get_count(&rst[size_t(k)], MPI_BYTE, &got);
+                    if ((I64)got != rcnt[s]*recBytes)
+                    {
+                        FatalErrorInFunction
+                            << "batched migration verify: round " << round << " received "
+                            << got << " bytes from rank " << s << ", announced "
+                            << std::to_string(rcnt[s]*recBytes).c_str() << abort(FatalError);
+                    }
+                }
+                const auto tu0 = clk::now();
+                s3Ensure(recvPtrs, n);
+                #ifdef _OPENMP
+                if (maintainMoveOrdered && nT > 1 && n > 4096)
+                {
+                    #pragma omp parallel for num_threads(nT) schedule(static)
+                    for (label j = 0; j < n; ++j)
+                    {
+                        recvPtrs[j] = dsmcParcel::unpackTransfer(mesh_, recvBuf[s][j]);
+                    }
+                }
+                else
+                #endif
+                {
+                    for (label j = 0; j < n; ++j)
+                    {
+                        recvPtrs[j] = dsmcParcel::unpackTransfer(mesh_, recvBuf[s][j]);
+                    }
+                }
+                const auto tu1 = clk::now();
+                for (label j = 0; j < n; ++j)
+                {
+                    cloud_.Cloud<dsmcParcel>::addParticle(recvPtrs[j]);
+                    kept.append(recvPtrs[j]);
+                }
+                tUnpack += std::chrono::duration<double>(tu1 - tu0).count();
+                tAppend += std::chrono::duration<double>(clk::now() - tu1).count();
+                recvCum[s] += n;
+                nRecv += n;
+            }
+            if (sendReqs.size() > 0)
+            {
+                const auto tw1 = clk::now();
+                MPI_Waitall(sendReqs.size(), sendReqs.data(), MPI_STATUSES_IGNORE);
+                tWait += std::chrono::duration<double>(clk::now() - tw1).count();
+            }
+        }
+        // the round is complete: both its receives and its sends have finished
+
+        // delete the parcels of this round on the sender
+        for (label d = 0; d < nP; ++d)
+        {
+            if (cnt[d] > 0)
+            {
+                List<dsmcParcel*>& ol = outList[d];
+                const I64 b0 = cursor[d];
+                for (I64 j = 0; j < cnt[d]; ++j)
+                {
+                    cloud_.deleteParcel(ol[label(b0 + j)]);
+                    ol[label(b0 + j)] = nullptr;
+                }
+                cursor[d] += cnt[d];
+                delCursor[d] += cnt[d];
+            }
+        }
+
+        if (verify)
+        {
+            I64 loc[3] = {(I64)cloud_.size(), sentThis, recvThis};
+            I64 glob[3] = {0, 0, 0};
+            MPI_Allreduce(loc, glob, 3, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+            if (glob[0] != globalCloud0 || glob[1] != glob[2])
+            {
+                FatalErrorInFunction
+                    << "batched migration verify: round " << round << ": global parcels "
+                    << glob[0] << " (expected " << globalCloud0 << "), sent " << glob[1]
+                    << ", received " << glob[2] << abort(FatalError);
+            }
+        }
+
+        // batchcompact 27.7: the parcels of this round are deleted; give the
+        // freed slots back before the next round's receives grow the arena.
+        // Not after the last round (nothing more to receive; the ordinary
+        // post-rebalance compaction follows).  Live pointer holders: the
+        // cloud list, 'kept' and the not yet deleted tail of every outList.
+        if
+        (
+            batchCompact
+         && round + 1 < nRounds
+         && cloud_.arenaBatchCompactTrigger(nRecvTotal - nRecv)
+        )
+        {
+            std::vector<dsmcParcelSpan> spans;
+            spans.push_back
+            (
+                {
+                    reinterpret_cast<void* const*>(kept.data()),
+                    (long long)kept.size()
+                }
+            );
+            for (label d = 0; d < nP; ++d)
+            {
+                if (d != myRank_ && cursor[d] < (I64)outList[d].size())
+                {
+                    spans.push_back
+                    (
+                        {
+                            reinterpret_cast<void* const*>
+                            (
+                                outList[d].data() + cursor[d]
+                            ),
+                            (long long)outList[d].size() - (long long)cursor[d]
+                        }
+                    );
+                }
+            }
+            double w = 0;
+            long long mv = 0, br = 0;
+            const bool ran =
+                cloud_.compactParcelArenaBatch
+                (
+                    spans, (long long)(nRecvTotal - nRecv), int(round),
+                    int(nRounds), w, mv, br
+                );
+            tBatchCompact += w;
+            if (ran)
+            {
+                ++nBatchCompact;
+                movedBatchCompact += mv;
+                bytesBatchCompact += br;
+            }
+        }
+    }
+
+    // ---- end-of-migration invariants
+    if (verify)
+    {
+        bool bad = false;
+        for (label d = 0; d < nP; ++d)
+        {
+            if (cursor[d] != (I64)sendTot[d] || delCursor[d] != cursor[d]) bad = true;
+            if (recvCum[d] != (I64)recvTot[d]) bad = true;
+        }
+        if (bad || nRecv != nRecvTotal || kept.size() != cloud_.size()
+         || (I64)kept.size() != nKept + nRecvTotal)
+        {
+            FatalErrorInFunction
+                << "batched migration verify: counters at the end disagree: kept "
+                << kept.size() << " cloud " << cloud_.size() << " nKept " << nKept
+                << " nRecv " << nRecv << " announced " << nRecvTotal << abort(FatalError);
+        }
+        // per-pair matrix: what rank s sent to d must equal what d received from s
+        List<I64> sentRow(nP), recvRow(nP);
+        for (label d = 0; d < nP; ++d)
+        {
+            sentRow[d] = cursor[d];
+            recvRow[d] = recvCum[d];
+        }
+        List<I64> sentAll(nP*nP, 0L), recvAll(nP*nP, 0L);
+        MPI_Allgather(sentRow.data(), nP, MPI_INT64_T, sentAll.data(), nP, MPI_INT64_T, MPI_COMM_WORLD);
+        MPI_Allgather(recvRow.data(), nP, MPI_INT64_T, recvAll.data(), nP, MPI_INT64_T, MPI_COMM_WORLD);
+        I64 tot = 0;
+        for (label s = 0; s < nP; ++s)
+        {
+            for (label d = 0; d < nP; ++d)
+            {
+                if (sentAll[s*nP + d] != recvAll[d*nP + s])
+                {
+                    FatalErrorInFunction
+                        << "batched migration verify: pair " << s << " -> " << d
+                        << " sent " << sentAll[s*nP + d] << " received " << recvAll[d*nP + s]
+                        << abort(FatalError);
+                }
+                tot += sentAll[s*nP + d];
+            }
+        }
+        // kept == the cloud list as a set
+        {
+            std::vector<dsmcParcel*> ks(kept.begin(), kept.end());
+            std::sort(ks.begin(), ks.end());
+            forAllIter(Cloud<dsmcParcel>, cloud_, iter)
+            {
+                if (!std::binary_search(ks.begin(), ks.end(), &iter()))
+                {
+                    FatalErrorInFunction
+                        << "batched migration verify: a cloud parcel is not in the new ordered view"
+                        << abort(FatalError);
+                }
+            }
+        }
+        if (myRank_ == 0)
+        {
+            Info<< "Replicated mesh batched migration verify: OK, " << tot
+                << " parcels in " << nRounds << " rounds; per-pair sent == received for all "
+                << nP*(nP - 1) << " ordered pairs; global parcel count conserved every round" << nl
+                << "    sent matrix (row = source):" << endl;
+            for (label s = 0; s < nP; ++s)
+            {
+                Info<< "     ";
+                for (label d = 0; d < nP; ++d)
+                {
+                    Info<< ' ' << sentAll[s*nP + d];
+                }
+                Info<< endl;
+            }
+        }
+    }
+
+    if (batchCompact)
+    {
+        std::fprintf
+        (
+            stderr,
+            "ARENA-COMPACT-BATCH-SUMMARY rank=%d step=%d rounds=%lld events=%lld"
+            " moved=%lld bytesReturned=%lld tCompact=%.4f out=%lld in=%lld\n",
+            int(myRank_), int(mesh_.time().timeIndex()), (long long)nRounds,
+            (long long)nBatchCompact, (long long)movedBatchCompact,
+            (long long)bytesBatchCompact, tBatchCompact,
+            (long long)nOutTotal, (long long)nRecvTotal
+        );
+        std::fflush(stderr);
+    }
+
+    // ---- same tail as the flat path: counts gather, ordered view, accounting
+    postParticleCountsGather();
+    if (maintainMoveOrdered && kept.size() == cloud_.size())
+    {
+        if (migTakeOrderedParcels_)
+        {
+            cloud_.takeMoveOrderedParcels(kept);
+        }
+        else
+        {
+            cloud_.setMoveOrderedParcels(kept);
+        }
+    }
+    else
+    {
+        cloud_.clearMoveOrderedParcels();
+    }
+    if (gatherCandidates_)
+    {
+        // cloudarrays 3c: candidates of the last collision step (the per-cell
+        // array this used to sum is gone)
+        label localCands = cloud_.lastCandidateTotal();
+        allProcCandidates_.setSize(nProcs_, 0);
+        MPI_Allgather(&localCands, 1, MPI_INT, allProcCandidates_.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    }
+
+    const auto tEnd = clk::now();
+    const scalar wall = std::chrono::duration<scalar>(tEnd - tStart).count();
+    const scalar comm = scalar(tWait + tCount);
+    migrationWallTime_ += wall;
+    dsmcMigTotalWall_ += double(wall);
+    dsmcMigPackWall_ += tPack;
+    dsmcMigUnpackWall_ += tUnpack;
+    dsmcMigAppendWall_ += tAppend;
+    dsmcMigParcelsIn_ += double(nRecv);
+    dsmcMigSendBytes_ += double(nOutTotal)*double(recBytes);
+    dsmcMigRecvBytes_ += double(nRecvTotal)*double(recBytes);
+    migrationPackWallTime_ += scalar(tPack);
+    migrationWaitWallTime_ += scalar(tWait);
+    migrationDeserializeWallTime_ += scalar(tUnpack + tAppend);
+    addMigrationProfileSample(wall, comm);
+    ++migrationCalls_;
+    totalParcelsMigrated_ += label(nOutTotal);
+
+    if (myRank_ == 0)
+    {
+        Info<< "Replicated mesh batched DLB migration: " << nRounds << " rounds of <= ";
+        if (extended)
+            Info<< (dlbMigBatchBytes_ ? dlbMigBatchBytes_ : labelMax - 1) << " encoded bytes";
+        else
+            Info<< recPerRound << " records (" << (recPerRound*recBytes)/(1024*1024) << " MiB)";
+        Info<< " per destination, source mode " << srcMode
+            << " (1 ordered view, 2 ordered view + appended, 3 serial list walk), rank 0 sent "
+            << nOutTotal << " received " << nRecvTotal << " parcels, wall " << wall << " s, staging peak "
+            << double(stagePeak)/double(1024*1024) << " MiB"
+            << ", rank 0 between-batch compactions " << nBatchCompact
+            << " (" << tBatchCompact << " s)" << endl;
+    }
+}
+
+bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
+{
+    int local = 0;
+    if (dsmcParcel::extendedColdCount() != 0)
+    {
+        forAllConstIter(Cloud<dsmcParcel>, cloud_, iter)
+        {
+            if ((gathering ? myRank_ != 0 : cellOwner_[iter().cell()] != myRank_)
+                && !iter().canPackFlat())
+            {
+                local = 1;
+                break;
+            }
+        }
+    }
+    int global = 0;
+    MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    return global != 0;
+}
+
+void dsmcReplicatedMesh::alignProcessorOutputOwners()
+{
+    const auto& dict = mesh_.time().controlDict();
+    if (!dict.lookupOrDefault<bool>("replicatedMeshOutputSkipZeroMigration", false))
+    {
+        migrateParticlesByCellOwner();
+        return;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    const label n = cloud_.size();
+    const label threads = max(label(1), cloud_.ompNumThreads());
+    const auto& occ = cloud_.occupancyOrderedParcels();
+    const label version = rebalanceCount_ + autoRebalanceCount_;
+    const char* reason = nullptr;
+    if (!useFlatTransfer_) reason = "stream_transfer";
+    else if (asyncMigrationPending_) reason = "pending";
+    else if (dict.lookupOrDefault<bool>("replicatedMeshAsyncMigration",false)) reason = "async_enabled";
+    else if (migrateInterval_ != 1) reason = "migration_interval";
+    else if (lastAutoRebalanceStep_ == stepCounter_ || 
+        std::find(rebalanceSteps_.begin(),rebalanceSteps_.end(),stepCounter_) != rebalanceSteps_.end())
+        reason = "rebalance_step";
+    else if (!n) reason = "empty_rank";
+    else if (!cloud_.openmpEnabled() || !cloud_.openmpMoveEnabled() || threads < 2) reason = "serial_move";
+    else if (!dict.lookupOrDefault<bool>("openmpMoveOrderedReuse",true)) reason = "reuse_disabled";
+    else if (!cloud_.unifyMoveOccupancyView()) reason = "unify_disabled";
+    else if (cloud_.hasMoveOrderedParcels()) reason = "move_valid";
+    else if (!cloud_.moveAppendedParcels().empty()) reason = "appended";
+    else if (!cloud_.hasOccupancyOrderedParcels()) reason = "occ_invalid";
+    else if (!cloud_.occupancyParcelsComplete()) reason = "occ_incomplete";
+    else if (occ.size() != n) reason = "occ_size";
+
+    int64_t kept = 0, out = 0;
+    if (!reason)
+    {
+        // Logical slices remain exhaustive even if OpenMP grants fewer workers.
+        #pragma omp parallel for num_threads(threads) schedule(static) reduction(+:kept,out)
+        for (label slice=0; slice<threads; ++slice)
+        {
+            const label first = int64_t(slice)*n/threads;
+            const label last = int64_t(slice+1)*n/threads;
+            for (label i=first; i<last; ++i)
+            {
+                if (cellOwner_[occ[i]->cell()] == myRank_) ++kept;
+                else ++out;
+            }
+        }
+        if (kept + out != n) reason = "coverage";
+    }
+    if (reason)
+    {
+        // An ineligible rank still contributes a measured, full-cloud count.
+        kept = out = 0;
+        forAllConstIter(Cloud<dsmcParcel>,cloud_,iter)
+        {
+            if (cellOwner_[iter().cell()] == myRank_) ++kept;
+            else ++out;
+        }
+    }
+    if (kept+out != n) FatalErrorInFunction << "Incomplete cloud scan before owner alignment" << exit(FatalError);
+    if (version != rebalanceCount_ + autoRebalanceCount_) reason = "owner_version";
+    int64_t totals[2] = {out, reason ? 1 : 0};
+    const auto scanned = std::chrono::steady_clock::now();
+    MPI_Allreduce(MPI_IN_PLACE, totals, 2, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    const bool skip = totals[0] == 0 && totals[1] == 0;
+    std::fprintf(stdout, "sec34_p3_4a: rank=%d step=%d move=%d occ=%d complete=%d appended=%d "
+        "occSize=%d cloud=%d pending=%d ownerVersion=%d nKept=%lld nOut=%lld globalOut=%lld "
+        "ineligibleRanks=%lld localReason=%s reason=%s action=%s\n",
+        int(myRank_), int(stepCounter_), int(cloud_.hasMoveOrderedParcels()),
+        int(cloud_.hasOccupancyOrderedParcels()), int(cloud_.occupancyParcelsComplete()),
+        int(cloud_.moveAppendedParcels().size()), int(occ.size()), int(n), int(asyncMigrationPending_),
+        int(version), (long long)kept, (long long)out, (long long)totals[0], (long long)totals[1],
+        reason ? reason : "eligible", totals[0] ? "outbound" : totals[1] ? "ineligible" : "zero",
+        skip ? "skipped_alloc" : "fallback");
+    outputMoveAuditStep_ = mesh_.time().timeIndex()+1;
+    outputMoveSkipped_ = skip;
+    if (!skip)
+    {
+        migrateByOwner(true);
+        return;
+    }
+
+    // The old zero-out pack visits occ in this exact order. Extend the
+    // digest with newly appended origins just before the next actual move.
+    outputMoveOrder_ = 14695981039346656037ULL;
+    for (const auto* p : occ) outputMoveOrder_ = appendOrigin(outputMoveOrder_,p->origProc(),p->origId());
+    cloud_.noteUnifyDlbOccInput();
+    postParticleCountsGather();
+    const auto gather = std::chrono::steady_clock::now();
+    if (gatherCandidates_)
+    {
+        label local = cloud_.lastCandidateTotal();
+        allProcCandidates_.setSize(nProcs_);
+        MPI_Allgather(&local,1,MPI_INT,allProcCandidates_.data(),1,MPI_INT,MPI_COMM_WORLD);
+    }
+    const auto end = std::chrono::steady_clock::now();
+    const scalar wall = std::chrono::duration<scalar>(end-start).count();
+    const scalar classify = std::chrono::duration<scalar>(scanned-start).count();
+    const scalar cand = std::chrono::duration<scalar>(end-gather).count();
+    migrationWallTime_ += wall;
+    migrationPackWallTime_ += classify;
+    migrationLocalPrepWallTime_ += classify;
+    migrationCandidateGatherWallTime_ += cand;
+    dsmcMigClassifyWall_ += classify;
+    dsmcMigTotalWall_ += wall;
+    addMigrationProfileSample(wall,wall-classify);
+    ++migrationCalls_;
+    if (cloud_.offloadProbeEnabled())
+    {
+        offPrep1_ = std::chrono::duration<double>(scanned.time_since_epoch()).count()-cloud_.offloadProbeEpoch();
+        offMig1_ = std::chrono::duration<double>(end.time_since_epoch()).count()-cloud_.offloadProbeEpoch();
+        offSx1_ = offMig1_;
+        offSent_ = offRecv_ = offSentB_ = offRecvB_ = 0;
+    }
+}
+
 void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 {
+    migrateByOwner(false);
+}
+
+void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+{
     if (!active_) return;
+    // mem24 S3 option A: only the DLB migration may take the batched path;
+    // the per-step migration and every other caller run the code below
+    // unchanged (no extra collective, no extra branch except this test)
+    if
+    (
+        migrationProfileContext_ == migrationProfileDLB
+     && useFlatTransfer_
+     && nProcs_ > 1
+     && (dlbMigBatchBytes_ > 0 || dlbMigBatchRecordsTest_ > 0)
+    )
+    {
+        migrateParticlesBatched();
+        if (dsmcMemProfile::observeVma) dsmcMemProfile::peak("migration_released");
+        return;
+    }
     const auto tStart = std::chrono::steady_clock::now();
 
-    if (useFlatTransfer_)
+    if (useFlatTransfer_ && !needsExtendedTransfer())
     {
         // ---- Flat POD transfer path ----
         // §36.2: bounded, persistent migration buffers.  DynamicList
@@ -5782,10 +8582,13 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
             cloud_.openmpEnabled()
          && cloud_.openmpMoveEnabled()
          && cloud_.ompNumThreads() > 1;
-        const bool useOrderedTraversal =
+        const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+        const bool useOrderedTraversal = occ ||
+        (
             maintainMoveOrdered
          && cloud_.hasMoveOrderedParcels()
-         && cloud_.moveOrderedParcels().size() == cloud_.size();
+         && cloud_.moveOrderedParcels().size() == cloud_.size()
+        );
 
         // §35 P0: classify/count vs pack split (set in each branch).
         std::chrono::steady_clock::time_point tClassifyEnd = tStart;
@@ -5797,7 +8600,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
             if (moveThreads > 1)
             {
-                const auto& ordered = cloud_.moveOrderedParcels();
+                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
                 const labelList& orderedOffsets =
                     cloud_.moveOrderedThreadOffsets();
                 List<labelList> threadDestinationCounts(moveThreads);
@@ -5813,44 +8616,48 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
                 #pragma omp parallel num_threads(moveThreads)
                 {
-                    const label threadI = omp_get_thread_num();
-                    const label begin =
-                        orderedOffsets.size() == moveThreads + 1
-                      ? orderedOffsets[threadI]
-                      : label
-                        (
-                            (
-                                static_cast<long long>(threadI)
-                              * static_cast<long long>(ordered.size())
-                            )
-                          / static_cast<long long>(moveThreads)
-                        );
-                    const label end =
-                        orderedOffsets.size() == moveThreads + 1
-                      ? orderedOffsets[threadI + 1]
-                      : label
-                        (
-                            (
-                                static_cast<long long>(threadI + 1)
-                              * static_cast<long long>(ordered.size())
-                            )
-                          / static_cast<long long>(moveThreads)
-                        );
-                    labelList& destinationCounts =
-                        threadDestinationCounts[threadI];
-
-                    for (label i = begin; i < end; ++i)
+                    const label team = omp_get_num_threads();
+                    const label slices = outputFallback ? moveThreads : team;
+                    for (label threadI=omp_get_thread_num(); threadI<slices; threadI+=team)
                     {
-                        const label dstRank =
-                            cellOwner_[ordered[i]->cell()];
-                        ++destinationCounts[dstRank];
-                        if (dstRank == myRank_)
+                        const label begin =
+                            !occ && orderedOffsets.size() == moveThreads + 1
+                          ? orderedOffsets[threadI]
+                          : label
+                            (
+                                (
+                                    static_cast<long long>(threadI)
+                                  * static_cast<long long>(ordered.size())
+                                )
+                              / static_cast<long long>(moveThreads)
+                            );
+                        const label end =
+                            !occ && orderedOffsets.size() == moveThreads + 1
+                          ? orderedOffsets[threadI + 1]
+                          : label
+                            (
+                                (
+                                    static_cast<long long>(threadI + 1)
+                                  * static_cast<long long>(ordered.size())
+                                )
+                              / static_cast<long long>(moveThreads)
+                            );
+                        labelList& destinationCounts =
+                            threadDestinationCounts[threadI];
+
+                        for (label i = begin; i < end; ++i)
                         {
-                            ++threadKeptCounts[threadI];
-                        }
-                        else
-                        {
-                            ++threadDeleteCounts[threadI];
+                            const label dstRank =
+                                cellOwner_[ordered[i]->cell()];
+                            ++destinationCounts[dstRank];
+                            if (dstRank == myRank_)
+                            {
+                                ++threadKeptCounts[threadI];
+                            }
+                            else
+                            {
+                                ++threadDeleteCounts[threadI];
+                            }
                         }
                     }
                 }
@@ -5916,57 +8723,62 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
                 #pragma omp parallel num_threads(moveThreads)
                 {
-                    const label threadI = omp_get_thread_num();
-                    const label begin =
-                        orderedOffsets.size() == moveThreads + 1
-                      ? orderedOffsets[threadI]
-                      : label
-                        (
-                            (
-                                static_cast<long long>(threadI)
-                              * static_cast<long long>(ordered.size())
-                            )
-                          / static_cast<long long>(moveThreads)
-                        );
-                    const label end =
-                        orderedOffsets.size() == moveThreads + 1
-                      ? orderedOffsets[threadI + 1]
-                      : label
-                        (
-                            (
-                                static_cast<long long>(threadI + 1)
-                              * static_cast<long long>(ordered.size())
-                            )
-                          / static_cast<long long>(moveThreads)
-                        );
-                    labelList& destinationOffsets =
-                        threadDestinationOffsets[threadI];
-                    label keptI = threadKeptOffsets[threadI];
-                    label deleteI = threadDeleteOffsets[threadI];
-
-                    for (label i = begin; i < end; ++i)
+                    const label team = omp_get_num_threads();
+                    const label slices = outputFallback ? moveThreads : team;
+                    for (label threadI=omp_get_thread_num(); threadI<slices; threadI+=team)
                     {
-                        dsmcParcel* pPtr = ordered[i];
-                        const label dstRank = cellOwner_[pPtr->cell()];
-                        if (dstRank != myRank_)
-                        {
-                            pPtr->packTransfer
+                        const label begin =
+                            !occ && orderedOffsets.size() == moveThreads + 1
+                          ? orderedOffsets[threadI]
+                          : label
                             (
-                                sendTD[dstRank][destinationOffsets[dstRank]++]
+                                (
+                                    static_cast<long long>(threadI)
+                                  * static_cast<long long>(ordered.size())
+                                )
+                              / static_cast<long long>(moveThreads)
                             );
-                            toDelete[deleteI++] = pPtr;
-                        }
-                        else
+                        const label end =
+                            !occ && orderedOffsets.size() == moveThreads + 1
+                          ? orderedOffsets[threadI + 1]
+                          : label
+                            (
+                                (
+                                    static_cast<long long>(threadI + 1)
+                                  * static_cast<long long>(ordered.size())
+                                )
+                              / static_cast<long long>(moveThreads)
+                            );
+                        labelList& destinationOffsets =
+                            threadDestinationOffsets[threadI];
+                        label keptI = threadKeptOffsets[threadI];
+                        label deleteI = threadDeleteOffsets[threadI];
+
+                        for (label i = begin; i < end; ++i)
                         {
-                            kept[keptI++] = pPtr;
+                            dsmcParcel* pPtr = ordered[i];
+                            const label dstRank = cellOwner_[pPtr->cell()];
+                            if (dstRank != myRank_)
+                            {
+                                pPtr->packTransfer
+                                (
+                                    sendTD[dstRank][destinationOffsets[dstRank]++]
+                                );
+                                toDelete[deleteI++] = pPtr;
+                            }
+                            else
+                            {
+                                kept[keptI++] = pPtr;
+                            }
                         }
                     }
                 }
+
             }
             else
 #endif
             {
-                const auto& ordered = cloud_.moveOrderedParcels();
+                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
                 for (label i = 0; i < ordered.size(); ++i)
                 {
                     dsmcParcel& p = *ordered[i];
@@ -6470,10 +9282,9 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
         {
             if (gatherCandidates_)
             {
-                const labelList& nCandPerCell = cloud_.nCandidatesPerCell();
-                label localCands = 0;
-                for (label i = 0; i < nCandPerCell.size(); ++i)
-                    localCands += nCandPerCell[i];
+                // cloudarrays 3c: candidates of the last collision step (the per-cell
+                // array this used to sum is gone)
+                label localCands = cloud_.lastCandidateTotal();
                 allProcCandidates_.setSize(nProcs_, 0);
                 MPI_Allgather
                 (
@@ -6531,8 +9342,10 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
         if (cloud_.emitStepDiagnostics())
         {
-            label globalMigrated = 0;
-            MPI_Allreduce(&nMigratedOut, &globalMigrated, 1, MPI_INT,
+            // 64-bit: global migrated parcels (memory_opt.md section 19)
+            const int64_t nMigratedOut64 = nMigratedOut;
+            int64_t globalMigrated = 0;
+            MPI_Allreduce(&nMigratedOut64, &globalMigrated, 1, MPI_INT64_T,
                           MPI_SUM, MPI_COMM_WORLD);
             // §24 probe: split the "sizeX" interval into the exchange
             // itself and the arrival skew.  If the exchange is cheap and
@@ -6550,7 +9363,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
             Info<< "Replicated mesh migration[" << migrationCalls_ << "]: "
                 << "rank " << myRank_
                 << " sent " << nMigratedOut << " parcels, received " << nRecv
-                << " (global " << globalMigrated << ")"
+                << " (global " << int64Word(globalMigrated) << ")"
                 << " wall " << std::chrono::duration<scalar>(tEnd - tStart).count() << "s"
                 << " [classify " << std::chrono::duration<scalar>
                     (tClassifyEnd - tStart).count() << "s"
@@ -6620,17 +9433,20 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
         cloud_.openmpEnabled()
      && cloud_.openmpMoveEnabled()
      && cloud_.ompNumThreads() > 1;
-    const bool useOrderedTraversal =
+    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+    const bool useOrderedTraversal = occ ||
+    (
         maintainMoveOrdered
      && cloud_.hasMoveOrderedParcels()
-     && cloud_.moveOrderedParcels().size() == cloud_.size();
+     && cloud_.moveOrderedParcels().size() == cloud_.size()
+    );
 
     // clean N1: count records per destination first, then write the count
     // header ahead of the framed records.
-    labelList nSendParcels(nProcs_, 0);
+    labelList nSendParcels(nProcs_, 0), ordinal(nProcs_, 0);
     if (useOrderedTraversal)
     {
-        const auto& ordered = cloud_.moveOrderedParcels();
+        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
         forAll(ordered, i)
         {
             const label dstRank = cellOwner_[ordered[i]->cell()];
@@ -6655,7 +9471,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
     if (useOrderedTraversal)
     {
-        const auto& ordered = cloud_.moveOrderedParcels();
+        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
         for (label i = 0; i < ordered.size(); ++i)
         {
             dsmcParcel& p = *ordered[i];
@@ -6665,7 +9481,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                 dsmcNFSentParcels_ += 1.0;
                 dsmcNFSendBytes_ += double
                 (
-                    dsmcWriteNonFlatRecord(sendStreams[dstRank], p)
+                    writeMigrationFrame(sendStreams[dstRank], p, ordinal[dstRank]++, useFlatTransfer_)
                 );
                 toDelete.append(ordered[i]);
                 ++nMigratedOut;
@@ -6687,7 +9503,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                 dsmcNFSentParcels_ += 1.0;
                 dsmcNFSendBytes_ += double
                 (
-                    dsmcWriteNonFlatRecord(sendStreams[dstRank], p)
+                    writeMigrationFrame(sendStreams[dstRank], p, ordinal[dstRank]++, useFlatTransfer_)
                 );
                 toDelete.append(&p);
                 ++nMigratedOut;
@@ -6711,6 +9527,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
         if (i != myRank_ && sendStreams.set(i))
         {
             const string s = sendStreams[i].str();
+            if (s.size() > size_t(labelMax)) FatalErrorInFunction << "Oversize migration peer" << abort(FatalError);
             sendBufs[i].setSize(s.size());
             forAll(s, si)
             {
@@ -6741,10 +9558,12 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
         // Exchange data
         recvBuf.setSize(recvSize);
+        MPI_Status status{};
         MPI_Sendrecv(
             sendBufs[peer].data(), sendSize, MPI_BYTE, peer, 2,
             recvBuf.data(), recvSize, MPI_BYTE, peer, 2,
-            MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            MPI_COMM_WORLD, &status);
+        checkMigrationRecvBytes(status, recvSize, peer, "regular-2rank");
 
         // Deserialize
         if (recvSize > 0)
@@ -6753,7 +9572,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
             const label nRecvParcels = dsmcReadNonFlatCount(is, recvSize);
             for (label k = 0; k < nRecvParcels; ++k)
             {
-                auto* newp = dsmcReadNonFlatRecord
+                auto* newp = readMigrationFrame
                 (
                     mesh_, is, recvSize, k, nRecvParcels
                 );
@@ -6761,18 +9580,20 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                 kept.append(newp);
                 ++nRecv;
             }
+            checkMigrationPacketEnd(is, recvSize);
         }
     }
     else if (useNoAlltoall_)
     {
         // No-Alltoall: post large Irecv per peer, then Isend, then Waitall+Get_count
-        const label minBufSize = 65536;
+        labelList sizes(nProcs_);
+        MPI_Alltoall(sendSizes.data(), 1, MPI_INT, sizes.data(), 1, MPI_INT, MPI_COMM_WORLD);
         DynamicList<MPI_Request> allReqs(2 * (nProcs_ - 1));
 
         for (label i = 0; i < nProcs_; ++i)
         {
             if (i == myRank_) continue;
-            label needed = prevRecvSizes_[i] * 2 + minBufSize;
+            label needed = sizes[i];
             if (needed > perPeerRecvCapacity_[i])
             {
                 perPeerRecvCapacity_[i] = needed;
@@ -6814,7 +9635,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                     dsmcReadNonFlatCount(is, actualBytes);
                 for (label k = 0; k < nRecvParcels; ++k)
                 {
-                    auto* newp = dsmcReadNonFlatRecord
+                    auto* newp = readMigrationFrame
                     (
                         mesh_, is, actualBytes, k, nRecvParcels
                     );
@@ -6822,6 +9643,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                     kept.append(newp);
                     ++nRecv;
                 }
+                checkMigrationPacketEnd(is, actualBytes);
             }
             ++reqIdx;
         }
@@ -6835,7 +9657,12 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
         label totalRecvSize = 0;
         for (label i = 0; i < nProcs_; ++i)
-            if (i != myRank_) totalRecvSize += recvSizes[i];
+        {
+            if (i == myRank_) continue;
+            if (recvSizes[i] < 0 || recvSizes[i] > labelMax-totalRecvSize)
+                FatalErrorInFunction << "Oversize migration receive buffer" << abort(FatalError);
+            totalRecvSize += recvSizes[i];
+        }
         recvBuf.setSize(totalRecvSize);
 
         labelList recvOffsets(nProcs_, 0);
@@ -6869,20 +9696,23 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                 allReqs.append(req);
             }
         }
+        List<MPI_Status> statuses(allReqs.size());
         if (allReqs.size() > 0)
-            MPI_Waitall(allReqs.size(), allReqs.data(), MPI_STATUSES_IGNORE);
+            MPI_Waitall(allReqs.size(), allReqs.data(), statuses.data());
 
+        label reqIdx = 0;
         for (label i = 0; i < nProcs_; ++i)
         {
             if (i != myRank_ && recvSizes[i] > 0)
             {
+                checkMigrationRecvBytes(statuses[reqIdx++], recvSizes[i], i, "regular-multi");
                 ISpanStream is(recvBuf.data() + recvOffsets[i], recvSizes[i],
                                IOstream::BINARY);
                 const label nRecvParcels =
                     dsmcReadNonFlatCount(is, recvSizes[i]);
                 for (label k = 0; k < nRecvParcels; ++k)
                 {
-                    auto* newp = dsmcReadNonFlatRecord
+                    auto* newp = readMigrationFrame
                     (
                         mesh_, is, recvSizes[i], k, nRecvParcels
                     );
@@ -6890,6 +9720,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
                     kept.append(newp);
                     ++nRecv;
                 }
+                checkMigrationPacketEnd(is, recvSizes[i]);
             }
         }
     }
@@ -6909,12 +9740,9 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
     // ---- Phase 5: optional per-rank candidate counts for offload planner ----
     if (gatherCandidates_)
     {
-        const labelList& nCandPerCell = cloud_.nCandidatesPerCell();
-        label localCands = 0;
-        for (label i = 0; i < nCandPerCell.size(); ++i)
-        {
-            localCands += nCandPerCell[i];
-        }
+        // cloudarrays 3c: candidates of the last collision step (the per-cell
+        // array this used to sum is gone)
+        label localCands = cloud_.lastCandidateTotal();
         allProcCandidates_.setSize(nProcs_, 0);
         MPI_Allgather
         (
@@ -6943,13 +9771,15 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
 
     if (cloud_.emitStepDiagnostics())
     {
-        label globalMigrated = 0;
-        MPI_Allreduce(&nMigratedOut, &globalMigrated, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        // 64-bit: global migrated parcels (memory_opt.md section 19)
+        const int64_t nMigratedOut64 = nMigratedOut;
+        int64_t globalMigrated = 0;
+        MPI_Allreduce(&nMigratedOut64, &globalMigrated, 1, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
 
         Info<< "Replicated mesh migration[" << migrationCalls_ << "]: "
             << "rank " << myRank_
             << " sent " << nMigratedOut << " parcels, received " << nRecv
-            << " (global " << globalMigrated << ")"
+            << " (global " << int64Word(globalMigrated) << ")"
             << " wall " << std::chrono::duration<scalar>(tEnd - tStart).count() << "s"
             << " [pack " << std::chrono::duration<scalar>(t2 - t1).count() << "s"
             << " MPI "  << std::chrono::duration<scalar>(t3 - t2).count() << "s"
@@ -7015,10 +9845,13 @@ void dsmcReplicatedMesh::flatMigrateBegin()
         cloud_.openmpEnabled()
      && cloud_.openmpMoveEnabled()
      && cloud_.ompNumThreads() > 1;
-    const bool useOrderedTraversal =
+    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+    const bool useOrderedTraversal = occ ||
+    (
         maintainMoveOrdered
      && cloud_.hasMoveOrderedParcels()
-     && cloud_.moveOrderedParcels().size() == cloud_.size();
+     && cloud_.moveOrderedParcels().size() == cloud_.size()
+    );
 
     if (useOrderedTraversal)
     {
@@ -7027,7 +9860,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
 
         if (moveThreads > 1)
         {
-            const auto& ordered = cloud_.moveOrderedParcels();
+            const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
             const labelList& orderedOffsets =
                 cloud_.moveOrderedThreadOffsets();
             List<labelList> threadDestinationCounts(moveThreads);
@@ -7045,7 +9878,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
             {
                 const label threadI = omp_get_thread_num();
                 const label begin =
-                    orderedOffsets.size() == moveThreads + 1
+                    !occ && orderedOffsets.size() == moveThreads + 1
                   ? orderedOffsets[threadI]
                   : label
                     (
@@ -7056,7 +9889,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
                       / static_cast<long long>(moveThreads)
                     );
                 const label end =
-                    orderedOffsets.size() == moveThreads + 1
+                    !occ && orderedOffsets.size() == moveThreads + 1
                   ? orderedOffsets[threadI + 1]
                   : label
                     (
@@ -7152,7 +9985,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
                 {
                     const label threadI = omp_get_thread_num();
                     const label begin2 =
-                        orderedOffsets.size() == moveThreads + 1
+                        !occ && orderedOffsets.size() == moveThreads + 1
                       ? orderedOffsets[threadI]
                       : label
                         (
@@ -7163,7 +9996,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
                           / static_cast<long long>(moveThreads)
                         );
                     const label end2 =
-                        orderedOffsets.size() == moveThreads + 1
+                        !occ && orderedOffsets.size() == moveThreads + 1
                       ? orderedOffsets[threadI + 1]
                       : label
                         (
@@ -7203,7 +10036,7 @@ void dsmcReplicatedMesh::flatMigrateBegin()
         else
 #endif
         {
-            const auto& ordered = cloud_.moveOrderedParcels();
+            const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
             for (label i = 0; i < ordered.size(); ++i)
             {
                 dsmcParcel& p = *ordered[i];
@@ -7564,22 +10397,20 @@ void dsmcReplicatedMesh::flatMigrateFinish()
 
     const auto tTransferEnd = std::chrono::steady_clock::now();
 
-    // moveOrdered = kept + received
-    if (maintainMoveOrdered && st.kept.size() == cloud_.size())
+    // A unified gap build released the move view. Incremental append
+    // consumes that gap occupancy; its fallback rebuilds from the cloud.
+    if (!(maintainMoveOrdered && cloud_.unifyMoveOccupancyView() && st.gapBuildDone))
     {
-        cloud_.setMoveOrderedParcels(st.kept);
-    }
-    else
-    {
-        cloud_.clearMoveOrderedParcels();
+        if (maintainMoveOrdered && st.kept.size() == cloud_.size())
+        {
+            cloud_.setMoveOrderedParcels(st.kept);
+        }
+        else
+        {
+            cloud_.clearMoveOrderedParcels();
+        }
     }
 
-    // Incremental occupancy update: the caller built occupancy over kept
-    // in the gap; append the received parcels into it.  The entry check
-    // uses gapBuildDone (NOT occupancyOrderedParcelsValid_, which the
-    // moveOrdered set/clear above just invalidated - the ordered DATA is
-    // still the gap build's product).  Falls back to a full rebuild when
-    // the received fraction is large.
     const auto tOccAppend0 = std::chrono::steady_clock::now();
     const double occValidate0 = cloud_.occupancyValidationWall();
     const bool incremental =
@@ -7596,10 +10427,9 @@ void dsmcReplicatedMesh::flatMigrateFinish()
     {
         if (gatherCandidates_)
         {
-            const labelList& nCandPerCell = cloud_.nCandidatesPerCell();
-            label localCands = 0;
-            for (label i = 0; i < nCandPerCell.size(); ++i)
-                localCands += nCandPerCell[i];
+            // cloudarrays 3c: candidates of the last collision step (the per-cell
+            // array this used to sum is gone)
+            label localCands = cloud_.lastCandidateTotal();
             allProcCandidates_.setSize(nProcs_, 0);
             MPI_Allgather
             (
@@ -7676,20 +10506,22 @@ void dsmcReplicatedMesh::flatMigrateFinish()
 
     if (cloud_.emitStepDiagnostics())
     {
-        label globalMigrated = 0;
+        // 64-bit: global migrated parcels (memory_opt.md section 19)
+        const int64_t nMigratedOut64 = st.nMigratedOut;
+        int64_t globalMigrated = 0;
         MPI_Allreduce
         (
-            &st.nMigratedOut,
+            &nMigratedOut64,
             &globalMigrated,
             1,
-            MPI_INT,
+            MPI_INT64_T,
             MPI_SUM,
             MPI_COMM_WORLD
         );
         Info<< "Replicated mesh migration[" << migrationCalls_ << "]: "
             << "rank " << myRank_
             << " sent " << st.nMigratedOut << " parcels, received " << nRecv
-            << " (global " << globalMigrated << ")"
+            << " (global " << int64Word(globalMigrated) << ")"
             << " wall " << migrationWall << "s"
             << " [async overlap, incremental=" << incremental << "]"
             << endl;
@@ -7705,18 +10537,17 @@ void dsmcReplicatedMesh::migrateBegin()
 
     if (useFlatTransfer_)
     {
-        if
-        (
-            asyncOverlapEnabled()
-         && migrationProfileContext_ == migrationProfileRegular
-         && stepCounter_ != 0
-        )
+        if (!asyncOverlapEnabled() || migrationProfileContext_ != migrationProfileRegular
+            || stepCounter_ == 0)
+        {
+            migrateParticlesByCellOwner();
+            return;
+        }
+        if (!needsExtendedTransfer())
         {
             flatMigrateBegin();
             return;
         }
-        migrateParticlesByCellOwner();
-        return;
     }
 
     const auto tStart = std::chrono::steady_clock::now();
@@ -7733,17 +10564,20 @@ void dsmcReplicatedMesh::migrateBegin()
         cloud_.openmpEnabled()
      && cloud_.openmpMoveEnabled()
      && cloud_.ompNumThreads() > 1;
-    const bool useOrderedTraversal =
+    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+    const bool useOrderedTraversal = occ ||
+    (
         maintainMoveOrdered
      && cloud_.hasMoveOrderedParcels()
-     && cloud_.moveOrderedParcels().size() == cloud_.size();
+     && cloud_.moveOrderedParcels().size() == cloud_.size()
+    );
 
     // clean N1: count records per destination first, then write the count
     // header ahead of the framed records.
-    labelList nSendParcels(nProcs_, 0);
+    labelList nSendParcels(nProcs_, 0), ordinal(nProcs_, 0);
     if (useOrderedTraversal)
     {
-        const auto& ordered = cloud_.moveOrderedParcels();
+        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
         forAll(ordered, i)
         {
             const label dstRank = cellOwner_[ordered[i]->cell()];
@@ -7768,7 +10602,7 @@ void dsmcReplicatedMesh::migrateBegin()
 
     if (useOrderedTraversal)
     {
-        const auto& ordered = cloud_.moveOrderedParcels();
+        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
         for (label i = 0; i < ordered.size(); ++i)
         {
             dsmcParcel& p = *ordered[i];
@@ -7778,7 +10612,7 @@ void dsmcReplicatedMesh::migrateBegin()
                 dsmcNFSentParcels_ += 1.0;
                 dsmcNFSendBytes_ += double
                 (
-                    dsmcWriteNonFlatRecord(sendStreams[dstRank], p)
+                    writeMigrationFrame(sendStreams[dstRank], p, ordinal[dstRank]++, useFlatTransfer_)
                 );
                 toDelete.append(ordered[i]);
                 ++nMigratedOut;
@@ -7800,7 +10634,7 @@ void dsmcReplicatedMesh::migrateBegin()
                 dsmcNFSentParcels_ += 1.0;
                 dsmcNFSendBytes_ += double
                 (
-                    dsmcWriteNonFlatRecord(sendStreams[dstRank], p)
+                    writeMigrationFrame(sendStreams[dstRank], p, ordinal[dstRank]++, useFlatTransfer_)
                 );
                 toDelete.append(&p);
                 ++nMigratedOut;
@@ -7823,6 +10657,7 @@ void dsmcReplicatedMesh::migrateBegin()
         if (i != myRank_ && sendStreams.set(i))
         {
             const string s = sendStreams[i].str();
+            if (s.size() > size_t(labelMax)) FatalErrorInFunction << "Oversize migration peer" << abort(FatalError);
             sendBufs[i].setSize(s.size());
             forAll(s, si)
             {
@@ -7887,12 +10722,13 @@ void dsmcReplicatedMesh::migrateBegin()
     else if (useNoAlltoall_)
     {
         // No-Alltoall path: use per-peer pre-allocated buffers.
-        const label minBufSize = 65536;
+        labelList sizes(nProcs_);
+        MPI_Alltoall(sendSizes.data(), 1, MPI_INT, sizes.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
         for (label i = 0; i < nProcs_; ++i)
         {
             if (i == myRank_) continue;
-            label needed = prevRecvSizes_[i] * 2 + minBufSize;
+            label needed = sizes[i];
             if (needed > perPeerRecvCapacity_[i])
             {
                 perPeerRecvCapacity_[i] = needed;
@@ -7909,7 +10745,12 @@ void dsmcReplicatedMesh::migrateBegin()
         asyncRecvSizes_.clear();
 
         label totalSendSize = 0;
-        for (label i = 0; i < nProcs_; ++i) totalSendSize += sendSizes[i];
+        forAll(sendSizes, i)
+        {
+            if (sendSizes[i] > labelMax-totalSendSize)
+                FatalErrorInFunction << "Oversize migration send buffer" << abort(FatalError);
+            totalSendSize += sendSizes[i];
+        }
         asyncSendBuf_.setSize(totalSendSize);
         labelList sendOffsets(nProcs_, 0);
         {
@@ -7946,7 +10787,12 @@ void dsmcReplicatedMesh::migrateBegin()
 
         label totalRecvSize = 0;
         for (label i = 0; i < nProcs_; ++i)
-            if (i != myRank_) totalRecvSize += recvSizes[i];
+        {
+            if (i == myRank_) continue;
+            if (recvSizes[i] < 0 || recvSizes[i] > labelMax-totalRecvSize)
+                FatalErrorInFunction << "Oversize migration receive buffer" << abort(FatalError);
+            totalRecvSize += recvSizes[i];
+        }
         asyncRecvBuf_.setSize(totalRecvSize);
         asyncRecvSize_ = totalRecvSize;
         asyncRecvSizes_ = recvSizes;
@@ -7974,7 +10820,12 @@ void dsmcReplicatedMesh::migrateBegin()
 
         // Consolidate send buffers (must stay alive until Waitall)
         label totalSendSize = 0;
-        for (label i = 0; i < nProcs_; ++i) totalSendSize += sendSizes[i];
+        forAll(sendSizes, i)
+        {
+            if (sendSizes[i] > labelMax-totalSendSize)
+                FatalErrorInFunction << "Oversize migration send buffer" << abort(FatalError);
+            totalSendSize += sendSizes[i];
+        }
         asyncSendBuf_.setSize(totalSendSize);
         labelList sendOffsets(nProcs_, 0);
         {
@@ -8048,7 +10899,7 @@ void dsmcReplicatedMesh::migrateFinish()
      && cloud_.ompNumThreads() > 1;
     const auto tFinish0 = std::chrono::steady_clock::now();
 
-    if (useNoAlltoall_ && asyncReqs_.size() > 0)
+    if (nProcs_ > 2 && useNoAlltoall_ && asyncReqs_.size() > 0)
     {
         // No-Alltoall path: use MPI_Get_count per peer
         List<MPI_Status> statuses(asyncReqs_.size());
@@ -8072,13 +10923,14 @@ void dsmcReplicatedMesh::migrateFinish()
                     dsmcReadNonFlatCount(is, actualBytes);
                 for (label k = 0; k < nRecvParcels; ++k)
                 {
-                    auto* newp = dsmcReadNonFlatRecord
+                    auto* newp = readMigrationFrame
                     (
                         mesh_, is, actualBytes, k, nRecvParcels
                     );
                     cloud_.addParticle(newp);
                     received.append(newp);
                 }
+                checkMigrationPacketEnd(is, actualBytes);
             }
             ++reqIdx;
         }
@@ -8098,7 +10950,8 @@ void dsmcReplicatedMesh::migrateFinish()
     }
     else if (asyncReqs_.size() > 0)
     {
-        MPI_Waitall(asyncReqs_.size(), asyncReqs_.data(), MPI_STATUSES_IGNORE);
+        List<MPI_Status> statuses(asyncReqs_.size());
+        MPI_Waitall(asyncReqs_.size(), asyncReqs_.data(), statuses.data());
 
         if (asyncRecvSize_ > 0)
         {
@@ -8111,11 +10964,13 @@ void dsmcReplicatedMesh::migrateFinish()
             // count over the whole buffer would drop every other peer.
             if (asyncRecvSizes_.size() == nProcs_)
             {
+                label reqIdx = 0;
                 label off = 0;
                 for (label i = 0; i < nProcs_; ++i)
                 {
                     if (i == myRank_ || asyncRecvSizes_[i] <= 0) continue;
 
+                    checkMigrationRecvBytes(statuses[reqIdx++], asyncRecvSizes_[i], i, "async");
                     ISpanStream is
                     (
                         asyncRecvBuf_.data() + off,
@@ -8126,31 +10981,34 @@ void dsmcReplicatedMesh::migrateFinish()
                         dsmcReadNonFlatCount(is, asyncRecvSizes_[i]);
                     for (label k = 0; k < nRecvParcels; ++k)
                     {
-                        auto* newp = dsmcReadNonFlatRecord
+                        auto* newp = readMigrationFrame
                         (
                             mesh_, is, asyncRecvSizes_[i], k, nRecvParcels
                         );
                         cloud_.addParticle(newp);
                         received.append(newp);
                     }
+                    checkMigrationPacketEnd(is, asyncRecvSizes_[i]);
                     off += asyncRecvSizes_[i];
                 }
             }
             else
             {
+                checkMigrationRecvBytes(statuses[0], asyncRecvSize_, -1, "async-single");
                 ISpanStream is(asyncRecvBuf_.data(), asyncRecvSize_,
                                IOstream::BINARY);
                 const label nRecvParcels =
                     dsmcReadNonFlatCount(is, asyncRecvSize_);
                 for (label k = 0; k < nRecvParcels; ++k)
                 {
-                    auto* newp = dsmcReadNonFlatRecord
+                    auto* newp = readMigrationFrame
                     (
                         mesh_, is, asyncRecvSize_, k, nRecvParcels
                     );
                     cloud_.addParticle(newp);
                     received.append(newp);
                 }
+                checkMigrationPacketEnd(is, asyncRecvSize_);
             }
 
             if
@@ -8257,6 +11115,11 @@ void dsmcReplicatedMesh::reassignCellOwner()
     if (!active_ || nProcs_ < 2) return;
     const label nCells = mesh_.nCells();
     labelList oldCellOwner(cellOwner_);
+    labelList collStateOldOwned;
+    if (dsmcCollisionStateWanted(mesh_.time()))
+    {
+        collStateOldOwned = labelList(myCells_);
+    }
 
     if (rebalanceCount_ % 2 == 0)
     {
@@ -8271,10 +11134,16 @@ void dsmcReplicatedMesh::reassignCellOwner()
     }
 
     rebuildMyCells();
-    localMesh_.build(myCells_);
+    dsmcLocalMeshProbe(mesh_, myCells_, "manual reassignment");
     label nChanged = 0;
     for (label cellI = 0; cellI < nCells; ++cellI)
         if (cellOwner_[cellI] != oldCellOwner[cellI]) ++nChanged;
+
+    // memory_opt.md 27.3: every rank gets here (nChanged is global)
+    if (nChanged > 0)
+    {
+        migrateCollisionState(collStateOldOwned, "manual reassignment");
+    }
 
     totalCellsChanged_ += nChanged;
     ++rebalanceCount_;
@@ -8286,6 +11155,495 @@ void dsmcReplicatedMesh::reassignCellOwner()
 
 
 // ============================================================================
+// memory_opt.md 27.3: the collision state follows the cell on a rebalance
+// ============================================================================
+//
+// sigmaTcRMax_ (running maximum of sigma*c_r, only raised while the owner
+// collides the cell) and collisionSelectionRemainder_ (fractional NTC
+// candidate carried to the next step) are full-mesh arrays on every rank but
+// only the owner of a cell updates them.  Without this function a new owner
+// continues with its own stale copy (the fill value or whatever it saw when
+// it owned the cell before).  The old owner sends both values of every cell
+// that left it; one MPI_Alltoall of counts and one MPI_Alltoallv of 24-byte
+// records, the same calls on every rank.
+
+namespace
+{
+
+struct dsmcCollisionStateRecord
+{
+    std::int32_t cell;
+    std::int32_t nParcels;   // parcels in the cell at the old owner (diagnostic only)
+    double sigmaTcRMax;
+    double remainder;
+};
+
+static_assert
+(
+    sizeof(dsmcCollisionStateRecord) == 24,
+    "dsmcCollisionStateRecord must be 24 bytes"
+);
+
+inline bool dsmcCollisionStateRecordLess
+(
+    const dsmcCollisionStateRecord& a,
+    const dsmcCollisionStateRecord& b
+)
+{
+    return a.cell < b.cell;
+}
+
+}
+
+
+void dsmcReplicatedMesh::migrateCollisionState
+(
+    const labelList& oldOwnedCells,
+    const char* context
+)
+{
+    if (!active_ || nProcs_ < 2)
+    {
+        return;
+    }
+
+    const dsmcCollisionStateControls& ctl =
+        dsmcCollisionStateControlsOf(mesh_.time());
+
+    if (!ctl.migrate && !ctl.diag)
+    {
+        return;
+    }
+
+    const auto tCS0 = std::chrono::steady_clock::now();
+    const label nCells = mesh_.nCells();
+    scalarField& sigma = cloud_.sigmaTcRMax().primitiveFieldRef();
+    // cloudarrays 3c: the remainder is owned-sized (old owned set, indexed
+    // through the cloud's owned-cell index) or full-mesh; cloud_.
+    // collisionRemainder(cell) reads/writes either.  In owned mode it can
+    // only be asked for cells of the OLD owned set until
+    // setOwnedCollisionRemainder() installs the new set below.
+    const bool remOwned = cloud_.collisionRemainderOwned();
+
+    if (sigma.size() != nCells)
+    {
+        FatalErrorInFunction
+            << "sigmaTcRMax is not full-mesh sized: " << sigma.size()
+            << ", nCells " << nCells << exit(FatalError);
+    }
+
+    // the old owned list must be ascending (it is a copy of myCells_)
+    labelList oldSorted;
+    const labelList* oldPtr = &oldOwnedCells;
+    {
+        bool ascending = true;
+        for (label i = 1; i < oldOwnedCells.size(); ++i)
+        {
+            if (oldOwnedCells[i] <= oldOwnedCells[i - 1])
+            {
+                ascending = false;
+                break;
+            }
+        }
+        if (!ascending)
+        {
+            oldSorted = oldOwnedCells;
+            std::sort(oldSorted.begin(), oldSorted.end());
+            oldPtr = &oldSorted;
+        }
+    }
+    const labelList& oldOwned = *oldPtr;
+    const label nOld = oldOwned.size();
+
+    // cells this rank owns now and did not own before
+    DynamicList<label> newCells;
+    {
+        label oi = 0;
+        forAll(myCells_, i)
+        {
+            const label c = myCells_[i];
+            while (oi < nOld && oldOwned[oi] < c) ++oi;
+            if (oi >= nOld || oldOwned[oi] != c)
+            {
+                newCells.append(c);
+            }
+        }
+    }
+    const label nNew = newCells.size();
+
+    const bool doExchange = !ctl.allreduce || ctl.diag;
+    const bool doReference = ctl.allreduce || ctl.diag;
+
+    // ---- exchange: old owner -> new owner ----------------------------------
+    std::vector<dsmcCollisionStateRecord> recvRec;
+    if (doExchange)
+    {
+        std::vector<int> sendCount(nProcs_, 0), recvCount(nProcs_, 0);
+        std::vector<int> sdisp(nProcs_ + 1, 0), rdisp(nProcs_ + 1, 0);
+
+        for (label i = 0; i < nOld; ++i)
+        {
+            const label o = cellOwner_[oldOwned[i]];
+            if (o != myRank_)
+            {
+                ++sendCount[o];
+            }
+        }
+        for (label r = 0; r < nProcs_; ++r)
+        {
+            sdisp[r + 1] = sdisp[r] + sendCount[r];
+        }
+
+        std::vector<dsmcCollisionStateRecord> sendRec(sdisp[nProcs_]);
+        std::vector<int> fillPos(sdisp.begin(), sdisp.begin() + nProcs_);
+        const bool flatView = ctl.diag && cloud_.hasOccupancyOrderedParcels();
+        for (label i = 0; i < nOld; ++i)
+        {
+            const label c = oldOwned[i];
+            const label o = cellOwner_[c];
+            if (o != myRank_)
+            {
+                dsmcCollisionStateRecord rec;
+                rec.cell = std::int32_t(c);
+                rec.nParcels =
+                    flatView ? std::int32_t(cloud_.occupancyCount(c)) : 0;
+                rec.sigmaTcRMax = sigma[c];
+                rec.remainder = cloud_.collisionRemainder(c);
+                sendRec[fillPos[o]++] = rec;
+            }
+        }
+
+        MPI_Alltoall
+        (
+            sendCount.data(), 1, MPI_INT,
+            recvCount.data(), 1, MPI_INT,
+            MPI_COMM_WORLD
+        );
+        for (label r = 0; r < nProcs_; ++r)
+        {
+            rdisp[r + 1] = rdisp[r] + recvCount[r];
+        }
+        recvRec.resize(rdisp[nProcs_]);
+
+        MPI_Datatype recType;
+        MPI_Type_contiguous
+        (
+            int(sizeof(dsmcCollisionStateRecord)), MPI_BYTE, &recType
+        );
+        MPI_Type_commit(&recType);
+        static dsmcCollisionStateRecord emptySend, emptyRecv;
+        MPI_Alltoallv
+        (
+            sendRec.empty() ? &emptySend : sendRec.data(), sendCount.data(), sdisp.data(), recType,
+            recvRec.empty() ? &emptyRecv : recvRec.data(), recvCount.data(), rdisp.data(), recType,
+            MPI_COMM_WORLD
+        );
+        MPI_Type_free(&recType);
+
+        std::sort
+        (
+            recvRec.begin(), recvRec.end(), dsmcCollisionStateRecordLess
+        );
+
+        bool ok = (label(recvRec.size()) == nNew);
+        for (label i = 0; ok && i < nNew; ++i)
+        {
+            ok = (recvRec[i].cell == newCells[i]);
+        }
+        if (!ok)
+        {
+            FatalErrorInFunction
+                << "rank " << myRank_ << ": received " << recvRec.size()
+                << " collision-state records for " << nNew
+                << " newly owned cells (" << context << ")"
+                << exit(FatalError);
+        }
+    }
+
+    // ---- reference: full-mesh MAX allreduce of the old owners' values -------
+    // (the restart path's method).  Every rank contributes its old-owned
+    // cells and zero elsewhere; both values are >= 0, so MAX = the old
+    // owner's value.  Chunked to bound the buffers.
+    std::vector<double> refSigma, refRem;
+    if (doReference)
+    {
+        refSigma.assign(nNew, 0.0);
+        refRem.assign(nNew, 0.0);
+        const label chunk = label(1) << 22;
+        std::vector<double> loc(2*size_t(min(chunk, nCells)));
+        std::vector<double> glob(loc.size());
+        label oi = 0, ni = 0;
+        for (label base = 0; base < nCells; base += chunk)
+        {
+            const label n = min(chunk, nCells - base);
+            std::fill(loc.begin(), loc.begin() + 2*size_t(n), 0.0);
+            while (oi < nOld && oldOwned[oi] < base + n)
+            {
+                const label c = oldOwned[oi];
+                loc[c - base] = sigma[c];
+                loc[n + (c - base)] = cloud_.collisionRemainder(c);
+                ++oi;
+            }
+            MPI_Allreduce
+            (
+                loc.data(), glob.data(), int(2*n), MPI_DOUBLE, MPI_MAX,
+                MPI_COMM_WORLD
+            );
+            while (ni < nNew && newCells[ni] < base + n)
+            {
+                const label c = newCells[ni];
+                refSigma[ni] = glob[c - base];
+                refRem[ni] = glob[n + (c - base)];
+                ++ni;
+            }
+        }
+    }
+
+    // ---- diagnostic, before the fix is applied -----------------------------
+    // The old owner's value is the exchanged record (the exchange always runs
+    // in diag mode).  st[]: 0 moved, 1 local<old, 2 equal, 3 local>old,
+    //   4 moved with >1 parcel at the old owner, 5 of those local<old,
+    //   6..13 ratio bins of local/old for local<old
+    //   (<0.01 <0.1 <0.25 <0.5 <0.75 <0.9 <0.99 <1), 14 sum of that ratio,
+    //   15 NTC candidates expected in the first step with the old owner's
+    //   value, 16 candidates lost if the local (stale) value is used,
+    //   17 remainder differs, 18 exchange vs allreduce mismatch,
+    //   19 sigma != old owner's after the fix (reference), 20 same for the
+    //   remainder.
+    double st[21];
+    for (int k = 0; k < 21; ++k) st[k] = 0.0;
+    double minRatio = 1.0;
+    if (ctl.diag)
+    {
+        const scalarField& cellVolumes = mesh_.cellVolumes();
+        static const double edge[8] =
+            {0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0};
+        for (label i = 0; i < nNew; ++i)
+        {
+            const label c = newCells[i];
+            const dsmcCollisionStateRecord& rec = recvRec[i];
+            const double oldS = rec.sigmaTcRMax;
+            const double locS = sigma[c];
+            const bool coll = rec.nParcels > 1;
+            st[0] += 1.0;
+            if (coll) st[4] += 1.0;
+            // (owned remainder: a newly owned cell has no local value)
+            if (!remOwned && cloud_.collisionRemainder(c) != rec.remainder)
+            {
+                st[17] += 1.0;
+            }
+            if (oldS != refSigma[i] || rec.remainder != refRem[i])
+            {
+                st[18] += 1.0;
+            }
+
+            const double nC = double(rec.nParcels);
+            const double pairsFac =
+                (coll && cellVolumes[c] > 0)
+              ? 0.5*nC*(nC - 1.0)*cloud_.nParticles(c)
+               *cloud_.deltaTValue(c)/cellVolumes[c]
+              : 0.0;
+            st[15] += pairsFac*oldS;
+
+            if (locS < oldS)
+            {
+                st[1] += 1.0;
+                if (coll) st[5] += 1.0;
+                const double ratio = (oldS > 0) ? locS/oldS : 1.0;
+                int b = 0;
+                while (b < 7 && ratio >= edge[b]) ++b;
+                st[6 + b] += 1.0;
+                st[14] += ratio;
+                if (ratio < minRatio) minRatio = ratio;
+                st[16] += pairsFac*(oldS - locS);
+            }
+            else if (locS == oldS)
+            {
+                st[2] += 1.0;
+            }
+            else
+            {
+                st[3] += 1.0;
+            }
+        }
+    }
+
+    // ---- apply -------------------------------------------------------------
+    if (ctl.migrate)
+    {
+        if (remOwned)
+        {
+            // new owned-sized remainder in the order of the new myCells_:
+            // kept cells keep their value (old index), new cells get the
+            // old owner's
+            scalarField newRem(myCells_.size());
+            label ni = 0;
+            forAll(myCells_, k)
+            {
+                const label c = myCells_[k];
+                if (ni < nNew && newCells[ni] == c)
+                {
+                    newRem[k] =
+                        ctl.allreduce ? refRem[ni] : recvRec[ni].remainder;
+                    ++ni;
+                }
+                else
+                {
+                    newRem[k] = cloud_.collisionRemainder(c);
+                }
+            }
+            if (ni != nNew)
+            {
+                FatalErrorInFunction
+                    << "rank " << myRank_ << ": " << nNew - ni << " of "
+                    << nNew << " newly owned cells not found in myCells_ ("
+                    << context << ")" << exit(FatalError);
+            }
+            cloud_.setOwnedCollisionRemainder(myCells_, newRem);
+        }
+
+        if (ctl.allreduce)
+        {
+            for (label i = 0; i < nNew; ++i)
+            {
+                sigma[newCells[i]] = refSigma[i];
+                if (!remOwned)
+                {
+                    cloud_.collisionRemainder(newCells[i]) = refRem[i];
+                }
+            }
+        }
+        else
+        {
+            for (label i = 0; i < nNew; ++i)
+            {
+                sigma[newCells[i]] = recvRec[i].sigmaTcRMax;
+                if (!remOwned)
+                {
+                    cloud_.collisionRemainder(newCells[i]) =
+                        recvRec[i].remainder;
+                }
+            }
+        }
+        cloud_.sigmaTcRMax().correctBoundaryConditions();
+    }
+
+    // ---- diagnostic, after the fix: compare with the independent reference --
+    if (ctl.diag)
+    {
+        for (label i = 0; i < nNew; ++i)
+        {
+            const label c = newCells[i];
+            if (sigma[c] != refSigma[i]) st[19] += 1.0;
+            if (cloud_.collisionRemainder(c) != refRem[i]) st[20] += 1.0;
+        }
+    }
+
+    // ---- report (reductions of a few numbers, the same on every rank) ------
+    const double wallLocal =
+        std::chrono::duration<double>
+        (
+            std::chrono::steady_clock::now() - tCS0
+        ).count();
+    double nMovedLocal = double(nNew);
+    double nMovedSum = 0.0, wallMax = 0.0;
+    MPI_Allreduce(&nMovedLocal, &nMovedSum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&wallLocal, &wallMax, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    const char* modeText =
+        ctl.migrate ? (ctl.allreduce ? "allreduce" : "exchange") : "OFF";
+
+    if (myRank_ == 0)
+    {
+        char buf[512];
+        std::snprintf
+        (
+            buf, sizeof(buf),
+            "Replicated mesh: collision state migration (%s): %.0f cells "
+            "changed owner, mode %s, wall max %.6f s",
+            context, nMovedSum, modeText, wallMax
+        );
+        Info<< buf << endl;
+    }
+
+    if (ctl.diag)
+    {
+        double gst[21];
+        MPI_Allreduce(st, gst, 21, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double gMin = 1.0;
+        MPI_Allreduce(&minRatio, &gMin, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        if (myRank_ == 0)
+        {
+            char buf[2048];
+            std::snprintf
+            (
+                buf, sizeof(buf),
+                "COLLSTATE rebalance step=%d timeIndex=%d context=\"%s\" "
+                "fix=%s moved=%.0f movedColliding=%.0f newLessThanOld=%.0f "
+                "newEqualOld=%.0f newGreaterOld=%.0f lessColliding=%.0f "
+                "ratioBins(<.01,<.1,<.25,<.5,<.75,<.9,<.99,<1)="
+                "[%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f] "
+                "ratioMean=%.6g ratioMin=%.6g candidatesOldValue=%.6g "
+                "candidatesLostIfStale=%.6g lastGlobalCandidates=%.0f "
+                "remainderDiffers=%.0f exchangeVsAllreduceMismatch=%.0f "
+                "afterFixSigmaDiffersFromOldOwner=%.0f "
+                "afterFixRemainderDiffersFromOldOwner=%.0f",
+                int(stepCounter_), int(mesh_.time().timeIndex()), context,
+                modeText, gst[0], gst[4], gst[1], gst[2], gst[3], gst[5],
+                gst[6], gst[7], gst[8], gst[9], gst[10], gst[11], gst[12],
+                gst[13],
+                (gst[1] > 0 ? gst[14]/gst[1] : 1.0), gMin, gst[15], gst[16],
+                dsmcCollStepLastGlobalCand_, gst[17], gst[18], gst[19],
+                gst[20]
+            );
+            Info<< buf << endl;
+        }
+    }
+}
+
+
+void dsmcReplicatedMesh::collisionStateStepDiag()
+{
+    if (!active_)
+    {
+        return;
+    }
+
+    const dsmcCollisionStateControls& ctl =
+        dsmcCollisionStateControlsOf(mesh_.time());
+    if (!ctl.diag)
+    {
+        return;
+    }
+
+    const double c = cloud_.cumulativeCollisions();
+    const double k = cloud_.cumulativeCollisionCandidates();
+    double loc[2] = {c - dsmcCollStepPrevColl_, k - dsmcCollStepPrevCand_};
+    double glob[2] = {loc[0], loc[1]};
+    dsmcCollStepPrevColl_ = c;
+    dsmcCollStepPrevCand_ = k;
+    if (nProcs_ > 1)
+    {
+        MPI_Allreduce(loc, glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
+    dsmcCollStepLastGlobalColl_ = glob[0];
+    dsmcCollStepLastGlobalCand_ = glob[1];
+
+    if (myRank_ == 0)
+    {
+        char buf[256];
+        std::snprintf
+        (
+            buf, sizeof(buf),
+            "COLLSTEP step=%d timeIndex=%d collisions=%.0f candidates=%.0f",
+            int(stepCounter_), int(mesh_.time().timeIndex()), glob[0], glob[1]
+        );
+        Info<< buf << endl;
+    }
+}
+
+
+// ============================================================================
 // gatherParcelsToRank0 — collect all particles on rank 0 for writing
 // ============================================================================
 
@@ -8293,9 +11651,30 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
 {
     if (!active_ || nProcs_ <= 1) return;
 
+    // This is the collective output entry. The gathered writer is called
+    // only on rank zero and observes the same predicate on the merged cloud.
+    int localNonUnit = 0;
+    forAllConstIter(Cloud<dsmcParcel>, cloud_, iter)
+    {
+        if (iter().RWF() != 1.0)
+        {
+            localNonUnit = 1;
+            break;
+        }
+    }
+    int anyNonUnit = 0;
+    MPI_Allreduce(&localNonUnit, &anyNonUnit, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD);
+    if (myRank_ == 0 && !anyNonUnit)
+    {
+        dsmcParcel::removeRadialWeight
+        (
+            cloud_.fieldIOobject("radialWeight", IOobject::NO_READ).objectPath()
+        );
+    }
+
     cloud_.clearMoveOrderedParcels();
 
-    if (useFlatTransfer_)
+    if (useFlatTransfer_ && !needsExtendedTransfer(true))
     {
         if (myRank_ != 0)
         {
@@ -8447,10 +11826,11 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
         OStringStream os(IOstream::BINARY);
         // clean N1: count header before the framed records.
         os << label(cloud_.size()) << token::SPACE;
+        label ordinal = 0;
         forAllIter(Cloud<dsmcParcel>, cloud_, iter)
         {
             dsmcNFSentParcels_ += 1.0;
-            dsmcNFSendBytes_ += double(dsmcWriteNonFlatRecord(os, iter()));
+            dsmcNFSendBytes_ += double(writeMigrationFrame(os, iter(), ordinal++, useFlatTransfer_));
         }
         ++dsmcNFCalls_;
         cloud_.clear();
@@ -8459,6 +11839,7 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
         // H7: DynamicList(size) only reserves capacity (addressed size 0);
         // the previous code then sent a zero-length message and dropped the
         // particles.  Use a sized buffer so sendSize equals the payload.
+        if (s.size() > size_t(labelMax)) FatalErrorInFunction << "Oversize gather message" << abort(FatalError);
         List<char> buf(s.size());
         forAll(s, si)
         {
@@ -8480,18 +11861,21 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
             if (recvSize > 0)
             {
                 List<char> recvBuf(recvSize);
-                MPI_Recv(recvBuf.data(), recvSize, MPI_BYTE, src, 11, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                MPI_Status status{};
+                MPI_Recv(recvBuf.data(), recvSize, MPI_BYTE, src, 11, MPI_COMM_WORLD, &status);
+                checkMigrationRecvBytes(status, recvSize, src, "gather-master");
                 ISpanStream is(recvBuf.data(), recvSize, IOstream::BINARY);
                 const label nRecvParcels =
                     dsmcReadNonFlatCount(is, recvSize);
                 for (label k = 0; k < nRecvParcels; ++k)
                 {
-                    auto* newp = dsmcReadNonFlatRecord
+                    auto* newp = readMigrationFrame
                     (
                         mesh_, is, recvSize, k, nRecvParcels
                     );
                     cloud_.addParticle(newp);
                 }
+                checkMigrationPacketEnd(is, recvSize);
             }
         }
     }
@@ -8894,7 +12278,7 @@ void dsmcReplicatedMesh::report() const
     // the real allocation count (magazine-batched at 64/refill); refills is
     // the number of arena lock acquisitions; arenaBlocks is the ::malloc
     // count (4096 parcels per block); vibReallocs counts the vibScratch
-    // growths.  The counters are updated outside the arena lock (§36.4) —
+    // growths (A2: scratch list gone, always 0).  The counters are updated outside the arena lock (§36.4) —
     // inside it, queueing on the lock amplified them into a 5x unpack
     // slowdown.
     {
@@ -9520,7 +12904,8 @@ void Foam::dsmcReplicatedMesh::offloadDispatch()
         // §4.2: scan the ordered array when valid (cache-friendly); the
         // linked list is the fallback and its pointer chasing dominated
         // the first P3 dispatch measurements
-        const bool orderedScan = cloud_.hasMoveOrderedParcels();
+        const bool orderedScan = cloud_.hasMoveOrderedParcels()
+            && cloud_.moveOrderedParcels().size() == cloud_.size();
         label scanned = 0;
         // clean M8: the parcel-side safety test uses the per-cell time
         // step, so the selector uses the same rule.
@@ -9531,7 +12916,7 @@ void Foam::dsmcReplicatedMesh::offloadDispatch()
             {
                 dsmcParcel& p = *arr[i];
                 ++scanned;
-                if (!p.isFree()) continue;
+                if (!p.canPackFlat()) continue;
                 if (p.newParcel() != -1) continue;
                 const label c = p.cell();
                 const scalar clearance = cloud_.offloadCellClearance(c);
@@ -9542,13 +12927,13 @@ void Foam::dsmcReplicatedMesh::offloadDispatch()
                 sel.append(&p);
             }
         }
-        if (sel.size() < nSelMax)
+        if (!orderedScan)
         {
             forAllIter(Cloud<dsmcParcel>, cloud_, iter)
             {
                 if (sel.size() >= nSelMax) break;
                 dsmcParcel& p = iter();
-                if (!p.isFree()) continue;
+                if (!p.canPackFlat()) continue;
                 if (p.newParcel() != -1) continue;
                 const label c = p.cell();
                 const scalar clearance = cloud_.offloadCellClearance(c);
@@ -9978,3 +13363,111 @@ void Foam::dsmcReplicatedMesh::offloadDumpChecksum()
 
 
 } // End namespace Foam
+
+
+// ============================================================================
+// memory_opt.md 22.1: large-array inventory (collective; no-op when
+// replicatedMeshMemProfile is off).  Lengths are read from the live objects;
+// bytes = length x element size (capacity for DynamicList).
+// ============================================================================
+
+void Foam::dsmcReplicatedMesh::memProfileInventory(const char* tag) const
+{
+    using namespace Foam::dsmcMemProfile;
+
+    if (!enabled())
+    {
+        return;
+    }
+
+    const std::int64_t nCells = mesh_.nCells();
+    const std::int64_t nIntFaces = mesh_.nInternalFaces();
+    const std::int64_t localN = nCells/std::max(label(1), nProcs_);
+    const std::int64_t myN =
+        (myRank_ == nProcs_ - 1) ? nCells - localN*(nProcs_ - 1) : localN;
+
+    auto row = [&](const char* grp, const char* name, const std::int64_t n,
+                   const int es, const char* note)
+    {
+        inventoryRow(tag, grp, name, n, es, n*es, note);
+    };
+
+    row("dsmcReplicatedMesh", "cellOwner_", cellOwner_.size(), 4, "labelList, nCells");
+    row("dsmcReplicatedMesh", "myCells_ (capacity)", myCells_.capacity(), 4,
+        "DynamicList<label>, owned cells");
+    row("dsmcReplicatedMesh", "cellCostQ_", cellCostQ_.size(), 8,
+        "only cellCostMode != off");
+    row("dsmcReplicatedMesh", "cellCostP_", cellCostP_.size(), 8,
+        "only cellCostMode != off (allocated at first DLB event)");
+    row("dsmcReplicatedMesh", "cellCostTouchedMask_", cellCostTouchedMask_.size(), 1,
+        "List<bool>, only cellCostMode != off");
+    row("dsmcReplicatedMesh", "cellCostQtouched_ (capacity)", cellCostQtouched_.size(), 4,
+        "only cellCostMode != off");
+    row("dsmcReplicatedMesh", "cellCostInterveneOwner_", cellCostInterveneOwner_.size(), 4,
+        "only with an intervention file");
+    row("dsmcReplicatedMesh", "file-scope dsmcSmoothCellParticles_",
+        Foam::dsmcSmoothCellParticles_.size(), 8,
+        "List<scalar>, only replicatedMeshDLBSmoothWeight true");
+    row("dsmcReplicatedMesh", "file-scope dsmcLastDLBLabels_",
+        Foam::dsmcLastDLBLabels_.size(), 8, "List<scalar>, size set at first DLB (not nCells-sized unless so set)");
+
+    // Formula-only rows (not measured): function-local statics and
+    // transients of the DLB / decomposition code.  They are not reachable
+    // from here, so they are computed from nCells / nInternalFaces / nProcs.
+    const int sIdx = int(sizeof(idx_t));
+    row("RM function-static (formula)", "reassignByParMetis static xadj",
+        myN + 1, sIdx, "exists after the first DLB call; rank-local graph slice");
+    row("RM function-static (formula)", "reassignByParMetis static adjncy",
+        (2*nIntFaces)/std::max(label(1), nProcs_), sIdx,
+        "exists after the first DLB call; ~2*nInternalFaces/nProcs");
+    const bool dlbProfile = mesh_.time().controlDict().lookupOrDefault<bool>
+    (
+        "replicatedMeshDLBProfile",
+        false
+    );
+    row("RM DLB transient (formula)", "globalCellParticles",
+        nCells, sIdx, "in-place allreduce, freed on return");
+    row("RM DLB transient (formula)", "fullPart", nCells, sIdx, "freed on return");
+    row("RM DLB transient (formula)", "globalVWgt",
+        (dlbProfile && myRank_ == 0) ? nCells : 0, sizeof(scalar),
+        "root/dlbProfile only, freed before rebuildMyCells");
+    row("RM DLB transient (formula)", "vwgt+vsize+part (rank slice)", 4*myN, sIdx,
+        "ncon=1: vwgt, vsize, part, tpwgts negligible");
+    row("RM startup transient (formula)", "METIS part (every rank)",
+        nCells, sIdx, "initial METIS partition; freed on return");
+    row("RM startup transient (formula)", "METIS cellDeg+off (rank 0)",
+        myRank_ == 0 ? 2*nCells : 0, sizeof(label), "root CSR workspace");
+    row("RM startup transient (formula)", "METIS xadj+adjncy (rank 0)",
+        myRank_ == 0 ? nCells + 1 + 2*nIntFaces : 0, sIdx, "root CSR graph");
+    if
+    (
+        mesh_.time().controlDict().lookupOrDefault<word>
+        ("replicatedMeshDecompMethod", "block") == "metis"
+     && mesh_.time().controlDict().lookupOrDefault<bool>
+        ("replicatedMeshInitialVolumeWeights", false)
+    )
+    {
+        // inventoryRow is collective, even on ranks without weights.
+        row("RM startup transient (formula)", "METIS volume weights (rank 0)",
+            myRank_ == 0 ? nCells : 0, sIdx,
+            "only for volume-weighted initial METIS; freed on return");
+    }
+}
+
+void Foam::dsmcReplicatedMesh::vmaMembers(dsmcMemProfile::Members& out) const
+{
+    using namespace dsmcMemProfile;
+    leaf(out, "cell_owner", cellOwner_);
+    out.insert(out.end(), observedGraph.begin(), observedGraph.end());
+    forAll(dsmcMigSendBuf_, i)
+    {
+        const auto& a = dsmcMigSendBuf_[i];
+        member(out, "mig_send." + std::to_string(i), a.cdata(), a.size(), a.capacity());
+    }
+    forAll(dsmcMigRecvChunks_, i)
+    {
+        const auto& a = dsmcMigRecvChunks_[i];
+        member(out, "mig_recv." + std::to_string(i), a.cdata(), a.size(), a.capacity());
+    }
+    member(out, "mig_delete", dsmcMigDeleteBuf_.cdata(), dsmcMigDeleteBuf_.size(), dsmcMigDeleteBuf_.capacity());
+}

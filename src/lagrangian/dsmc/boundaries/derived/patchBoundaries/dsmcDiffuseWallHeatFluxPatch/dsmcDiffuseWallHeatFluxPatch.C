@@ -122,8 +122,6 @@ void dsmcDiffuseWallHeatFluxPatch::controlParticle(dsmcParcel& p, dsmcParcel::tr
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
     label typeId = p.typeId();
 
     vector nw = p.normal();
@@ -181,7 +179,7 @@ void dsmcDiffuseWallHeatFluxPatch::controlParticle(dsmcParcel& p, dsmcParcel::tr
 
     ERot = cloud_.equipartitionRotationalEnergy(T, rotationalDof);
 
-    vibLevel = cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+    p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
     measurePropertiesAfterControl(p,0.0);
 

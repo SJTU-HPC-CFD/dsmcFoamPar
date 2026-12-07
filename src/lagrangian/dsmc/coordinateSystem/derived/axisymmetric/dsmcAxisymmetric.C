@@ -63,7 +63,7 @@ void Foam::dsmcAxisymmetric::axisymmetricWeighting()
 
             const scalar rwfFactor = newRadialWeight / oldRadialWeight;
 
-            p.RWF() = newRadialWeight;
+            p.setRWF(newRadialWeight);
 
             if (oldRadialWeight > newRadialWeight)
             {
@@ -94,7 +94,7 @@ void Foam::dsmcAxisymmetric::axisymmetricWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel()
+                            p.decodedVibLevels()
                         );
 
                         prob -= 1.0;
@@ -128,7 +128,7 @@ void Foam::dsmcAxisymmetric::axisymmetricWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel(),
+                            p.decodedVibLevels(),
                             wallTemperature,
                             wallVectors
                         );
@@ -160,7 +160,7 @@ void Foam::dsmcAxisymmetric::axisymmetricWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel()
+                            p.decodedVibLevels()
                         );
                     }
                     else
@@ -192,7 +192,7 @@ void Foam::dsmcAxisymmetric::axisymmetricWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel(),
+                            p.decodedVibLevels(),
                             wallTemperature,
                             wallVectors
                         );

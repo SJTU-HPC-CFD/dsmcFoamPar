@@ -69,8 +69,14 @@ private:
     List<DynamicList<label>> threadTypeIds_;
     List<DynamicList<label>> threadCharges_;
     List<DynamicList<label>> threadCandidateCells_;
+    //- cloudarrays 3c: candidates of each entry of threadCandidateCells_
+    List<DynamicList<label>> threadCandidateNs_;
     List<dsmcPaddedFastRng*> collisionThreadFastRng_;
+    //- cloudarrays 3c: the cells with candidates in the last collision step
+    //  and their counts (parallel lists; replace the per-cell array of the
+    //  former nCandidatesPerCell_)
     DynamicList<label> candidateCellsToClear_;
+    DynamicList<label> candidateCountsToClear_;
     // clean M13: WM_LABEL_SIZE=32 in this build, so a label accumulator
     // overflows at 2^31.  These counters are cumulative over the whole
     // run, so they are stored as doubles (exact for integers < 2^53), the

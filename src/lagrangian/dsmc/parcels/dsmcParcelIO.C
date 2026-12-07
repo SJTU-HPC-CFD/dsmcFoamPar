@@ -23,6 +23,8 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include <cerrno>
+#include <unistd.h>
 #include "dsmcParcel.H"
 #include "IOstreams.H"
 #include "IOField.H"
@@ -39,18 +41,17 @@ Foam::dsmcParcel::dsmcParcel
 :
     particle(mesh, is, readFields),
     U_(vector::zero),
-    RWF_(1.0),
     ERot_(0.0),
     ELevel_(0),
     typeId_(-1),
     newParcel_(-1),
-    //tracked_(nullptr), // TODO TO BE REINTRODUCED
-    //tracked_(0,0.0,vector::zero),
-    classification_(0),
-    stuck_(nullptr),
-    vibLevel_(0)
+    classification_(0)
 {
-    //dsmcParcel::TrackedParcel tP = dsmcParcel::TrackedParcel(); // TODO uncomment vincent  11/05/2018
+    labelList vibRead;
+
+    // A1: the tracer record is read into this temporary; a TrackedParcel
+    // object is allocated below only if it differs from the default state
+    dsmcParcel::TrackedParcel tP = dsmcParcel::TrackedParcel();
     dsmcParcel::StuckParcel sP = dsmcParcel::StuckParcel();
 
     if (readFields)
@@ -58,60 +59,50 @@ Foam::dsmcParcel::dsmcParcel
         if (is.format() == IOstream::ASCII)
         {
             is >> U_;
-            RWF_ = readScalar(is);
+            setRWF(readScalar(is));
             ERot_ = readScalar(is);
-            ELevel_ = readLabel(is);
-            typeId_ = readLabel(is);
-            newParcel_ = readLabel(is);
-            is >> tracked_; //tP; // TODO VINCENT  11/05/2018
-            classification_ = readLabel(is);
+            setELevel(readLabel(is));
+            setTypeId(readLabel(is));
+            setNewParcel(readLabel(is));
+            is >> tP;
+            setClassification(readLabel(is));
             is >> sP;
-            is >> vibLevel_;
+            is >> vibRead;
         }
         else
         {
             // H11: symmetric with operator<< (member-wise; see there).
+            label el, type, fresh, classificationValue;
+            scalar rwf;
             is  >> U_
-                >> RWF_
+                >> rwf
                 >> ERot_
-                >> ELevel_
-                >> typeId_
-                >> newParcel_
-                >> classification_;
-            is >> tracked_; //tP;  // TODO VINCENT  11/05/2018
+                >> el
+                >> type
+                >> fresh
+                >> classificationValue;
+            setRWF(rwf);
+            setELevel(el);
+            setTypeId(type);
+            setNewParcel(fresh);
+            setClassification(classificationValue);
+            is >> tP;
             is >> sP;
-            is >> vibLevel_;
+            is >> vibRead;
         }
+
+        setVibLevel(vibRead);
     }
 
-    if (false) // tP.tracked())
+    if (!tP.isDefault())
     {
-        /*tracked_ = new dsmcParcel::TrackedParcel
-            (
-                tP.tracked(),
-                tP.inPatchId(),
-                tP.storePositions(),
-                tP.initialTime(),
-                tP.initialPosition(),
-                tP.distanceTravelledVector()//,
-                //tP.parcelTrajectory()
-            );*/ // TODO TO BE REINTRODUCED
-
-        /*tracked_ = dsmcParcel::TrackedParcel
-            (
-                tP.tracked(),
-                tP.inPatchId(),
-                tP.storePositions(),
-                tP.initialTime(),
-                tP.initialPosition(),
-                tP.distanceTravelledVector()//,
-                //tP.parcelTrajectory()
-            );  */ // TODO uncomment vincent  11/05/2018
+        ensureCold().tracked.reset(new TrackedParcel(tP));
+        cold_->updateExtended();
     }
 
     if (sP.wallTemperature()[0] != 0.0)
     {
-        stuck_ = new dsmcParcel::StuckParcel
+        setStuck
             (
                 sP.wallTemperature(),
                 sP.wallVectors()
@@ -302,12 +293,12 @@ void Foam::dsmcParcel::readFields(Cloud<dsmcParcel>& c)
         dsmcParcel& p = iter();
 
         p.U_ = U[i];
-        p.RWF_ = RWF[i];
+        p.setRWF(RWF[i]);
         p.ERot_ = ERot[i];
-        p.ELevel_ = ELevel[i];
-        p.typeId_ = typeId[i];
-        p.newParcel_ = newParcel[i];
-        p.classification_ = classification[i];
+        p.setELevel(ELevel[i]);
+        p.setTypeId(typeId[i]);
+        p.setNewParcel(newParcel[i]);
+        p.setClassification(classification[i]);
 
         if (stuckToWall[i])
         {
@@ -325,7 +316,7 @@ void Foam::dsmcParcel::readFields(Cloud<dsmcParcel>& c)
             );
         }
 
-        p.vibLevel_ = vibLevel[i];
+        p.setVibLevel(vibLevel[i]);
 
         i++;
     }
@@ -579,20 +570,15 @@ void Foam::dsmcParcel::readFieldsFiltered
 
         p.U_ =
             (UFull.size() == nFull) ? UFull[ki] : UFull[i];
-        p.RWF_ =
-            (RWFRead.size() == nFull) ? RWFRead[ki] : RWFRead[i];
+        p.setRWF((RWFRead.size() == nFull) ? RWFRead[ki] : RWFRead[i]);
         p.ERot_ =
             (ERotRead.size() == nFull) ? ERotRead[ki] : ERotRead[i];
-        p.ELevel_ =
-            (ELevelRead.size() == nFull) ? ELevelRead[ki] : ELevelRead[i];
-        p.typeId_ =
-            (typeIdFull.size() == nFull) ? typeIdFull[ki] : typeIdFull[i];
-        p.newParcel_ =
-            (newParcelFull.size() == nFull)
-          ? newParcelFull[ki] : newParcelFull[i];
-        p.classification_ =
-            (classificationFull.size() == nFull)
-          ? classificationFull[ki] : classificationFull[i];
+        p.setELevel((ELevelRead.size() == nFull) ? ELevelRead[ki] : ELevelRead[i]);
+        p.setTypeId((typeIdFull.size() == nFull) ? typeIdFull[ki] : typeIdFull[i]);
+        p.setNewParcel((newParcelFull.size() == nFull)
+          ? newParcelFull[ki] : newParcelFull[i]);
+        p.setClassification((classificationFull.size() == nFull)
+          ? classificationFull[ki] : classificationFull[i]);
 
         const label stuck =
             (stuckToWallRead.size() == nFull)
@@ -628,11 +614,26 @@ void Foam::dsmcParcel::readFieldsFiltered
             );
         }
 
-        p.vibLevel_ =
+        p.setVibLevel
+        (
             (vibLevelRead.size() == nFull)
-          ? vibLevelRead[ki] : vibLevelRead[i];
+          ? vibLevelRead[ki] : vibLevelRead[i]
+        );
 
         i++;
+    }
+}
+
+
+void Foam::dsmcParcel::removeRadialWeight(const fileName& path)
+{
+    for (const auto& name : {path, fileName(path + ".gz")})
+    {
+        if (::unlink(name.c_str()) && errno != ENOENT)
+        {
+            FatalErrorInFunction << "Cannot remove stale field " << name
+                << " (errno " << errno << ')' << exit(FatalError);
+        }
     }
 }
 
@@ -663,6 +664,7 @@ void Foam::dsmcParcel::writeFields(const Cloud<dsmcParcel>& c)
     IOField<vector> tracerCurrentPosition(c.fieldIOobject("tracerCurrentPosition", IOobject::NO_READ), np);
     IOField<vector> tracerDistanceTravelled(c.fieldIOobject("tracerDistanceTravelled", IOobject::NO_READ), np);
 
+    bool anyNonUnit = false;
     label i = 0;
     forAllConstIter(dsmcCloud, c, iter)
     {
@@ -670,8 +672,9 @@ void Foam::dsmcParcel::writeFields(const Cloud<dsmcParcel>& c)
 
         U[i] = p.U();
         RWF[i] = p.RWF();
+        anyNonUnit |= RWF[i] != 1.0;
         ERot[i] = p.ERot();
-        vibLevel[i] = p.vibLevel();
+        vibLevel[i] = p.decodedVibLevels();
         ELevel[i] = p.ELevel();
         typeId[i] = p.typeId();
         newParcel[i] = p.newParcel();
@@ -707,10 +710,14 @@ void Foam::dsmcParcel::writeFields(const Cloud<dsmcParcel>& c)
 
     U.write();
 
-    if (gMax(RWF) > 1.0)
+    reduce(anyNonUnit, orOp<bool>());
+    if (anyNonUnit)
     {
-        //- this is an axi/spherically -symmetric simulation
         RWF.write();
+    }
+    else
+    {
+        removeRadialWeight(RWF.objectPath());
     }
 
     if (gMax(ERot) > 0.0)
@@ -784,7 +791,7 @@ Foam::Ostream& Foam::operator<<
             << token::SPACE << p.tracked() //tP; // TODO vincent  11/05/2018
             << token::SPACE << p.classification()
             << token::SPACE << sP
-            << token::SPACE << p.vibLevel();
+            << token::SPACE << p.decodedVibLevels();
     }
     else
     {
@@ -803,9 +810,11 @@ Foam::Ostream& Foam::operator<<
             << p.newParcel()
             << p.classification();
 
+        // A1: p.tracked() is the static default object for a parcel without
+        // a TrackedParcel, so the record bytes are unchanged
         os << p.tracked(); //tP; // TODO vincent  11/05/2018
         os << sP;
-        os << p.vibLevel();
+        os << p.decodedVibLevels();
     }
 
     // Check state of Ostream

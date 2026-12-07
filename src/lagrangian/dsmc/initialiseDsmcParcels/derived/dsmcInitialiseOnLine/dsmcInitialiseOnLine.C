@@ -25,6 +25,7 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "dsmcInitialiseOnLine.H"
 #include "addToRunTimeSelectionTable.H"
 #include "IFstream.H"
@@ -142,9 +143,13 @@ void dsmcInitialiseOnLine::setInitialConfiguration()
         {
             point p = startPosition_ + (rndGen_.sample01<scalar>()*lineLength*unitVector);
 
-            vector& findCellIndex = p;
-
-            label cellI = mesh_.findCell(findCellIndex);
+            label cellI = -1, tetFace = -1, tetPt = -1;
+            cloudCellFaces::locate(mesh_, p, cellI, tetFace, tetPt);
+            if (cellI < 0)
+            {
+                FatalErrorInFunction << "Insertion point outside mesh: " << p
+                    << exit(FatalError);
+            }
 
             vector U = cloud_.equipartitionLinearVelocity
             (
@@ -177,17 +182,6 @@ void dsmcInitialiseOnLine::setInitialConfiguration()
             label newParcel = -1;
 
             label classification = 0;
-
-            label tetFace = -1;
-            label tetPt = -1;
-
-            mesh_.findTetFacePt
-            (
-                cellI,
-                p,
-                tetFace,
-                tetPt
-            );
 
             const scalar& RWF = cloud_.coordSystem().RWF(cellI);
 

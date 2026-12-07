@@ -23,6 +23,7 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "IOPosition.H"
 
 #include "cyclicPolyPatch.H"
@@ -1399,7 +1400,7 @@ void Foam::particle::hitWallFaces
 
     const faceList& pFaces = mesh_.faces();
 
-    const Foam::cell& thisCell = mesh_.cells()[cellI_];
+    const auto thisCell = cloudCellFaces::faces(mesh_,cellI_);
 
     scalar lambdaDistanceTolerance =
         lambdaDistanceToleranceCoeff*mesh_.cellVolumes()[cellI_];

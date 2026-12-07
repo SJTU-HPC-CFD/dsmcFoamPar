@@ -127,8 +127,6 @@ void dsmcCLLWallFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::trackingD
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
     label wppIndex = p.patch(p.face());
 
     const polyPatch& patch = mesh_.boundaryMesh()[wppIndex];
@@ -283,7 +281,7 @@ void dsmcCLLWallFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::trackingD
 
     //     ERot = cloud_.equipartitionRotationalEnergy(T, rotationalDof);
 
-        vibLevel = cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+        p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
     measurePropertiesAfterControl(p, 0.0);
 }

@@ -34,15 +34,29 @@ and are also written.
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "dsmcVolFields.H"
+#include "functionObjectList.H"
+#include "dsmcProcessorCloudWriter.H"
+#include "dsmcMemProfile.H"
+#include <memory>
+#include <cstdio>
 #include <omp.h>
 #include "dsmcMasterInfo.H"
 #include "addToRunTimeSelectionTable.H"
 #include "OFstream.H"
+#include "IFstream.H"
+#include "OSspecific.H"
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <functional>
 #include <mpi.h>
+#include <string>
 #include <vector>
 
 // * * * * * * * * * * * * * * Static Data Members * * * * * * * * * * * * * //
@@ -57,6 +71,16 @@ addToRunTimeSelectionTable(dsmcField, dsmcVolFields, dictionary);
 
 namespace
 {
+    bool functionsNeedResidentFields(const Time& runTime)
+    {
+        const dictionary& dict = runTime.controlDict();
+        return
+            (dict.found("functions") && dict.isDict("functions")
+          && !dict.subDict("functions").empty())
+         || !runTime.functionObjects().empty();
+    }
+
+
     // H9: record layout + padding-free checksum shared by both probe
     // orders.  The previous inline version hashed (n*sizeof - 4) bytes,
     // which underflowed to SIZE_MAX-3 on an empty per-thread buffer and
@@ -68,7 +92,7 @@ namespace
         scalar U[3];
         scalar ERot;
         label nVib;
-        label vib[4];
+        labelList vib;
     };
 
     inline std::uint64_t dsmcExtractChecksum
@@ -95,7 +119,7 @@ namespace
             mix(r.U, sizeof(r.U));
             mix(&r.ERot, sizeof(r.ERot));
             mix(&r.nVib, sizeof(r.nVib));
-            mix(r.vib, sizeof(r.vib));
+            if (r.nVib) mix(r.vib.cdata(), r.nVib*sizeof(label));
         }
         return h;
     }
@@ -670,6 +694,317 @@ namespace
         }
     }
 
+    // memory_opt.md 22.12 (mem22c E): storage of one per-cell sample array of
+    // the static shared sample cache.  The array is indexed by the global
+    // cell index in both modes (operator[] is a plain pointer index, no
+    // branch).  Heap mode (default, dsmcVolFieldsLazySampleCache false) is
+    // the original Field<Type> storage; lazy mode is an anonymous mmap zero
+    // page array: resize() does not write, zeroAll() is madvise(DONTNEED).
+    template<class Type>
+    class dsmcSampleArray
+    {
+        Field<Type> heap_;
+        dsmcLazyZeroArray<Type> lazy_;
+        Type* data_;
+        label size_;
+        bool isLazy_;
+
+        dsmcSampleArray(const dsmcSampleArray&) = delete;
+        dsmcSampleArray& operator=(const dsmcSampleArray&) = delete;
+
+    public:
+
+        dsmcSampleArray()
+        :
+            heap_(),
+            lazy_(),
+            data_(nullptr),
+            size_(0),
+            isLazy_(false)
+        {}
+
+        //- (Re)size.  Lazy: fresh zero pages, nothing is written.  Heap:
+        //  List::setSize(n, 0) as before (the old prefix is kept).
+        void resize(const label n, const bool lazy)
+        {
+            isLazy_ = lazy;
+            size_ = n;
+
+            if (lazy)
+            {
+                heap_.clear();
+                lazy_.resize(n);
+                data_ = lazy_.data();
+            }
+            else
+            {
+                lazy_.resize(0);
+                heap_.setSize(n, pTraits<Type>::zero);
+                data_ = heap_.data();
+            }
+        }
+
+        inline label size() const { return size_; }
+        inline bool isLazy() const { return isLazy_; }
+        inline Type& operator[](const label i) { return data_[i]; }
+        inline const Type& operator[](const label i) const { return data_[i]; }
+
+        //- All elements zero (lazy: the pages are released)
+        void zeroAll()
+        {
+            if (isLazy_)
+            {
+                lazy_.zeroAll();
+            }
+            else if (size_)
+            {
+                heap_ = pTraits<Type>::zero;
+            }
+        }
+
+        std::size_t capacityBytes() const
+        {
+            return std::size_t(size_)*sizeof(Type);
+        }
+
+        //- Exact Rss of the array (lazy: smaps, zero-page mappings not
+        //  counted; heap: its capacity)
+        long long rssBytes() const
+        {
+            return isLazy_ ? lazy_.smapsRssBytes() : (long long)capacityBytes();
+        }
+
+        //- mincore-present bytes (lazy; counts zero-page-mapped read pages)
+        std::size_t mincoreBytes() const
+        {
+            return isLazy_ ? lazy_.residentBytes() : capacityBytes();
+        }
+    };
+
+    template<class Type>
+    class dsmcSampleList
+    {
+        std::vector<std::unique_ptr<dsmcSampleArray<Type>>> v_;
+
+    public:
+
+        dsmcSampleList() {}
+
+        inline label size() const { return label(v_.size()); }
+
+        void setSize(const label n)
+        {
+            const std::size_t old = v_.size();
+            v_.resize(std::size_t(n));
+            for (std::size_t i = old; i < v_.size(); ++i)
+            {
+                v_[i].reset(new dsmcSampleArray<Type>());
+            }
+        }
+
+        void clear() { v_.clear(); }
+
+        inline dsmcSampleArray<Type>& operator[](const label i)
+        {
+            return *v_[std::size_t(i)];
+        }
+
+        inline const dsmcSampleArray<Type>& operator[](const label i) const
+        {
+            return *v_[std::size_t(i)];
+        }
+    };
+
+    template<class Type>
+    class dsmcSampleList2
+    {
+        std::vector<dsmcSampleList<Type>> v_;
+
+    public:
+
+        dsmcSampleList2() {}
+
+        inline label size() const { return label(v_.size()); }
+        void setSize(const label n) { v_.resize(std::size_t(n)); }
+        void clear() { v_.clear(); }
+        inline dsmcSampleList<Type>& operator[](const label i) { return v_[std::size_t(i)]; }
+        inline const dsmcSampleList<Type>& operator[](const label i) const { return v_[std::size_t(i)]; }
+    };
+
+    inline bool dsmcSampleNonZero(const scalar v) { return v != 0.0; }
+    inline bool dsmcSampleNonZero(const vector& v)
+    {
+        return v.x() != 0.0 || v.y() != 0.0 || v.z() != 0.0;
+    }
+
+    // memory_opt.md 27.5 (samplecache): the per-type sums of ONE cell, the
+    // values the shared sample cache would hold for that cell
+    // (dsmcN[typeId][cell] etc. and the totals over the types).  Used by the
+    // direct sampling path (single dsmcVolFields instance): one column per
+    // OpenMP thread, filled for one cell, consumed by the sink of the
+    // calling instance, zeroed again for the types it held.  No full-mesh
+    // storage.
+    struct dsmcVolCellColumn
+    {
+        scalarField dsmcN;
+        scalarField dsmcM;
+        scalarField dsmcLinearKE;
+        vectorField dsmcMomentum;
+        scalarField dsmcErot;
+        scalarField dsmcZetaRot;
+        scalarField dsmcMuu;
+        scalarField dsmcMuv;
+        scalarField dsmcMuw;
+        scalarField dsmcMvv;
+        scalarField dsmcMvw;
+        scalarField dsmcMww;
+        scalarField dsmcMcc;
+        scalarField dsmcMccu;
+        scalarField dsmcMccv;
+        scalarField dsmcMccw;
+        scalarField dsmcEu;
+        scalarField dsmcEv;
+        scalarField dsmcEw;
+        scalarField dsmcECum;
+        scalarField dsmcNClassI;
+        scalarField dsmcNClassII;
+        scalarField dsmcNClassIII;
+        List<scalarField> dsmcSpeciesEvibMod;
+        scalar totalDsmcN;
+        scalar totalDsmcM;
+        scalar totalDsmcLinearKE;
+        vector totalDsmcMomentum;
+        scalar totalDsmcErot;
+        scalar totalDsmcZetaRot;
+
+        dsmcVolCellColumn()
+        :
+            totalDsmcN(0.0),
+            totalDsmcM(0.0),
+            totalDsmcLinearKE(0.0),
+            totalDsmcMomentum(vector::zero),
+            totalDsmcErot(0.0),
+            totalDsmcZetaRot(0.0)
+        {}
+
+        void init
+        (
+            const label nTypes,
+            const labelList& nVibMods,
+            const bool needVibrational,
+            const bool needHeatFluxShearStress,
+            const bool needClassification
+        )
+        {
+            dsmcN.setSize(nTypes, 0.0);
+            dsmcM.setSize(nTypes, 0.0);
+            dsmcLinearKE.setSize(nTypes, 0.0);
+            dsmcMomentum.setSize(nTypes, vector::zero);
+            dsmcErot.setSize(nTypes, 0.0);
+            dsmcZetaRot.setSize(nTypes, 0.0);
+
+            if (needHeatFluxShearStress)
+            {
+                dsmcMuu.setSize(nTypes, 0.0);
+                dsmcMuv.setSize(nTypes, 0.0);
+                dsmcMuw.setSize(nTypes, 0.0);
+                dsmcMvv.setSize(nTypes, 0.0);
+                dsmcMvw.setSize(nTypes, 0.0);
+                dsmcMww.setSize(nTypes, 0.0);
+                dsmcMcc.setSize(nTypes, 0.0);
+                dsmcMccu.setSize(nTypes, 0.0);
+                dsmcMccv.setSize(nTypes, 0.0);
+                dsmcMccw.setSize(nTypes, 0.0);
+                dsmcEu.setSize(nTypes, 0.0);
+                dsmcEv.setSize(nTypes, 0.0);
+                dsmcEw.setSize(nTypes, 0.0);
+                dsmcECum.setSize(nTypes, 0.0);
+            }
+
+            if (needClassification)
+            {
+                dsmcNClassI.setSize(nTypes, 0.0);
+                dsmcNClassII.setSize(nTypes, 0.0);
+                dsmcNClassIII.setSize(nTypes, 0.0);
+            }
+
+            if (needVibrational)
+            {
+                dsmcSpeciesEvibMod.setSize(nTypes);
+                for (label typei = 0; typei < nTypes; ++typei)
+                {
+                    dsmcSpeciesEvibMod[typei].setSize(nVibMods[typei], 0.0);
+                }
+            }
+        }
+
+        //- Zero the entries of one type (after the cell has been consumed)
+        void clearType
+        (
+            const label typeId,
+            const bool needVibrational,
+            const bool needHeatFluxShearStress,
+            const bool needClassification
+        )
+        {
+            dsmcN[typeId] = 0.0;
+            dsmcM[typeId] = 0.0;
+            dsmcLinearKE[typeId] = 0.0;
+            dsmcMomentum[typeId] = vector::zero;
+            dsmcErot[typeId] = 0.0;
+            dsmcZetaRot[typeId] = 0.0;
+
+            if (needHeatFluxShearStress)
+            {
+                dsmcMuu[typeId] = 0.0;
+                dsmcMuv[typeId] = 0.0;
+                dsmcMuw[typeId] = 0.0;
+                dsmcMvv[typeId] = 0.0;
+                dsmcMvw[typeId] = 0.0;
+                dsmcMww[typeId] = 0.0;
+                dsmcMcc[typeId] = 0.0;
+                dsmcMccu[typeId] = 0.0;
+                dsmcMccv[typeId] = 0.0;
+                dsmcMccw[typeId] = 0.0;
+                dsmcEu[typeId] = 0.0;
+                dsmcEv[typeId] = 0.0;
+                dsmcEw[typeId] = 0.0;
+                dsmcECum[typeId] = 0.0;
+            }
+
+            if (needClassification)
+            {
+                dsmcNClassI[typeId] = 0.0;
+                dsmcNClassII[typeId] = 0.0;
+                dsmcNClassIII[typeId] = 0.0;
+            }
+
+            if (needVibrational)
+            {
+                scalarField& mods = dsmcSpeciesEvibMod[typeId];
+                forAll(mods, mod)
+                {
+                    mods[mod] = 0.0;
+                }
+            }
+        }
+
+        void clearTotals()
+        {
+            totalDsmcN = 0.0;
+            totalDsmcM = 0.0;
+            totalDsmcLinearKE = 0.0;
+            totalDsmcMomentum = vector::zero;
+            totalDsmcErot = 0.0;
+            totalDsmcZetaRot = 0.0;
+        }
+    };
+
+    //- Receives one finished cell (cell index, column).  Called from inside
+    //  the OpenMP loop over the occupied cells, one thread per cell.
+    typedef std::function<void(const Foam::label, dsmcVolCellColumn&)>
+        dsmcVolDirectSink;
+
     struct dsmcVolSharedSampleCache
     {
         struct BuildProfile
@@ -708,40 +1043,40 @@ namespace
         bool supportsClassification;
         bool supportsHeatFluxShearStress;
 
-        List<scalarField> dsmcN;
-        List<scalarField> dsmcM;
-        List<scalarField> dsmcLinearKE;
-        List<vectorField> dsmcMomentum;
-        List<scalarField> dsmcErot;
-        List<scalarField> dsmcZetaRot;
-        List<scalarField> dsmcSpeciesEelec;
-        List<scalarField> dsmcNElecLvl;
-        List<scalarField> nGrndElecLvl;
-        List<scalarField> n1stElecLvl;
-        List<scalarField> dsmcMuu;
-        List<scalarField> dsmcMuv;
-        List<scalarField> dsmcMuw;
-        List<scalarField> dsmcMvv;
-        List<scalarField> dsmcMvw;
-        List<scalarField> dsmcMww;
-        List<scalarField> dsmcMcc;
-        List<scalarField> dsmcMccu;
-        List<scalarField> dsmcMccv;
-        List<scalarField> dsmcMccw;
-        List<scalarField> dsmcEu;
-        List<scalarField> dsmcEv;
-        List<scalarField> dsmcEw;
-        List<scalarField> dsmcECum;
-        List<scalarField> dsmcNClassI;
-        List<scalarField> dsmcNClassII;
-        List<scalarField> dsmcNClassIII;
-        List<List<scalarField>> dsmcSpeciesEvibMod;
-        scalarField totalDsmcN;
-        scalarField totalDsmcM;
-        scalarField totalDsmcLinearKE;
-        vectorField totalDsmcMomentum;
-        scalarField totalDsmcErot;
-        scalarField totalDsmcZetaRot;
+        dsmcSampleList<scalar> dsmcN;
+        dsmcSampleList<scalar> dsmcM;
+        dsmcSampleList<scalar> dsmcLinearKE;
+        dsmcSampleList<vector> dsmcMomentum;
+        dsmcSampleList<scalar> dsmcErot;
+        dsmcSampleList<scalar> dsmcZetaRot;
+        dsmcSampleList<scalar> dsmcSpeciesEelec;
+        dsmcSampleList<scalar> dsmcNElecLvl;
+        dsmcSampleList<scalar> nGrndElecLvl;
+        dsmcSampleList<scalar> n1stElecLvl;
+        dsmcSampleList<scalar> dsmcMuu;
+        dsmcSampleList<scalar> dsmcMuv;
+        dsmcSampleList<scalar> dsmcMuw;
+        dsmcSampleList<scalar> dsmcMvv;
+        dsmcSampleList<scalar> dsmcMvw;
+        dsmcSampleList<scalar> dsmcMww;
+        dsmcSampleList<scalar> dsmcMcc;
+        dsmcSampleList<scalar> dsmcMccu;
+        dsmcSampleList<scalar> dsmcMccv;
+        dsmcSampleList<scalar> dsmcMccw;
+        dsmcSampleList<scalar> dsmcEu;
+        dsmcSampleList<scalar> dsmcEv;
+        dsmcSampleList<scalar> dsmcEw;
+        dsmcSampleList<scalar> dsmcECum;
+        dsmcSampleList<scalar> dsmcNClassI;
+        dsmcSampleList<scalar> dsmcNClassII;
+        dsmcSampleList<scalar> dsmcNClassIII;
+        dsmcSampleList2<scalar> dsmcSpeciesEvibMod;
+        dsmcSampleArray<scalar> totalDsmcN;
+        dsmcSampleArray<scalar> totalDsmcM;
+        dsmcSampleArray<scalar> totalDsmcLinearKE;
+        dsmcSampleArray<vector> totalDsmcMomentum;
+        dsmcSampleArray<scalar> totalDsmcErot;
+        dsmcSampleArray<scalar> totalDsmcZetaRot;
         // H5: cells this build will write (ascending).  The sparse clear
         // covers the union of the previous build's written set and this
         // one: a cell that became empty must be cleared too, otherwise its
@@ -750,6 +1085,23 @@ namespace
         DynamicList<label> lastWrittenCells;
         DynamicList<label> currentActiveCells;
         bool fullZeroPending;
+
+        // memory_opt.md 22.12: lazy (mmap zero page) storage, full clear by
+        // zeroAll() instead of per-cell loops, owner version of the last
+        // build, optional validation
+        bool lazy;
+        bool fullZeroNow;
+        label lastOwnerVersion;
+        bool validate;
+        long long validateBuilds;
+        long long validateViolations;
+
+        // memory_opt.md 27.5: number of live dsmcVolFields instances (the
+        // cache is shared between instances; with exactly one the instance
+        // samples directly into its own accumulators) and the switch that
+        // forces the cache path (dsmcVolFieldsForceSharedSampleCache)
+        label nInstances;
+        bool forceShared;
 
         dsmcVolSharedSampleCache()
         :
@@ -765,7 +1117,15 @@ namespace
             touchedCells(),
             lastWrittenCells(),
             currentActiveCells(),
-            fullZeroPending(false)
+            fullZeroPending(false),
+            lazy(false),
+            fullZeroNow(false),
+            lastOwnerVersion(-1),
+            validate(false),
+            validateBuilds(0),
+            validateViolations(0),
+            nInstances(0),
+            forceShared(false)
         {}
 
         bool validFor
@@ -820,10 +1180,10 @@ namespace
 
         // Capacity-retained initialisation: the arrays persist across steps
         // and are cleared by resetFields() (sparse over touchedCells) before
-        // each accumulate pass.  Fresh allocations are zeroed by setSize;
-        // the previous full-operator= zeroing pass per step is removed
-        // (worklog dlb_further_opt.md §8.4, cache allocate 25.7 s/200 steps).
-        void initScalarFields(List<scalarField>& fields)
+        // each accumulate pass.  Heap mode: fresh allocations are zeroed by
+        // setSize.  Lazy mode (22.12): fresh mmap pages are zero and nothing
+        // is written here.
+        void initScalarFields(dsmcSampleList<scalar>& fields)
         {
             if (fields.size() != nTypes)
             {
@@ -831,14 +1191,14 @@ namespace
             }
             for (label typei = 0; typei < nTypes; ++typei)
             {
-                if (fields[typei].size() != nCells)
+                if (fields[typei].size() != nCells || fields[typei].isLazy() != lazy)
                 {
-                    fields[typei].setSize(nCells, 0.0);
+                    fields[typei].resize(nCells, lazy);
                 }
             }
         }
 
-        void initVectorFields(List<vectorField>& fields)
+        void initVectorFields(dsmcSampleList<vector>& fields)
         {
             if (fields.size() != nTypes)
             {
@@ -846,10 +1206,19 @@ namespace
             }
             for (label typei = 0; typei < nTypes; ++typei)
             {
-                if (fields[typei].size() != nCells)
+                if (fields[typei].size() != nCells || fields[typei].isLazy() != lazy)
                 {
-                    fields[typei].setSize(nCells, vector::zero);
+                    fields[typei].resize(nCells, lazy);
                 }
+            }
+        }
+
+        template<class Type>
+        void initTotal(dsmcSampleArray<Type>& a)
+        {
+            if (a.size() != nCells || a.isLazy() != lazy)
+            {
+                a.resize(nCells, lazy);
             }
         }
 
@@ -863,12 +1232,12 @@ namespace
             initScalarFields(dsmcZetaRot);
             // Totals persist as well; resetFields() zeroes them sparsely via
             // touchedCells before each accumulate pass.
-            if (totalDsmcN.size() != nCells) totalDsmcN.setSize(nCells, 0.0);
-            if (totalDsmcM.size() != nCells) totalDsmcM.setSize(nCells, 0.0);
-            if (totalDsmcLinearKE.size() != nCells) totalDsmcLinearKE.setSize(nCells, 0.0);
-            if (totalDsmcMomentum.size() != nCells) totalDsmcMomentum.setSize(nCells, vector::zero);
-            if (totalDsmcErot.size() != nCells) totalDsmcErot.setSize(nCells, 0.0);
-            if (totalDsmcZetaRot.size() != nCells) totalDsmcZetaRot.setSize(nCells, 0.0);
+            initTotal(totalDsmcN);
+            initTotal(totalDsmcM);
+            initTotal(totalDsmcLinearKE);
+            initTotal(totalDsmcMomentum);
+            initTotal(totalDsmcErot);
+            initTotal(totalDsmcZetaRot);
             if (supportsElectronic)
             {
                 initScalarFields(dsmcSpeciesEelec);
@@ -941,9 +1310,13 @@ namespace
                     dsmcSpeciesEvibMod[typei].setSize(nMods);
                     for (label mod = 0; mod < nMods; ++mod)
                     {
-                        if (dsmcSpeciesEvibMod[typei][mod].size() != nCells)
+                        if
+                        (
+                            dsmcSpeciesEvibMod[typei][mod].size() != nCells
+                         || dsmcSpeciesEvibMod[typei][mod].isLazy() != lazy
+                        )
                         {
-                            dsmcSpeciesEvibMod[typei][mod].setSize(nCells, 0.0);
+                            dsmcSpeciesEvibMod[typei][mod].resize(nCells, lazy);
                         }
                     }
                 }
@@ -954,27 +1327,195 @@ namespace
             }
         }
 
+        //- Apply a functor to every currently allocated array of the cache
+        template<class F>
+        void visitArrays(F& f)
+        {
+            for (label typei = 0; typei < dsmcN.size(); ++typei)
+            {
+                f(dsmcN[typei]);
+                f(dsmcM[typei]);
+                f(dsmcLinearKE[typei]);
+                f(dsmcMomentum[typei]);
+                f(dsmcErot[typei]);
+                f(dsmcZetaRot[typei]);
+            }
+            f(totalDsmcN);
+            f(totalDsmcM);
+            f(totalDsmcLinearKE);
+            f(totalDsmcMomentum);
+            f(totalDsmcErot);
+            f(totalDsmcZetaRot);
+            for (label typei = 0; typei < dsmcSpeciesEelec.size(); ++typei)
+            {
+                f(dsmcSpeciesEelec[typei]);
+                f(dsmcNElecLvl[typei]);
+                f(nGrndElecLvl[typei]);
+                f(n1stElecLvl[typei]);
+            }
+            for (label typei = 0; typei < dsmcMuu.size(); ++typei)
+            {
+                f(dsmcMuu[typei]);
+                f(dsmcMuv[typei]);
+                f(dsmcMuw[typei]);
+                f(dsmcMvv[typei]);
+                f(dsmcMvw[typei]);
+                f(dsmcMww[typei]);
+                f(dsmcMcc[typei]);
+                f(dsmcMccu[typei]);
+                f(dsmcMccv[typei]);
+                f(dsmcMccw[typei]);
+                f(dsmcEu[typei]);
+                f(dsmcEv[typei]);
+                f(dsmcEw[typei]);
+                f(dsmcECum[typei]);
+            }
+            for (label typei = 0; typei < dsmcNClassI.size(); ++typei)
+            {
+                f(dsmcNClassI[typei]);
+                f(dsmcNClassII[typei]);
+                f(dsmcNClassIII[typei]);
+            }
+            for (label typei = 0; typei < dsmcSpeciesEvibMod.size(); ++typei)
+            {
+                for (label mod = 0; mod < dsmcSpeciesEvibMod[typei].size(); ++mod)
+                {
+                    f(dsmcSpeciesEvibMod[typei][mod]);
+                }
+            }
+        }
+
+        struct ZeroVisitor
+        {
+            template<class Type>
+            void operator()(dsmcSampleArray<Type>& a) const
+            {
+                a.zeroAll();
+            }
+        };
+
+        //- Counts non-zero elements outside the written cell set
+        struct ScanVisitor
+        {
+            const std::vector<unsigned char>& mask;
+            long long bad;
+            long long nArrays;
+
+            explicit ScanVisitor(const std::vector<unsigned char>& m)
+            :
+                mask(m),
+                bad(0),
+                nArrays(0)
+            {}
+
+            template<class Type>
+            void operator()(dsmcSampleArray<Type>& a)
+            {
+                long long b = 0;
+                const label n = a.size();
+                #pragma omp parallel for reduction(+:b) schedule(static)
+                for (label c = 0; c < n; ++c)
+                {
+                    if (!mask[std::size_t(c)] && dsmcSampleNonZero(a[c]))
+                    {
+                        ++b;
+                    }
+                }
+                bad += b;
+                ++nArrays;
+            }
+        };
+
+        //- Every array of the cache all zero (heap: operator= 0; lazy: the
+        //  pages are released, no page is touched)
+        void zeroAllArrays()
+        {
+            ZeroVisitor z;
+            visitArrays(z);
+        }
+
+        //- mem22c E validation switch: outside the cells written by this
+        //  build every array must be zero (reads every page)
+        void validateNow()
+        {
+            std::vector<unsigned char> mask(std::size_t(nCells), 0);
+            forAll(currentActiveCells, i)
+            {
+                mask[std::size_t(currentActiveCells[i])] = 1;
+            }
+            ScanVisitor sv(mask);
+            visitArrays(sv);
+            ++validateBuilds;
+            validateViolations += sv.bad;
+            int rank = 0;
+            int mpiUp = 0;
+            MPI_Initialized(&mpiUp);
+            if (mpiUp)
+            {
+                MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+            }
+            if (sv.bad > 0)
+            {
+                std::fprintf
+                (
+                    stderr,
+                    "dsmcVolFieldsLazySampleCacheValidate: VIOLATION rank %d"
+                    " build %lld: %lld non-zero entries outside the written"
+                    " cells (%lld arrays scanned)\n",
+                    rank, validateBuilds, sv.bad, sv.nArrays
+                );
+                std::fflush(stderr);
+            }
+            if (validateBuilds <= 3 || validateBuilds % 20 == 0 || sv.bad > 0)
+            {
+                // stderr: per-rank Info does not reach the job stdout in
+                // replicated-mesh mode
+                std::fprintf
+                (
+                    stderr,
+                    "dsmcVolFieldsLazySampleCacheValidate: rank %d build %lld"
+                    " arrays %lld violations(this build) %lld"
+                    " violations(total) %lld lazy %s\n",
+                    rank, validateBuilds, sv.nArrays, sv.bad,
+                    validateViolations, lazy ? "on" : "off"
+                );
+                std::fflush(stderr);
+            }
+        }
+
         void resetFields()
         {
+            if (lazy && (fullZeroNow || !touchedCells.size()))
+            {
+                // Full clear without touching any page: the original code
+                // walks every cell of every array (first build, mesh size
+                // change, no active-set view, DLB owner change) or assigns
+                // 0.0 to whole arrays (empty touched set).
+                zeroAllArrays();
+                fullZeroNow = false;
+                touchedCells.clear();
+                return;
+            }
+
             forAll(dsmcN, typei)
             {
                 if (!touchedCells.size())
                 {
-                    dsmcN[typei] = 0.0;
-                    dsmcM[typei] = 0.0;
-                    dsmcLinearKE[typei] = 0.0;
-                    dsmcMomentum[typei] = vector::zero;
-                    dsmcErot[typei] = 0.0;
-                    dsmcZetaRot[typei] = 0.0;
+                    dsmcN[typei].zeroAll();
+                    dsmcM[typei].zeroAll();
+                    dsmcLinearKE[typei].zeroAll();
+                    dsmcMomentum[typei].zeroAll();
+                    dsmcErot[typei].zeroAll();
+                    dsmcZetaRot[typei].zeroAll();
 
                     if (typei == 0)
                     {
-                        totalDsmcN = 0.0;
-                        totalDsmcM = 0.0;
-                        totalDsmcLinearKE = 0.0;
-                        totalDsmcMomentum = vector::zero;
-                        totalDsmcErot = 0.0;
-                        totalDsmcZetaRot = 0.0;
+                        totalDsmcN.zeroAll();
+                        totalDsmcM.zeroAll();
+                        totalDsmcLinearKE.zeroAll();
+                        totalDsmcMomentum.zeroAll();
+                        totalDsmcErot.zeroAll();
+                        totalDsmcZetaRot.zeroAll();
                     }
                 }
                 else
@@ -1005,10 +1546,10 @@ namespace
                 {
                     if (!touchedCells.size())
                     {
-                        dsmcSpeciesEelec[typei] = 0.0;
-                        dsmcNElecLvl[typei] = 0.0;
-                        nGrndElecLvl[typei] = 0.0;
-                        n1stElecLvl[typei] = 0.0;
+                        dsmcSpeciesEelec[typei].zeroAll();
+                        dsmcNElecLvl[typei].zeroAll();
+                        nGrndElecLvl[typei].zeroAll();
+                        n1stElecLvl[typei].zeroAll();
                     }
                     else
                     {
@@ -1027,20 +1568,20 @@ namespace
                 {
                     if (!touchedCells.size())
                     {
-                        dsmcMuu[typei] = 0.0;
-                        dsmcMuv[typei] = 0.0;
-                        dsmcMuw[typei] = 0.0;
-                        dsmcMvv[typei] = 0.0;
-                        dsmcMvw[typei] = 0.0;
-                        dsmcMww[typei] = 0.0;
-                        dsmcMcc[typei] = 0.0;
-                        dsmcMccu[typei] = 0.0;
-                        dsmcMccv[typei] = 0.0;
-                        dsmcMccw[typei] = 0.0;
-                        dsmcEu[typei] = 0.0;
-                        dsmcEv[typei] = 0.0;
-                        dsmcEw[typei] = 0.0;
-                        dsmcECum[typei] = 0.0;
+                        dsmcMuu[typei].zeroAll();
+                        dsmcMuv[typei].zeroAll();
+                        dsmcMuw[typei].zeroAll();
+                        dsmcMvv[typei].zeroAll();
+                        dsmcMvw[typei].zeroAll();
+                        dsmcMww[typei].zeroAll();
+                        dsmcMcc[typei].zeroAll();
+                        dsmcMccu[typei].zeroAll();
+                        dsmcMccv[typei].zeroAll();
+                        dsmcMccw[typei].zeroAll();
+                        dsmcEu[typei].zeroAll();
+                        dsmcEv[typei].zeroAll();
+                        dsmcEw[typei].zeroAll();
+                        dsmcECum[typei].zeroAll();
                     }
                     else
                     {
@@ -1069,9 +1610,9 @@ namespace
                 {
                     if (!touchedCells.size())
                     {
-                        dsmcNClassI[typei] = 0.0;
-                        dsmcNClassII[typei] = 0.0;
-                        dsmcNClassIII[typei] = 0.0;
+                        dsmcNClassI[typei].zeroAll();
+                        dsmcNClassII[typei].zeroAll();
+                        dsmcNClassIII[typei].zeroAll();
                     }
                     else
                     {
@@ -1091,7 +1632,7 @@ namespace
                     {
                         if (!touchedCells.size())
                         {
-                            dsmcSpeciesEvibMod[typei][mod] = 0.0;
+                            dsmcSpeciesEvibMod[typei][mod].zeroAll();
                         }
                         else
                         {
@@ -1120,9 +1661,25 @@ namespace
             const bool needClassification,
             const bool needHeatFluxShearStress,
             BuildProfile* buildProfile = nullptr,
-            const bool doDetailProfile = false
+            const bool doDetailProfile = false,
+            // memory_opt.md 27.5: non-null = direct sampling path.  No cache
+            // array is allocated, cleared, written or read; every finished
+            // cell is handed to the sink (OpenMP cell loops only: the
+            // caller guarantees cloud.openmpEnabled())
+            const dsmcVolDirectSink* directSink = nullptr
         )
         {
+            const bool direct = (directSink != nullptr);
+
+            if (direct)
+            {
+                // allocateFields() sets the sizes the accumulation below
+                // uses (nCells, nTypes) in the cache path; it is not run
+                // in the direct path
+                nCells = cloud.mesh().nCells();
+                nTypes = cloud.constProps().size();
+            }
+
             const bool doProfile = (buildProfile != nullptr);
             const bool doDetailedProfile = doProfile && doDetailProfile;
             const bool useFlatOccupancy =
@@ -1147,6 +1704,11 @@ namespace
                     return std::chrono::duration<scalar>(end - start).count();
                 };
 
+            // memory_opt.md 27.5: everything up to timeValue below is the
+            // bookkeeping of the shared cache (validity, allocation, sparse
+            // clear sets, reset); the direct path has none of it
+            if (!direct)
+            {
             if
             (
                 validFor
@@ -1224,13 +1786,38 @@ namespace
                 }
             }
 
+            // memory_opt.md 22.12: DLB owner change -> drop every page once
+            // (lazy storage only; the sparse set below would zero the old
+            // cells but leave their pages resident)
+            {
+                const label ownerVersion =
+                    cloud.replicatedMeshActive()
+                  ? cloud.replicatedMesh().rebalanceCount()
+                  + cloud.replicatedMesh().autoRebalanceCount()
+                  : label(0);
+                if (lazy && lastOwnerVersion >= 0 && ownerVersion != lastOwnerVersion)
+                {
+                    fullZeroNow = true;
+                }
+                lastOwnerVersion = ownerVersion;
+            }
+
             if (fullZeroPending || !activeCellsPtr)
             {
                 // Mesh-size change or no active-set view: clear everything.
                 touchedCells.clear();
-                for (label celli = 0; celli < nCells; ++celli)
+                if (lazy)
                 {
-                    touchedCells.append(celli);
+                    // zeroAll() instead of a loop over all nCells that would
+                    // write (and so make resident) every page
+                    fullZeroNow = true;
+                }
+                else
+                {
+                    for (label celli = 0; celli < nCells; ++celli)
+                    {
+                        touchedCells.append(celli);
+                    }
                 }
                 fullZeroPending = false;
             }
@@ -1292,6 +1879,7 @@ namespace
             }
 
             timeValue = currentTime;
+            }   // !direct
 
 	            scalarField typeMass(nTypes, 0.0);
 	            scalarField typeZetaRot(nTypes, 0.0);
@@ -1391,7 +1979,7 @@ namespace
                 scalar Evibp = 0.0;
 	                if (needVibrational && typeNVibModes[typeId])
 	                {
-	                    const labelList& vibLevels = p.vibLevel();
+	                    const auto vibLevels = p.vibLevel();
 	                    const scalarField& vibEnergyQuantum =
                         typeVibEnergyQuantum[typeId];
                     scalarField& localEvibMods = localSpeciesEvibMod[typeId];
@@ -1506,7 +2094,8 @@ namespace
                     scalarField& localDsmcNClassII,
                     scalarField& localDsmcNClassIII,
                     List<scalarField>& localSpeciesEvibMod,
-                    DynamicList<label>& activeTypes
+                    DynamicList<label>& activeTypes,
+                    dsmcVolCellColumn* col
                 )
             {
                 forAll(activeTypes, activeI)
@@ -1519,68 +2108,127 @@ namespace
                     const scalar localErot = localDsmcErot[typeId];
                     const scalar localZetaRot = localN*typeZetaRot[typeId];
 
-                    dsmcN[typeId][celli] = localN;
-                    dsmcM[typeId][celli] = localM;
-                    dsmcLinearKE[typeId][celli] = localLinearKE;
-                    dsmcMomentum[typeId][celli] = localMomentum;
-                    dsmcErot[typeId][celli] = localErot;
-                    dsmcZetaRot[typeId][celli] = localZetaRot;
-
-                    totalDsmcN[celli] += localN;
-                    totalDsmcM[celli] += localM;
-                    totalDsmcLinearKE[celli] += localLinearKE;
-                    totalDsmcMomentum[celli] += localMomentum;
-                    totalDsmcErot[celli] += localErot;
-                    totalDsmcZetaRot[celli] += localZetaRot;
-
-                    if (needElectronic)
+                    if (col)
                     {
-                        dsmcSpeciesEelec[typeId][celli] =
-                            localSpeciesEelec[typeId];
-                        dsmcNElecLvl[typeId][celli] = localNElecLvl[typeId];
-                        nGrndElecLvl[typeId][celli] =
-                            localNGrndElecLvl[typeId];
-                        n1stElecLvl[typeId][celli] =
-                            localN1stElecLvl[typeId];
-                    }
+                        // memory_opt.md 27.5: same values and the same
+                        // order of the total sums as the cache writes
+                        // below, into the thread's one-cell column
+                        col->dsmcN[typeId] = localN;
+                        col->dsmcM[typeId] = localM;
+                        col->dsmcLinearKE[typeId] = localLinearKE;
+                        col->dsmcMomentum[typeId] = localMomentum;
+                        col->dsmcErot[typeId] = localErot;
+                        col->dsmcZetaRot[typeId] = localZetaRot;
 
-                    if (needHeatFluxShearStress)
-                    {
-                        dsmcMuu[typeId][celli] = localDsmcMuu[typeId];
-                        dsmcMuv[typeId][celli] = localDsmcMuv[typeId];
-                        dsmcMuw[typeId][celli] = localDsmcMuw[typeId];
-                        dsmcMvv[typeId][celli] = localDsmcMvv[typeId];
-                        dsmcMvw[typeId][celli] = localDsmcMvw[typeId];
-                        dsmcMww[typeId][celli] = localDsmcMww[typeId];
-                        dsmcMcc[typeId][celli] = localDsmcMcc[typeId];
-                        dsmcMccu[typeId][celli] = localDsmcMccu[typeId];
-                        dsmcMccv[typeId][celli] = localDsmcMccv[typeId];
-                        dsmcMccw[typeId][celli] = localDsmcMccw[typeId];
-                        dsmcEu[typeId][celli] = localDsmcEu[typeId];
-                        dsmcEv[typeId][celli] = localDsmcEv[typeId];
-                        dsmcEw[typeId][celli] = localDsmcEw[typeId];
-                        dsmcECum[typeId][celli] = localDsmcECum[typeId];
-                    }
+                        col->totalDsmcN += localN;
+                        col->totalDsmcM += localM;
+                        col->totalDsmcLinearKE += localLinearKE;
+                        col->totalDsmcMomentum += localMomentum;
+                        col->totalDsmcErot += localErot;
+                        col->totalDsmcZetaRot += localZetaRot;
 
-                    if (needClassification)
-                    {
-                        dsmcNClassI[typeId][celli] =
-                            localDsmcNClassI[typeId];
-                        dsmcNClassII[typeId][celli] =
-                            localDsmcNClassII[typeId];
-                        dsmcNClassIII[typeId][celli] =
-                            localDsmcNClassIII[typeId];
-                    }
-
-                    if (needVibrational)
-                    {
-                        scalarField& localEvibMods =
-                            localSpeciesEvibMod[typeId];
-                        forAll(localEvibMods, mod)
+                        if (needHeatFluxShearStress)
                         {
-                            dsmcSpeciesEvibMod[typeId][mod][celli] =
-                                localEvibMods[mod];
-                            localEvibMods[mod] = 0.0;
+                            col->dsmcMuu[typeId] = localDsmcMuu[typeId];
+                            col->dsmcMuv[typeId] = localDsmcMuv[typeId];
+                            col->dsmcMuw[typeId] = localDsmcMuw[typeId];
+                            col->dsmcMvv[typeId] = localDsmcMvv[typeId];
+                            col->dsmcMvw[typeId] = localDsmcMvw[typeId];
+                            col->dsmcMww[typeId] = localDsmcMww[typeId];
+                            col->dsmcMcc[typeId] = localDsmcMcc[typeId];
+                            col->dsmcMccu[typeId] = localDsmcMccu[typeId];
+                            col->dsmcMccv[typeId] = localDsmcMccv[typeId];
+                            col->dsmcMccw[typeId] = localDsmcMccw[typeId];
+                            col->dsmcEu[typeId] = localDsmcEu[typeId];
+                            col->dsmcEv[typeId] = localDsmcEv[typeId];
+                            col->dsmcEw[typeId] = localDsmcEw[typeId];
+                            col->dsmcECum[typeId] = localDsmcECum[typeId];
+                        }
+
+                        if (needClassification)
+                        {
+                            col->dsmcNClassI[typeId] = localDsmcNClassI[typeId];
+                            col->dsmcNClassII[typeId] = localDsmcNClassII[typeId];
+                            col->dsmcNClassIII[typeId] = localDsmcNClassIII[typeId];
+                        }
+
+                        if (needVibrational)
+                        {
+                            scalarField& localEvibMods =
+                                localSpeciesEvibMod[typeId];
+                            forAll(localEvibMods, mod)
+                            {
+                                col->dsmcSpeciesEvibMod[typeId][mod] =
+                                    localEvibMods[mod];
+                                localEvibMods[mod] = 0.0;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        dsmcN[typeId][celli] = localN;
+                        dsmcM[typeId][celli] = localM;
+                        dsmcLinearKE[typeId][celli] = localLinearKE;
+                        dsmcMomentum[typeId][celli] = localMomentum;
+                        dsmcErot[typeId][celli] = localErot;
+                        dsmcZetaRot[typeId][celli] = localZetaRot;
+
+                        totalDsmcN[celli] += localN;
+                        totalDsmcM[celli] += localM;
+                        totalDsmcLinearKE[celli] += localLinearKE;
+                        totalDsmcMomentum[celli] += localMomentum;
+                        totalDsmcErot[celli] += localErot;
+                        totalDsmcZetaRot[celli] += localZetaRot;
+
+                        if (needElectronic)
+                        {
+                            dsmcSpeciesEelec[typeId][celli] =
+                                localSpeciesEelec[typeId];
+                            dsmcNElecLvl[typeId][celli] = localNElecLvl[typeId];
+                            nGrndElecLvl[typeId][celli] =
+                                localNGrndElecLvl[typeId];
+                            n1stElecLvl[typeId][celli] =
+                                localN1stElecLvl[typeId];
+                        }
+
+                        if (needHeatFluxShearStress)
+                        {
+                            dsmcMuu[typeId][celli] = localDsmcMuu[typeId];
+                            dsmcMuv[typeId][celli] = localDsmcMuv[typeId];
+                            dsmcMuw[typeId][celli] = localDsmcMuw[typeId];
+                            dsmcMvv[typeId][celli] = localDsmcMvv[typeId];
+                            dsmcMvw[typeId][celli] = localDsmcMvw[typeId];
+                            dsmcMww[typeId][celli] = localDsmcMww[typeId];
+                            dsmcMcc[typeId][celli] = localDsmcMcc[typeId];
+                            dsmcMccu[typeId][celli] = localDsmcMccu[typeId];
+                            dsmcMccv[typeId][celli] = localDsmcMccv[typeId];
+                            dsmcMccw[typeId][celli] = localDsmcMccw[typeId];
+                            dsmcEu[typeId][celli] = localDsmcEu[typeId];
+                            dsmcEv[typeId][celli] = localDsmcEv[typeId];
+                            dsmcEw[typeId][celli] = localDsmcEw[typeId];
+                            dsmcECum[typeId][celli] = localDsmcECum[typeId];
+                        }
+
+                        if (needClassification)
+                        {
+                            dsmcNClassI[typeId][celli] =
+                                localDsmcNClassI[typeId];
+                            dsmcNClassII[typeId][celli] =
+                                localDsmcNClassII[typeId];
+                            dsmcNClassIII[typeId][celli] =
+                                localDsmcNClassIII[typeId];
+                        }
+
+                        if (needVibrational)
+                        {
+                            scalarField& localEvibMods =
+                                localSpeciesEvibMod[typeId];
+                            forAll(localEvibMods, mod)
+                            {
+                                dsmcSpeciesEvibMod[typeId][mod][celli] =
+                                    localEvibMods[mod];
+                                localEvibMods[mod] = 0.0;
+                            }
                         }
                     }
 
@@ -1625,6 +2273,25 @@ namespace
                     }
                 }
 
+                if (col && activeTypes.size())
+                {
+                    // memory_opt.md 27.5: the cell is complete: consume it,
+                    // then leave the column all zero again
+                    (*directSink)(celli, *col);
+
+                    forAll(activeTypes, activeI)
+                    {
+                        col->clearType
+                        (
+                            activeTypes[activeI],
+                            needVibrational,
+                            needHeatFluxShearStress,
+                            needClassification
+                        );
+                    }
+                    col->clearTotals();
+                }
+
                 activeTypes.clear();
             };
 
@@ -1650,6 +2317,20 @@ namespace
 	                        label nActiveTypes = 0;
 	                        label localDetailSampleCells = 0;
                         label localDetailSampleParcels = 0;
+
+                        // memory_opt.md 27.5: one-cell column (direct path only)
+                        dsmcVolCellColumn column;
+                        if (direct)
+                        {
+                            column.init
+                            (
+                                nTypes,
+                                typeNVibModes,
+                                needVibrational,
+                                needHeatFluxShearStress,
+                                needClassification
+                            );
+                        }
 
                         for (label typei = 0; typei < nTypes; ++typei)
                         {
@@ -1728,7 +2409,7 @@ namespace
 
 	                                if (typeNVibModes[typeId])
 	                                {
-	                                    const labelList& vibLevels = p.vibLevel();
+	                                    const auto vibLevels = p.vibLevel();
 	                                    const scalarField& vibEnergyQuantum =
 	                                        typeVibEnergyQuantum[typeId];
 	                                    scalarField& localEvibMods =
@@ -1765,37 +2446,93 @@ namespace
 		                                const scalar localZetaRot =
 		                                    localN*typeZetaRot[typeId];
 
-	                                dsmcN[typeId][celli] = localN;
-	                                dsmcM[typeId][celli] = localM;
-	                                dsmcLinearKE[typeId][celli] =
-	                                    localLinearKE;
-	                                dsmcMomentum[typeId][celli] =
-	                                    localMomentum;
-	                                dsmcErot[typeId][celli] = localErot;
-	                                dsmcZetaRot[typeId][celli] =
-	                                    localZetaRot;
+	                                if (direct)
+	                                {
+	                                    // memory_opt.md 27.5: one-cell column
+	                                    // instead of the cache (same values,
+	                                    // same order of the total sums)
+	                                    column.dsmcN[typeId] = localN;
+	                                    column.dsmcM[typeId] = localM;
+	                                    column.dsmcLinearKE[typeId] =
+	                                        localLinearKE;
+	                                    column.dsmcMomentum[typeId] =
+	                                        localMomentum;
+	                                    column.dsmcErot[typeId] = localErot;
+	                                    column.dsmcZetaRot[typeId] =
+	                                        localZetaRot;
 
-	                                totalDsmcN[celli] += localN;
-	                                totalDsmcM[celli] += localM;
-	                                totalDsmcLinearKE[celli] += localLinearKE;
-	                                totalDsmcMomentum[celli] += localMomentum;
-	                                totalDsmcErot[celli] += localErot;
-	                                totalDsmcZetaRot[celli] += localZetaRot;
+	                                    column.totalDsmcN += localN;
+	                                    column.totalDsmcM += localM;
+	                                    column.totalDsmcLinearKE +=
+	                                        localLinearKE;
+	                                    column.totalDsmcMomentum +=
+	                                        localMomentum;
+	                                    column.totalDsmcErot += localErot;
+	                                    column.totalDsmcZetaRot += localZetaRot;
 
-                                scalarField& localEvibMods =
-                                    localSpeciesEvibMod[typeId];
-                                forAll(localEvibMods, mod)
-                                {
-                                    dsmcSpeciesEvibMod[typeId][mod][celli] =
-                                        localEvibMods[mod];
-                                    localEvibMods[mod] = 0.0;
-                                }
+	                                    scalarField& localEvibModsD =
+	                                        localSpeciesEvibMod[typeId];
+	                                    forAll(localEvibModsD, mod)
+	                                    {
+	                                        column.dsmcSpeciesEvibMod[typeId][mod] =
+	                                            localEvibModsD[mod];
+	                                        localEvibModsD[mod] = 0.0;
+	                                    }
+	                                }
+	                                else
+	                                {
+	                                    dsmcN[typeId][celli] = localN;
+	                                    dsmcM[typeId][celli] = localM;
+	                                    dsmcLinearKE[typeId][celli] =
+	                                        localLinearKE;
+	                                    dsmcMomentum[typeId][celli] =
+	                                        localMomentum;
+	                                    dsmcErot[typeId][celli] = localErot;
+	                                    dsmcZetaRot[typeId][celli] =
+	                                        localZetaRot;
+
+	                                    totalDsmcN[celli] += localN;
+	                                    totalDsmcM[celli] += localM;
+	                                    totalDsmcLinearKE[celli] += localLinearKE;
+	                                    totalDsmcMomentum[celli] += localMomentum;
+	                                    totalDsmcErot[celli] += localErot;
+	                                    totalDsmcZetaRot[celli] += localZetaRot;
+
+	                                    scalarField& localEvibMods =
+	                                        localSpeciesEvibMod[typeId];
+	                                    forAll(localEvibMods, mod)
+	                                    {
+	                                        dsmcSpeciesEvibMod[typeId][mod][celli] =
+	                                            localEvibMods[mod];
+	                                        localEvibMods[mod] = 0.0;
+	                                    }
+	                                }
 
 	                                localDsmcN[typeId] = 0.0;
 	                                localUSqr[typeId] = 0.0;
 	                                localU[typeId] = vector::zero;
 	                                localDsmcErot[typeId] = 0.0;
                             }
+
+	                            if (direct && nActiveTypes)
+	                            {
+	                                // memory_opt.md 27.5: the cell is
+	                                // complete: consume it, leave the column
+	                                // all zero again
+	                                (*directSink)(celli, column);
+
+	                                for (label activeI = 0; activeI < nActiveTypes; ++activeI)
+	                                {
+	                                    column.clearType
+	                                    (
+	                                        activeTypes[activeI],
+	                                        needVibrational,
+	                                        needHeatFluxShearStress,
+	                                        needClassification
+	                                    );
+	                                }
+	                                column.clearTotals();
+	                            }
 
 	                            nActiveTypes = 0;
 	                        }
@@ -1844,6 +2581,20 @@ namespace
                     DynamicList<label> activeTypes;
                     label localDetailSampleCells = 0;
                     label localDetailSampleParcels = 0;
+
+                    // memory_opt.md 27.5: one-cell column (direct path only)
+                    dsmcVolCellColumn column;
+                    if (direct)
+                    {
+                        column.init
+                        (
+                            nTypes,
+                            typeNVibModes,
+                            needVibrational,
+                            needHeatFluxShearStress,
+                            needClassification
+                        );
+                    }
 
                     if (needElectronic)
                     {
@@ -2002,7 +2753,8 @@ namespace
                             localDsmcNClassII,
                             localDsmcNClassIII,
                             localSpeciesEvibMod,
-                            activeTypes
+                            activeTypes,
+                            direct ? &column : nullptr
                         );
                     }
 
@@ -2043,7 +2795,7 @@ namespace
                     scalar Evibp = 0.0;
 	                    if (needVibrational && typeNVibModes[typeId])
 	                    {
-	                        const labelList& vibLevels = p.vibLevel();
+	                        const auto vibLevels = p.vibLevel();
 	                        const scalarField& vibEnergyQuantum =
                             typeVibEnergyQuantum[typeId];
                         forAll(vibEnergyQuantum, mod)
@@ -2175,7 +2927,9 @@ namespace
                 }
 
                 bool fire = false;
-                if (probeOn)
+                // memory_opt.md 27.5: the probe cross-checks the shared
+                // cache arrays, which the direct path does not have
+                if (probeOn && !direct)
                 {
                     forAll(probeSteps, si)
                     {
@@ -2215,7 +2969,7 @@ namespace
                         z.typeId = 0; z.cell = 0;
                         z.U[0] = z.U[1] = z.U[2] = 0;
                         z.ERot = 0; z.nVib = 0;
-                        z.vib[0] = z.vib[1] = z.vib[2] = z.vib[3] = 0;
+                        
                         for (label i = 0; i < capPerThread; ++i)
                         {
                             exBufs[t][i] = z;
@@ -2269,7 +3023,7 @@ namespace
                             uint64_t xLoc = 0;
                             scalar lN = 0.0, lM = 0.0, lKE = 0.0, lZr = 0.0;
                             vector lMom = vector::zero;
-                            List<label> lEvib(4, 0);
+                            List<label> lEvib(nTypes ? max(typeNVibModes) : 0, 0);
                             List<label> repCount(nTypes, 0);
                             DynamicList<ExtractRecB>* bufPtr = nullptr;
                             #ifdef _OPENMP
@@ -2332,13 +3086,13 @@ namespace
                                          && needVibrational
                                         )
                                         {
-                                            const labelList& vl =
+                                            const auto vl =
                                                 p.vibLevel();
                                             const scalarField& vq =
                                                 typeVibEnergyQuantum[typeId];
                                             forAll(vq, mod)
                                             {
-                                                if (mod < 4)
+                                                if (mod < vl.size())
                                                 {
                                                     lEvib[mod] +=
                                                         label
@@ -2390,13 +3144,7 @@ namespace
                                         rec.U[2] = p.U().z();
                                         rec.ERot = p.ERot();
                                         rec.nVib = p.vibLevel().size();
-                                        for (int m = 0; m < 4; ++m)
-                                        {
-                                            rec.vib[m] =
-                                                (m < rec.nVib
-                                              ? p.vibLevel()[m]
-                                              : 0);
-                                        }
+                                        rec.vib = p.decodedVibLevels();
                                         if
                                         (
                                             bufPtr->size() <= label(pAcc)
@@ -2614,7 +3362,15 @@ namespace
                 }
             }
 
-            built = true;
+            if (!direct)
+            {
+                if (validate)
+                {
+                    validateNow();
+                }
+
+                built = true;
+            }
         }
     };
 
@@ -2814,37 +3570,10 @@ dsmcVolFields::dsmcVolFields
     typeIdToSpeciesIndex_(),
     Cp_(),
     Ch_(),
-    dsmcNCum_(mesh_.nCells(), 0.0),
-    nCum_(mesh_.nCells(), 0.0),
-    dsmcNElecLvlCum_(mesh_.nCells(), 0.0),
-    dsmcMCum_(mesh_.nCells(), 0.0),
-    mCum_(mesh_.nCells(), 0.0),
-    dsmcLinearKECum_(mesh_.nCells(), 0.0),
-    linearKECum_(mesh_.nCells(), 0.0),
-    dsmcErotCum_(mesh_.nCells(), 0.0),
-    dsmcZetaRotCum_(mesh_.nCells(), 0.0),
-    dsmcMuuCum_(mesh_.nCells(), 0.0),
-    dsmcMuvCum_(mesh_.nCells(), 0.0),
-    dsmcMuwCum_(mesh_.nCells(), 0.0),
-    dsmcMvvCum_(mesh_.nCells(), 0.0),
-    dsmcMvwCum_(mesh_.nCells(), 0.0),
-    dsmcMwwCum_(mesh_.nCells(), 0.0),
-    dsmcMccCum_(mesh_.nCells(), 0.0),
-    dsmcMccuCum_(mesh_.nCells(), 0.0),
-    dsmcMccvCum_(mesh_.nCells(), 0.0),
-    dsmcMccwCum_(mesh_.nCells(), 0.0),
-    dsmcEuCum_(mesh_.nCells(), 0.0),
-    dsmcEvCum_(mesh_.nCells(), 0.0),
-    dsmcEwCum_(mesh_.nCells(), 0.0),
-    dsmcECum_(mesh_.nCells(), 0.0),
-    zetaVib_(mesh_.nCells(), 0.0),
-    dsmcNClassICum_(mesh_.nCells(), 0.0),
-    dsmcNClassIICum_(mesh_.nCells(), 0.0),
-    dsmcNClassIIICum_(mesh_.nCells(), 0.0),
-    collisionSeparation_(mesh_.nCells(), 0.0),
-    dsmcNCollsCum_(mesh_.nCells(), 0.0),
-    dsmcMomentumCum_(mesh.nCells(), vector::zero),
-    momentumCum_(mesh.nCells(), vector::zero),
+    // mem24 S1: the 31 per-cell cumulative arrays (dsmcNCum_ .. momentumCum_)
+    // are default-constructed empty here; allocateCumArrays() creates them in
+    // createField() once the replicated-mesh ownership is known (or at the
+    // first sampling call when it is not known yet).
     boundaryCells_(),
     sampledBoundaryPatches_(),
     dsmcSpeciesEvibModCum_(),
@@ -2881,6 +3610,8 @@ dsmcVolFields::dsmcVolFields
     openmpFieldSampling_(true),
     openmpFieldSamplingSchedule_("guided"),
     averagingAcrossManyRuns_(false),
+    pruneUnusedCumArrays_(mesh_.time().controlDict().lookupOrDefault<bool>
+        ("dsmcVolFieldsPruneUnusedCumArrays", true)),
     measureClassifications_(false),
     measureMeanFreePath_(false),
     measureErrors_(false),
@@ -2942,9 +3673,54 @@ dsmcVolFields::dsmcVolFields
     ownedStorageActive_(false),
     ownedStorageOwnerVersion_(-1),
     toOwnedCell_(),
-    pendingResumeReadIn_(false)
+    sharedIndex_(nullptr),
+    pendingResumeReadIn_(false),
+    cumStorageAllocated_(false),
+    cellWindowEnabled_(true),
+    migrateAccumulatorsEnabled_(true),
+    cellWindowStart_(),
+    ownedCellsLayout_(),
+    resumeCellSteps_(),
+    windowDiag_(false),
+    diagShadow_(),
+    diagBase_(),
+    diagBefore_(),
+    diagStepSampled_(),
+    diagDropped_(0.0),
+    resumeInstanceValue_(0.0),
+    resumeStartInstance_(),
+    resumeUsedInstance_(),
+    lazyOutputFields_(false),
+    tovResident_(false)
 {
+    // memory_opt.md 27.5: live instances of this class (all of a run are
+    // constructed together by dsmcFieldProperties before the first sample)
+    ++sharedSampleCache_.nInstances;
+
+    dsmcMemProfile::mark("dsmcVolFields ctor: member init list done (per-cell cumulative arrays NOT allocated yet)");
+
     const dictionary& controlDict = mesh_.time().controlDict();
+
+    // outfields (memory_opt.md 27.4): default = output fields built only at
+    // output steps; dsmcVolFieldsResidentOutputFields true restores the
+    // pre-27.4 behaviour (all built in createField(), resident)
+    lazyOutputFields_ =
+        !controlDict.lookupOrDefault<bool>
+         (
+             "dsmcVolFieldsResidentOutputFields",
+             false
+         )
+     && !functionsNeedResidentFields(mesh_.time());
+    // cellwindow (memory_opt.md 27.10): per-cell averaging windows of the
+    // owned accumulators (default); false restores the whole-window restart
+    // at every owner change
+    cellWindowEnabled_ =
+        controlDict.lookupOrDefault<bool>("dsmcVolFieldsCellWindow", true);
+    migrateAccumulatorsEnabled_ =
+        controlDict.lookupOrDefault<bool>("dsmcVolFieldsMigrateAccumulators", true);
+    windowDiag_ =
+        controlDict.lookupOrDefault<bool>("dsmcVolFieldsWindowDiag", false);
+
     const bool globalProfileSummary =
         controlDict.lookupOrDefault<bool>("profileSummary", true);
     const bool globalProfileDetail =
@@ -2968,27 +3744,2506 @@ dsmcVolFields::dsmcVolFields
 // * * * * * * * * * * * * * * * * Destructor  * * * * * * * * * * * * * * * //
 
 dsmcVolFields::~dsmcVolFields()
-{}
+{
+    --sharedSampleCache_.nInstances;
+}
 
 
 // * * * * * * * * * * * * * * * Member Functions  * * * * * * * * * * * * * //
 
-// M4: copy the owned entries (positions 0..nOwned-1 in the current storage)
-// into a full-mesh field at the global cell positions.  Used when the
-// resume-sampling file must keep its full-mesh layout in owned mode.
-template<class Type>
-static void scatterOwnedToFull
+// ===========================================================================
+// avgfix: averagingAcrossManyRuns resume state.
+//
+// Root file (every mode except owned mode): <time>/uniform/resumeSampling_<f>,
+// full-mesh layout, dictionary format, written by writeOut() below.
+//
+// Owned mode (replicatedMesh true + replicatedMeshWriteMode processor): each
+// rank writes its OWN file processor<rank>/<time>/uniform/resumeSampling_<f>
+// in the owned layout (no expansion to the full mesh).  Streaming format:
+//
+//   FoamFile { ... class dictionary; ... }
+//   layout owned;  fieldName <f>;  nGlobalCells <n>;  rank <r>;  nRanks <N>;
+//   nTimeSteps <t>;  writeTime "<time>";  nOwnedCells <m>;
+//   cells (<m global cell ids in array order>);
+//   bfFaces (<per patch: owned patch-local face ids, ascending>);
+//   <cell arrays, owned layout, same keys as the root file>
+//   <boundary arrays, only the entries of the faces listed in bfFaces>
+//
+// The boundary arrays are full-patch-size on every rank and are SUM-reduced
+// over the ranks at output time (every rank holds the global sums when
+// writeOut() runs), so the file keeps each face once, at its owner.
+// ===========================================================================
+
+namespace
+{
+
+    //- Copy the entries of the cells this rank owns from a file array
+    //  (indexed like the writer's cell list) to the owned-layout array
+    struct OwnedLookup
+    {
+        const labelList& local;
+        const dsmcOwnedCellIndex* shared;
+        label size() const { return shared ? shared->nCells() : local.size(); }
+        label operator[](label g) const { return shared ? shared->index(g) : local[g]; }
+    };
+
+    template<class Type>
+    void scatterResumeCells
+    (
+        Field<Type>& dst,
+        const Field<Type>& src,
+        const labelList& fileCells,
+        const OwnedLookup& toOwned
+    )
+    {
+        if (src.size() != fileCells.size())
+        {
+            FatalErrorInFunction
+                << "resume array has " << src.size() << " entries but the"
+                << " file lists " << fileCells.size() << " cells"
+                << exit(FatalError);
+        }
+
+        forAll(fileCells, i)
+        {
+            const label g = fileCells[i];
+            if (g < 0 || g >= toOwned.size())
+            {
+                FatalErrorInFunction
+                    << "global cell " << g << " in a resume file is outside"
+                    << " the mesh (" << toOwned.size() << " cells)"
+                    << exit(FatalError);
+            }
+
+            const label o = toOwned[g];
+            if (o >= 0)
+            {
+                dst[o] = src[i];
+            }
+        }
+    }
+
+    template<class Type>
+    void scatterResumeCells
+    (
+        List<Field<Type>>& dst,
+        const List<Field<Type>>& src,
+        const labelList& fileCells,
+        const OwnedLookup& toOwned
+    )
+    {
+        if (dst.size() != src.size())
+        {
+            FatalErrorInFunction
+                << "resume file has " << src.size() << " per-species arrays,"
+                << " the run has " << dst.size() << exit(FatalError);
+        }
+
+        forAll(src, i)
+        {
+            scatterResumeCells(dst[i], src[i], fileCells, toOwned);
+        }
+    }
+
+    template<class Type>
+    void scatterResumeCells
+    (
+        List<List<Field<Type>>>& dst,
+        const List<List<Field<Type>>>& src,
+        const labelList& fileCells,
+        const OwnedLookup& toOwned
+    )
+    {
+        if (dst.size() != src.size())
+        {
+            FatalErrorInFunction
+                << "resume file has " << src.size() << " per-species arrays,"
+                << " the run has " << dst.size() << exit(FatalError);
+        }
+
+        forAll(src, i)
+        {
+            scatterResumeCells(dst[i], src[i], fileCells, toOwned);
+        }
+    }
+
+
+    //- Boundary arrays: keep, per patch, only the entries of the faces
+    //  `faces[j]` (compact form used in the file)
+    template<class Type>
+    List<Field<Type>> compactResumeBF
+    (
+        const List<Field<Type>>& src,
+        const List<labelList>& faces
+    )
+    {
+        List<Field<Type>> out(src.size());
+        forAll(src, j)
+        {
+            const labelList& fj = faces[j];
+            out[j].setSize(fj.size());
+            forAll(fj, i)
+            {
+                out[j][i] = src[j][fj[i]];
+            }
+        }
+        return out;
+    }
+
+    template<class Type>
+    List<List<Field<Type>>> compactResumeBF
+    (
+        const List<List<Field<Type>>>& src,
+        const List<labelList>& faces
+    )
+    {
+        List<List<Field<Type>>> out(src.size());
+        forAll(src, i)
+        {
+            out[i] = compactResumeBF(src[i], faces);
+        }
+        return out;
+    }
+
+    template<class Type>
+    List<List<List<Field<Type>>>> compactResumeBF
+    (
+        const List<List<List<Field<Type>>>>& src,
+        const List<labelList>& faces
+    )
+    {
+        List<List<List<Field<Type>>>> out(src.size());
+        forAll(src, i)
+        {
+            out[i] = compactResumeBF(src[i], faces);
+        }
+        return out;
+    }
+
+
+    //- Add the compact file entries (patch j, face fileFaces[j][i]) of the
+    //  faces this rank owns now to the full-patch-size destination
+    template<class Type>
+    void scatterResumeBF
+    (
+        List<Field<Type>>& dst,
+        const List<Field<Type>>& src,
+        const List<labelList>& fileFaces,
+        const List<boolList>& ownedMask
+    )
+    {
+        if
+        (
+            src.size() != fileFaces.size()
+         || dst.size() != fileFaces.size()
+        )
+        {
+            FatalErrorInFunction
+                << "resume boundary array has " << src.size()
+                << " patches, the face list " << fileFaces.size()
+                << ", the run " << dst.size() << exit(FatalError);
+        }
+
+        forAll(src, j)
+        {
+            if (src[j].size() != fileFaces[j].size())
+            {
+                FatalErrorInFunction
+                    << "resume boundary array of patch " << j << " has "
+                    << src[j].size() << " entries, the face list "
+                    << fileFaces[j].size() << exit(FatalError);
+            }
+
+            forAll(fileFaces[j], i)
+            {
+                const label f = fileFaces[j][i];
+                if (f < 0 || f >= ownedMask[j].size())
+                {
+                    FatalErrorInFunction
+                        << "face " << f << " of patch " << j
+                        << " in a resume file is outside the patch ("
+                        << ownedMask[j].size() << " faces)"
+                        << exit(FatalError);
+                }
+
+                if (ownedMask[j][f])
+                {
+                    dst[j][f] += src[j][i];
+                }
+            }
+        }
+    }
+
+    template<class Type>
+    void scatterResumeBF
+    (
+        List<List<Field<Type>>>& dst,
+        const List<List<Field<Type>>>& src,
+        const List<labelList>& fileFaces,
+        const List<boolList>& ownedMask
+    )
+    {
+        if (dst.size() != src.size())
+        {
+            FatalErrorInFunction
+                << "resume file has " << src.size() << " per-species boundary"
+                << " arrays, the run has " << dst.size() << exit(FatalError);
+        }
+
+        forAll(src, i)
+        {
+            scatterResumeBF(dst[i], src[i], fileFaces, ownedMask);
+        }
+    }
+
+    template<class Type>
+    void scatterResumeBF
+    (
+        List<List<List<Field<Type>>>>& dst,
+        const List<List<List<Field<Type>>>>& src,
+        const List<labelList>& fileFaces,
+        const List<boolList>& ownedMask
+    )
+    {
+        if (dst.size() != src.size())
+        {
+            FatalErrorInFunction
+                << "resume file has " << src.size() << " per-species boundary"
+                << " arrays, the run has " << dst.size() << exit(FatalError);
+        }
+
+        forAll(src, i)
+        {
+            scatterResumeBF(dst[i], src[i], fileFaces, ownedMask);
+        }
+    }
+
+
+    //- Zero every boundary entry of the faces that are not owned
+    template<class Type>
+    void maskResumeBF(List<Field<Type>>& l, const List<labelList>& owned)
+    {
+        forAll(l, j)
+        {
+            Field<Type> keep(owned[j].size());
+            forAll(owned[j], i)
+            {
+                keep[i] = l[j][owned[j][i]];
+            }
+            l[j] = pTraits<Type>::zero;
+            forAll(owned[j], i)
+            {
+                l[j][owned[j][i]] = keep[i];
+            }
+        }
+    }
+
+    template<class Type>
+    void maskResumeBF(List<List<Field<Type>>>& l, const List<labelList>& owned)
+    {
+        forAll(l, i)
+        {
+            maskResumeBF(l[i], owned);
+        }
+    }
+
+    template<class Type>
+    void maskResumeBF
+    (
+        List<List<List<Field<Type>>>>& l,
+        const List<labelList>& owned
+    )
+    {
+        forAll(l, i)
+        {
+            maskResumeBF(l[i], owned);
+        }
+    }
+
+
+    // ---- visitors -------------------------------------------------------
+
+    //- Stream one cell array as a keyword entry
+    struct ResumeWriteCellOp
+    {
+        Ostream& os;
+
+        explicit ResumeWriteCellOp(Ostream& o) : os(o) {}
+
+        template<class T>
+        void put(const char* key, const T& v)
+        {
+            os.writeKeyword(key) << v;
+            os.endEntry();
+        }
+
+        void operator()(const char* key, scalarField& f) { put(key, f); }
+        void operator()(const char* key, vectorField& f) { put(key, f); }
+        void operator()(const char* key, List<scalarField>& l) { put(key, l); }
+        void operator()(const char* key, List<List<scalarField>>& l)
+        {
+            put(key, l);
+        }
+    };
+
+    //- Stream one boundary array in compact form (owned faces only)
+    struct ResumeWriteBFOp
+    {
+        Ostream& os;
+        const List<labelList>& faces;
+
+        ResumeWriteBFOp(Ostream& o, const List<labelList>& f)
+        :
+            os(o),
+            faces(f)
+        {}
+
+        template<class T>
+        void put(const char* key, const T& v)
+        {
+            os.writeKeyword(key) << v;
+            os.endEntry();
+        }
+
+        void operator()(const char* key, List<scalarField>& l)
+        {
+            put(key, compactResumeBF(l, faces));
+        }
+        void operator()(const char* key, List<vectorField>& l)
+        {
+            put(key, compactResumeBF(l, faces));
+        }
+        void operator()(const char* key, List<List<scalarField>>& l)
+        {
+            put(key, compactResumeBF(l, faces));
+        }
+        void operator()(const char* key, List<List<List<scalarField>>>& l)
+        {
+            put(key, compactResumeBF(l, faces));
+        }
+    };
+
+    //- Read the value of the entry `key` into the cell array `name`
+    //  (direct: file layout == current owned layout; else gather)
+    struct ResumeReadCellOp
+    {
+        const word& key;
+        Istream& is;
+        const bool direct;
+        const labelList& fileCells;
+        const OwnedLookup& toOwned;
+        const label nOwned;
+        bool& matched;
+
+        ResumeReadCellOp
+        (
+            const word& k,
+            Istream& i,
+            const bool d,
+            const labelList& fc,
+            const OwnedLookup& to,
+            const label n,
+            bool& m
+        )
+        :
+            key(k), is(i), direct(d), fileCells(fc), toOwned(to), nOwned(n),
+            matched(m)
+        {}
+
+        template<class T>
+        void check(const Field<T>& f) const
+        {
+            if (f.size() != nOwned)
+            {
+                FatalIOErrorInFunction(is)
+                    << "entry " << key << " has " << f.size()
+                    << " values, this rank owns " << nOwned << " cells"
+                    << exit(FatalIOError);
+            }
+        }
+
+        template<class T>
+        void get(const char* name, Field<T>& dst)
+        {
+            if (key != name) return;
+            matched = true;
+            if (direct)
+            {
+                is >> dst;
+                check(dst);
+            }
+            else
+            {
+                Field<T> tmp;
+                is >> tmp;
+                scatterResumeCells(dst, tmp, fileCells, toOwned);
+            }
+        }
+
+        template<class T>
+        void getList(const char* name, List<Field<T>>& dst)
+        {
+            if (key != name) return;
+            matched = true;
+            if (direct)
+            {
+                is >> dst;
+                forAll(dst, i) check(dst[i]);
+            }
+            else
+            {
+                List<Field<T>> tmp;
+                is >> tmp;
+                scatterResumeCells(dst, tmp, fileCells, toOwned);
+            }
+        }
+
+        void operator()(const char* name, scalarField& f) { get(name, f); }
+        void operator()(const char* name, vectorField& f) { get(name, f); }
+        void operator()(const char* name, List<scalarField>& l)
+        {
+            getList(name, l);
+        }
+        void operator()(const char* name, List<List<scalarField>>& l)
+        {
+            if (key != name) return;
+            matched = true;
+            if (direct)
+            {
+                is >> l;
+                forAll(l, i) forAll(l[i], m) check(l[i][m]);
+            }
+            else
+            {
+                List<List<scalarField>> tmp;
+                is >> tmp;
+                scatterResumeCells(l, tmp, fileCells, toOwned);
+            }
+        }
+    };
+
+    //- Read the value of the entry `key` into the boundary array `name`
+    struct ResumeReadBFOp
+    {
+        const word& key;
+        Istream& is;
+        const List<labelList>& fileFaces;
+        const List<boolList>& ownedMask;
+        bool& matched;
+
+        ResumeReadBFOp
+        (
+            const word& k,
+            Istream& i,
+            const List<labelList>& ff,
+            const List<boolList>& om,
+            bool& m
+        )
+        :
+            key(k), is(i), fileFaces(ff), ownedMask(om), matched(m)
+        {}
+
+        template<class L>
+        void get(const char* name, L& dst)
+        {
+            if (key != name) return;
+            matched = true;
+            L tmp;
+            is >> tmp;
+            scatterResumeBF(dst, tmp, fileFaces, ownedMask);
+        }
+
+        void operator()(const char* name, List<scalarField>& l)
+        {
+            get(name, l);
+        }
+        void operator()(const char* name, List<vectorField>& l)
+        {
+            get(name, l);
+        }
+        void operator()(const char* name, List<List<scalarField>>& l)
+        {
+            get(name, l);
+        }
+        void operator()(const char* name, List<List<List<scalarField>>>& l)
+        {
+            get(name, l);
+        }
+    };
+
+    //- Zero the entries of the cells this rank does not own (full layout)
+    struct ResumeMaskCellOp
+    {
+        const dsmcReplicatedMesh& rm;
+        const label nCells;
+
+        ResumeMaskCellOp(const dsmcReplicatedMesh& r, const label n)
+        :
+            rm(r),
+            nCells(n)
+        {}
+
+        template<class Type>
+        void maskField(Field<Type>& f) const
+        {
+            forAll(f, i)
+            {
+                if (i >= nCells || !rm.isMyCell(i))
+                {
+                    f[i] = pTraits<Type>::zero;
+                }
+            }
+        }
+
+        void operator()(const char*, scalarField& f) { maskField(f); }
+        void operator()(const char*, vectorField& f) { maskField(f); }
+        void operator()(const char*, List<scalarField>& l)
+        {
+            forAll(l, i) maskField(l[i]);
+        }
+        void operator()(const char*, List<List<scalarField>>& l)
+        {
+            forAll(l, i) forAll(l[i], m) maskField(l[i][m]);
+        }
+    };
+
+    struct ResumeMaskBFOp
+    {
+        const List<labelList>& owned;
+
+        explicit ResumeMaskBFOp(const List<labelList>& o) : owned(o) {}
+
+        void operator()(const char*, List<scalarField>& l)
+        {
+            maskResumeBF(l, owned);
+        }
+        void operator()(const char*, List<vectorField>& l)
+        {
+            maskResumeBF(l, owned);
+        }
+        void operator()(const char*, List<List<scalarField>>& l)
+        {
+            maskResumeBF(l, owned);
+        }
+        void operator()(const char*, List<List<List<scalarField>>>& l)
+        {
+            maskResumeBF(l, owned);
+        }
+    };
+
+
+    //- cellwindow: re-allocate a per-cell array with n entries; the entries
+    //  of the cells that stay (keepOld[new index] = old index >= 0) are
+    //  copied from the old array, the others are zero
+    struct ResumeRemapCellOp
+    {
+        const labelList& keepOld;
+        const label n;
+
+        ResumeRemapCellOp(const labelList& k, const label nn)
+        :
+            keepOld(k),
+            n(nn)
+        {}
+
+        template<class Type>
+        void remap(Field<Type>& f) const
+        {
+            Field<Type> old;
+            old.transfer(f);
+            f.setSize(n, pTraits<Type>::zero);
+            forAll(keepOld, i)
+            {
+                const label o = keepOld[i];
+                if (o >= 0)
+                {
+                    f[i] = old[o];
+                }
+            }
+            old.clear();
+        }
+
+        void operator()(const char*, scalarField& f) { remap(f); }
+        void operator()(const char*, vectorField& f) { remap(f); }
+        void operator()(const char*, List<scalarField>& l)
+        {
+            forAll(l, i) remap(l[i]);
+        }
+        void operator()(const char*, List<List<scalarField>>& l)
+        {
+            forAll(l, i) forAll(l[i], m) remap(l[i][m]);
+        }
+    };
+
+
+
+    // Counts/displacements for the same routes, in MPI datatype units.
+    struct CellMigrationPlan
+    {
+        std::vector<int> sendCounts, recvCounts, sendDispls, recvDispls;
+        std::vector<int> sendCounts3, recvCounts3, sendDispls3, recvDispls3;
+        std::vector<label> sendOldIdx, recvNewIdx;
+
+        static int offsets(const std::vector<int>& counts, std::vector<int>& displs)
+        {
+            int total = 0;
+            displs.resize(counts.size());
+            for (size_t i = 0; i < counts.size(); ++i)
+            {
+                if (counts[i] < 0 || counts[i] > INT_MAX/3 - total)
+                {
+                    FatalErrorInFunction << "MPI migration count exceeds INT_MAX/3"
+                        << exit(FatalError);
+                }
+                displs[i] = total;
+                total += counts[i];
+            }
+            return total;
+        }
+
+        static std::vector<int> triples(std::vector<int> counts)
+        {
+            for (int& n : counts) n *= 3;
+            return counts;
+        }
+
+        CellMigrationPlan
+        (
+            const dsmcReplicatedMesh& mesh, const labelList& oldCells,
+            const OwnedLookup& toOwned, const labelList& keepOld, const label nKept
+        )
+        :
+            sendCounts(mesh.nProcs(), 0), recvCounts(mesh.nProcs(), 0)
+        {
+            const labelList& owners = mesh.cellOwner();
+            const label rank = mesh.myRank();
+            forAll(oldCells, o)
+            {
+                const label d = owners[oldCells[o]];
+                if (d != rank) ++sendCounts[d];
+            }
+            MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(),
+                1, MPI_INT, MPI_COMM_WORLD);
+            const int ns = offsets(sendCounts, sendDispls);
+            const int nr = offsets(recvCounts, recvDispls);
+            sendCounts3 = triples(sendCounts);
+            recvCounts3 = triples(recvCounts);
+            sendDispls3 = triples(sendDispls);
+            recvDispls3 = triples(recvDispls);
+            if (nr != keepOld.size() - nKept)
+            {
+                FatalErrorInFunction << "Expected " << keepOld.size() - nKept
+                    << " arriving cells, received " << nr << exit(FatalError);
+            }
+            std::vector<int> cursor(sendDispls);
+            std::vector<label> outgoing(ns), incoming(nr);
+            sendOldIdx.resize(ns);
+            recvNewIdx.resize(nr);
+            forAll(oldCells, o)
+            {
+                const label g = oldCells[o], d = owners[g];
+                if (d != rank)
+                {
+                    const int k = cursor[d]++;
+                    outgoing[k] = g;
+                    sendOldIdx[k] = o;
+                }
+            }
+            static_assert(sizeof(label) == sizeof(int) || sizeof(label) == sizeof(long long),
+                "unsupported MPI label size");
+            const MPI_Datatype lt = sizeof(label) == sizeof(int) ? MPI_INT : MPI_LONG_LONG;
+            static label emptySend, emptyRecv;
+            MPI_Alltoallv(ns ? outgoing.data() : &emptySend, sendCounts.data(), sendDispls.data(), lt,
+                nr ? incoming.data() : &emptyRecv, recvCounts.data(), recvDispls.data(), lt, MPI_COMM_WORLD);
+            std::vector<std::uint8_t> seen(keepOld.size(), 0);
+            for (int k = 0; k < nr; ++k)
+            {
+                const label g = incoming[k];
+                const label i = (g >= 0 && g < toOwned.size()) ? toOwned[g] : -1;
+                if (i < 0 || i >= keepOld.size() || owners[g] != rank
+                 || mesh.myCells()[i] != g || keepOld[i] >= 0 || seen[i])
+                {
+                    FatalErrorInFunction << "Invalid or duplicate arriving cell " << g
+                        << " mapped to owned index " << i << exit(FatalError);
+                }
+                seen[i] = 1;
+                recvNewIdx[k] = i;
+            }
+            forAll(keepOld, i)
+            {
+                if (keepOld[i] < 0 && !seen[i])
+                {
+                    FatalErrorInFunction << "Missing arriving cell at owned index "
+                        << i << exit(FatalError);
+                }
+            }
+        }
+    };
+
+    struct ResumeMigrateCellOp
+    {
+        const CellMigrationPlan& plan;
+        const labelList& keepOld;
+        const label oldCount;
+        label arrays;
+        std::vector<double> sendBuf, recvBuf;
+
+        ResumeMigrateCellOp(const CellMigrationPlan& p, const labelList& keep, label n)
+        : plan(p), keepOld(keep), oldCount(n), arrays(0) {}
+
+        static void pack(double* b, scalar x) { *b = x; }
+        static void unpack(const double* b, scalar& x) { x = *b; }
+        static void pack(double* b, const vector& v)
+        {
+            for (int j = 0; j < 3; ++j) b[j] = v[j];
+        }
+        static void unpack(const double* b, vector& v)
+        {
+            for (int j = 0; j < 3; ++j) v[j] = b[j];
+        }
+
+        template<class Type>
+        void migrate(const char* key, Field<Type>& f, const int width)
+        {
+            if (f.size() != oldCount)
+            {
+                FatalErrorInFunction << key << " has " << f.size()
+                    << " entries, expected " << oldCount << exit(FatalError);
+            }
+            Field<Type> old;
+            old.transfer(f);
+            sendBuf.resize(width*plan.sendOldIdx.size());
+            recvBuf.resize(width*plan.recvNewIdx.size());
+            for (size_t k = 0; k < plan.sendOldIdx.size(); ++k)
+            {
+                pack(&sendBuf[width*k], old[plan.sendOldIdx[k]]);
+            }
+            f.setSize(keepOld.size(), pTraits<Type>::zero);
+            forAll(keepOld, i)
+            {
+                if (keepOld[i] >= 0) f[i] = old[keepOld[i]];
+            }
+            old.clear();
+            static double emptySend, emptyRecv;
+            MPI_Alltoallv
+            (
+                sendBuf.empty() ? &emptySend : sendBuf.data(), (width == 1 ? plan.sendCounts : plan.sendCounts3).data(),
+                (width == 1 ? plan.sendDispls : plan.sendDispls3).data(), MPI_DOUBLE,
+                recvBuf.empty() ? &emptyRecv : recvBuf.data(), (width == 1 ? plan.recvCounts : plan.recvCounts3).data(),
+                (width == 1 ? plan.recvDispls : plan.recvDispls3).data(), MPI_DOUBLE,
+                MPI_COMM_WORLD
+            );
+            for (size_t k = 0; k < plan.recvNewIdx.size(); ++k)
+            {
+                unpack(&recvBuf[width*k], f[plan.recvNewIdx[k]]);
+            }
+            ++arrays;
+        }
+        void operator()(const char* key, scalarField& f) { migrate(key, f, 1); }
+        void operator()(const char* key, vectorField& f) { migrate(key, f, 3); }
+        void operator()(const char* key, List<scalarField>& l)
+        {
+            forAll(l, i) migrate(key, l[i], 1);
+        }
+        void operator()(const char* key, List<List<scalarField>>& l)
+        {
+            forAll(l, i) forAll(l[i], m) migrate(key, l[i][m], 1);
+        }
+    };
+
+    // ---- checksums ------------------------------------------------------
+
+    struct ResumeRow
+    {
+        const char* name;
+        double sum;
+        double wsum;
+    };
+
+    inline double resumeComp(const scalar v) { return v; }
+    inline double resumeComp(const vector& v) { return v.x() + v.y() + v.z(); }
+
+    //- Sum and (global cell + 1)-weighted sum of one per-cell array
+    struct ResumeSumCellOp
+    {
+        const UList<label>* cells;   // owned layout: array index -> global
+        std::vector<ResumeRow>& rows;
+
+        ResumeSumCellOp(const UList<label>* c, std::vector<ResumeRow>& r)
+        :
+            cells(c),
+            rows(r)
+        {}
+
+        template<class T>
+        void accum(const Field<T>& f, double& s, double& w) const
+        {
+            forAll(f, i)
+            {
+                const double wt = double((cells ? (*cells)[i] : i) + 1);
+                const double v = resumeComp(f[i]);
+                s += v;
+                w += v*wt;
+            }
+        }
+
+        void operator()(const char* name, scalarField& f)
+        {
+            double s = 0, w = 0;
+            accum(f, s, w);
+            rows.push_back(ResumeRow{name, s, w});
+        }
+        void operator()(const char* name, vectorField& f)
+        {
+            double s = 0, w = 0;
+            accum(f, s, w);
+            rows.push_back(ResumeRow{name, s, w});
+        }
+        void operator()(const char* name, List<scalarField>& l)
+        {
+            double s = 0, w = 0;
+            forAll(l, i) accum(l[i], s, w);
+            rows.push_back(ResumeRow{name, s, w});
+        }
+        void operator()(const char* name, List<List<scalarField>>& l)
+        {
+            double s = 0, w = 0;
+            forAll(l, i) forAll(l[i], m) accum(l[i][m], s, w);
+            rows.push_back(ResumeRow{name, s, w});
+        }
+    };
+
+    //- Sum and (patch+1)*(face+1)-weighted sum of one boundary array; owned
+    //  layout: only the owned faces (each face once over the ranks)
+    struct ResumeSumBFOp
+    {
+        const List<labelList>* owned;   // null: all faces
+        std::vector<ResumeRow>& rows;
+
+        ResumeSumBFOp(const List<labelList>* o, std::vector<ResumeRow>& r)
+        :
+            owned(o),
+            rows(r)
+        {}
+
+        template<class T>
+        void accum(const List<Field<T>>& l, double& s, double& w) const
+        {
+            forAll(l, j)
+            {
+                const label n = owned ? (*owned)[j].size() : l[j].size();
+                for (label i = 0; i < n; ++i)
+                {
+                    const label f = owned ? (*owned)[j][i] : i;
+                    const double v = resumeComp(l[j][f]);
+                    s += v;
+                    w += v*double((j + 1)*(f + 1));
+                }
+            }
+        }
+
+        template<class T>
+        void accum(const List<List<Field<T>>>& l, double& s, double& w) const
+        {
+            forAll(l, i) accum(l[i], s, w);
+        }
+
+        template<class T>
+        void accum
+        (
+            const List<List<List<Field<T>>>>& l,
+            double& s,
+            double& w
+        ) const
+        {
+            forAll(l, i) accum(l[i], s, w);
+        }
+
+        template<class L>
+        void put(const char* name, const L& l)
+        {
+            double s = 0, w = 0;
+            accum(l, s, w);
+            rows.push_back(ResumeRow{name, s, w});
+        }
+
+        void operator()(const char* n, List<scalarField>& l) { put(n, l); }
+        void operator()(const char* n, List<vectorField>& l) { put(n, l); }
+        void operator()(const char* n, List<List<scalarField>>& l)
+        {
+            put(n, l);
+        }
+        void operator()(const char* n, List<List<List<scalarField>>>& l)
+        {
+            put(n, l);
+        }
+    };
+
+
+    // ---- token-level helpers for the streaming reader -------------------
+
+    void expectResumeEndStatement(Istream& is, const word& key)
+    {
+        token t(is);
+        if (!(t.isPunctuation() && t.pToken() == token::END_STATEMENT))
+        {
+            FatalIOErrorInFunction(is)
+                << "entry " << key << " is not terminated by ';'"
+                << exit(FatalIOError);
+        }
+    }
+
+    struct ResumeReadRootCellOp
+    {
+        const dictionary& dict;
+        bool required;
+
+        template<class T>
+        void operator()(const char* key, T& field) const
+        {
+            if (!dict.readIfPresent(key, field) && required)
+            {
+                FatalIOErrorInFunction(dict) << "missing active per-cell entry "
+                    << key << exit(FatalIOError);
+            }
+        }
+    };
+
+    struct ResumeWriteRootCellOp
+    {
+        dictionary& dict;
+
+        template<class T>
+        void operator()(const char* key, const T& field) const
+        {
+            dict.add(key, field);
+        }
+    };
+
+    struct ResumeRequireCellKey
+    {
+        const HashSet<word>& seen;
+        Istream& is;
+
+        template<class T>
+        void operator()(const char* key, const T&) const
+        {
+            if (!seen.found(key))
+            {
+                FatalIOErrorInFunction(is) << "missing active per-cell entry "
+                    << key << exit(FatalIOError);
+            }
+        }
+    };
+
+    bool knownOptionalCellKey(const word& key)
+    {
+        static const char* const keys[] =
+        {
+            "dsmcSpeciesEelecCum",
+            "dsmcNGrndElecLvlSpeciesCum",
+            "dsmcN1stElecLvlSpeciesCum",
+            "dsmcNElecLvlCum",
+            "dsmcMccSpeciesCum",
+            "dsmcMomentumCum",
+            "dsmcLinearKECum",
+            "dsmcMCum",
+            "dsmcMuuCum",
+            "dsmcMuvCum",
+            "dsmcMuwCum",
+            "dsmcMvvCum",
+            "dsmcMvwCum",
+            "dsmcMwwCum",
+            "dsmcMccCum",
+            "dsmcMccuCum",
+            "dsmcMccvCum",
+            "dsmcMccwCum",
+            "dsmcEuCum",
+            "dsmcEvCum",
+            "dsmcEwCum",
+            "dsmcECum",
+            "dsmcNClassICum",
+            "dsmcNClassIICum",
+            "dsmcNClassIIICum",
+            "collisionSeparation",
+            "dsmcNCollsCum",
+        };
+        for (const char* known : keys)
+        {
+            if (key == known) return true;
+        }
+        return false;
+    }
+
+    //- Skip the value of an entry up to and including its ';'
+    void skipResumeEntry(IFstream& is, const word& key)
+    {
+        // Binary Field payloads may contain delimiters or arbitrary bytes.
+        // Consume their declared length without allocating the inactive array.
+        if (is.format() == IOstream::BINARY && knownOptionalCellKey(key))
+        {
+            const bool perSpecies =
+                key == "dsmcSpeciesEelecCum" || key == "dsmcMccSpeciesCum"
+             || key == "dsmcNGrndElecLvlSpeciesCum" || key == "dsmcN1stElecLvlSpeciesCum";
+            label fields = 1;
+            if (perSpecies)
+            {
+                is >> fields;
+                is.readBegin("per-species fields");
+            }
+            const label width = key == "dsmcMomentumCum" ? sizeof(vector) : sizeof(scalar);
+            for (label i = 0; i < fields; ++i)
+            {
+                label size;
+                is >> size;
+                if (size < 0)
+                {
+                    FatalIOErrorInFunction(is) << "invalid field size in " << key << exit(FatalIOError);
+                }
+                if (size)
+                {
+                    const std::streamsize bytes = std::streamsize(size)*width;
+                    is.readBegin("binary field");
+                    is.stdStream().ignore(bytes);
+                    if (is.stdStream().gcount() != bytes)
+                    {
+                        FatalIOErrorInFunction(is) << "short field in " << key << exit(FatalIOError);
+                    }
+                    is.readEnd("binary field");
+                }
+            }
+            if (perSpecies) is.readEnd("per-species fields");
+            expectResumeEndStatement(is, key);
+            return;
+        }
+        label depth = 0;
+        while (true)
+        {
+            token t(is);
+            if (!t.good())
+            {
+                FatalIOErrorInFunction(is)
+                    << "end of file inside entry " << key
+                    << exit(FatalIOError);
+            }
+
+            if (t.isPunctuation())
+            {
+                const token::punctuationToken p = t.pToken();
+                if
+                (
+                    p == token::BEGIN_LIST
+                 || p == token::BEGIN_BLOCK
+                 || p == token::BEGIN_SQR
+                )
+                {
+                    ++depth;
+                }
+                else if
+                (
+                    p == token::END_LIST
+                 || p == token::END_BLOCK
+                 || p == token::END_SQR
+                )
+                {
+                    --depth;
+                }
+                else if (p == token::END_STATEMENT && depth <= 0)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+} // anonymous namespace
+
+
+template<class Op>
+void dsmcVolFields::visitResumeCellArrays(Op& op)
+{
+    // The set and the keys are those of the root resume file (writeOut()).
+    op("dsmcNCum", dsmcNCum_);
+    if (allocateHeatFluxCumArrays())
+    {
+        op("dsmcMCum", dsmcMCum_);
+    }
+
+    if (keepDeadCumArrays())
+    {
+        op("dsmcLinearKECum", dsmcLinearKECum_);
+        op("dsmcMomentumCum", dsmcMomentumCum_);
+    }
+    op("dsmcErotCum", dsmcErotCum_);
+    op("dsmcZetaRotCum", dsmcZetaRotCum_);
+    if (keepDeadCumArrays())
+    {
+        op("dsmcSpeciesEelecCum", dsmcSpeciesEelecCum_);
+    }
+    op("dsmcNSpeciesCum", dsmcNSpeciesCum_);
+    if (keepDeadCumArrays())
+    {
+        op("dsmcMccSpeciesCum", dsmcMccSpeciesCum_);
+    }
+    if (allocateHeatFluxCumArrays())
+    {
+        op("dsmcMuuCum", dsmcMuuCum_);
+        op("dsmcMuvCum", dsmcMuvCum_);
+        op("dsmcMuwCum", dsmcMuwCum_);
+        op("dsmcMvvCum", dsmcMvvCum_);
+        op("dsmcMvwCum", dsmcMvwCum_);
+        op("dsmcMwwCum", dsmcMwwCum_);
+        op("dsmcMccCum", dsmcMccCum_);
+        op("dsmcMccuCum", dsmcMccuCum_);
+        op("dsmcMccvCum", dsmcMccvCum_);
+        op("dsmcMccwCum", dsmcMccwCum_);
+        op("dsmcEuCum", dsmcEuCum_);
+        op("dsmcEvCum", dsmcEvCum_);
+        op("dsmcEwCum", dsmcEwCum_);
+        op("dsmcECum", dsmcECum_);
+    }
+    if (keepDeadCumArrays())
+    {
+        op("dsmcNElecLvlCum", dsmcNElecLvlCum_);
+        op("dsmcNGrndElecLvlSpeciesCum", dsmcNGrndElecLvlSpeciesCum_);
+        op("dsmcN1stElecLvlSpeciesCum", dsmcN1stElecLvlSpeciesCum_);
+    }
+    if (measureClassifications_)
+    {
+        op("dsmcNClassICum", dsmcNClassICum_);
+        op("dsmcNClassIICum", dsmcNClassIICum_);
+        op("dsmcNClassIIICum", dsmcNClassIIICum_);
+    }
+    op("dsmcSpeciesEvibModCum", dsmcSpeciesEvibModCum_);
+    if (allocateMeanFreePathCumArrays())
+    {
+        op("dsmcNCollsCum", dsmcNCollsCum_);
+    }
+
+    op("nCum", nCum_);
+    op("mCum", mCum_);
+    op("nSpeciesCum", nSpeciesCum_);
+    op("momentumCum", momentumCum_);
+    op("linearKECum", linearKECum_);
+    if (allocateMeanFreePathCumArrays())
+    {
+        op("collisionSeparation", collisionSeparation_);
+    }
+}
+
+
+template<class Op>
+void dsmcVolFields::visitResumeBoundaryArrays(Op& op)
+{
+    op("rhoNBF", rhoNBF_);
+    op("rhoMBF", rhoMBF_);
+    op("linearKEBF", linearKEBF_);
+    op("momentumBF", momentumBF_);
+    op("ErotBF", ErotBF_);
+    op("zetaRotBF", zetaRotBF_);
+    op("rhoNIntBF", rhoNIntBF_);
+    op("rhoNElecBF", rhoNElecBF_);
+    op("qBF", qBF_);
+    op("fDBF", fDBF_);
+    op("speciesRhoNBF", speciesRhoNBF_);
+    op("speciesEvibBF", speciesEvibBF_);
+    op("speciesEelecBF", speciesEelecBF_);
+    op("speciesMccBF", speciesMccBF_);
+    op("speciesEvibModBF", speciesEvibModBF_);
+}
+
+
+fileName dsmcVolFields::resumeOwnedDir
 (
-    const Field<Type>& owned,
-    Field<Type>& full,
-    const UList<label>& myCells
+    const label rank,
+    const word& instance
+) const
+{
+    return
+        time_.time().path()
+       /fileName(word("processor") + Foam::name(rank))
+       /fileName(instance)
+       /fileName("uniform");
+}
+
+
+word dsmcVolFields::findResumeInstance(const label rank) const
+{
+    const fileName procDir =
+        time_.time().path()/fileName(word("processor") + Foam::name(rank));
+
+    if (!isDir(procDir))
+    {
+        return word::null;
+    }
+
+    const word leaf("resumeSampling_" + fieldName_);
+    const word nowName = time_.time().timeName();
+    const scalar nowValue = time_.time().value();
+    const instantList times =
+        Time::findTimes(procDir, time_.time().constant());
+
+    // latest time directory not later than the current time (the same rule
+    // as the root file: a restart looks in the time it restarted from)
+    for (label i = times.size() - 1; i >= 0; --i)
+    {
+        if (times[i].name() != nowName && !(times[i].value() < nowValue))
+        {
+            continue;
+        }
+
+        if (isFile(procDir/fileName(times[i].name())/"uniform"/leaf))
+        {
+            return times[i].name();
+        }
+    }
+
+    return word::null;
+}
+
+
+bool dsmcVolFields::loadResumeFile
+(
+    const fileName& path,
+    const bool tryDirect,
+    const List<boolList>& ownedFaceMask,
+    labelList& cellFound,
+    List<labelList>& faceFound,
+    scalar& fileNTimeSteps,
+    label& fileRank,
+    label& fileNRanks
 )
 {
-    full.setSize(myCells.size(), pTraits<Type>::zero);
-    full = pTraits<Type>::zero;
+    const dsmcReplicatedMesh& replMesh = cloud_.replicatedMesh();
+    const UList<label>& myCells = replMesh.myCells();
+
+    IFstream is(path);
+    if (!is.good())
+    {
+        FatalErrorInFunction
+            << "cannot open the per-rank resume file " << path
+            << exit(FatalError);
+    }
+
+    IOobject headerIO
+    (
+        "resumeSampling_" + fieldName_,
+        time_.time().timeName(),
+        "uniform",
+        time_.time(),
+        IOobject::NO_READ,
+        IOobject::NO_WRITE,
+        false
+    );
+    if (!headerIO.readHeader(is))
+    {
+        FatalIOErrorInFunction(is)
+            << "no FoamFile header in " << path << exit(FatalIOError);
+    }
+
+    word layout;
+    HashSet<word> seenCellKeys;
+    label nGlobal = -1;
+    label rank = -1;
+    label nRanks = -1;
+    label nOwnedCells = -1;
+    scalar nT = -1;
+    labelList cells;
+    List<labelList> bfFaces;
+    scalarField fileCellSteps;
+    bool haveCells = false;
+    bool haveBf = false;
+    bool haveSteps = false;
+    bool decided = false;
+    bool direct = false;
+
+    auto decide = [&]() -> bool
+    {
+        const bool cellWindow = layout == "ownedCellWindow" || layout == "ownedCellWindowPruned";
+        if (!cellWindow && layout != "owned" && layout != "ownedPruned")
+        {
+            FatalIOErrorInFunction(is)
+                << "unknown owned checkpoint layout " << layout << " in "
+                << path << exit(FatalIOError);
+        }
+        if (cellWindow && !haveSteps)
+        {
+            FatalIOErrorInFunction(is)
+                << "ownedCellWindow requires cellSteps in " << path
+                << exit(FatalIOError);
+        }
+        if (cellWindow && !cellWindowEnabled_)
+        {
+            FatalIOErrorInFunction(is) << layout << " requires dsmcVolFieldsCellWindow in "
+                << path << exit(FatalIOError);
+        }
+        if (nGlobal != mesh_.nCells())
+        {
+            FatalIOErrorInFunction(is)
+                << "file is for a mesh of " << nGlobal << " cells, this mesh"
+                << " has " << mesh_.nCells() << " (" << path << ")"
+                << exit(FatalIOError);
+        }
+        if (!haveCells || !haveBf || rank < 0 || nRanks <= 0 || nT < 0)
+        {
+            FatalIOErrorInFunction(is)
+                << "header entries layout/nGlobalCells/rank/nRanks/"
+                << "nTimeSteps/cells/bfFaces must precede the arrays in "
+                << path << exit(FatalIOError);
+        }
+        if (nOwnedCells >= 0 && nOwnedCells != cells.size())
+        {
+            FatalIOErrorInFunction(is)
+                << "nOwnedCells " << nOwnedCells << " != size of cells "
+                << cells.size() << " in " << path << exit(FatalIOError);
+        }
+        if (bfFaces.size() != ownedBoundaryFaces_.size())
+        {
+            FatalIOErrorInFunction(is)
+                << "bfFaces has " << bfFaces.size() << " patches, the mesh "
+                << ownedBoundaryFaces_.size() << " (" << path << ")"
+                << exit(FatalIOError);
+        }
+
+        if (tryDirect)
+        {
+            bool same =
+                rank == replMesh.myRank()
+             && nRanks == replMesh.nProcs()
+             && cells.size() == myCells.size();
+            if (same)
+            {
+                forAll(myCells, i)
+                {
+                    if (cells[i] != myCells[i])
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (same)
+            {
+                forAll(bfFaces, j)
+                {
+                    if (bfFaces[j] != ownedBoundaryFaces_[j])
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (!same)
+            {
+                return false;
+            }
+            direct = true;
+
+            // cellwindow: per-cell step counts of this rank's own file (a
+            // file without them has the uniform window nTimeSteps)
+            if (haveSteps && fileCellSteps.size() != cells.size())
+            {
+                FatalIOErrorInFunction(is)
+                    << "cellSteps has " << fileCellSteps.size()
+                    << " entries, the file lists " << cells.size()
+                    << " cells (" << path << ")" << exit(FatalIOError);
+            }
+            resumeCellSteps_.setSize(myCells.size());
+            forAll(resumeCellSteps_, o)
+            {
+                resumeCellSteps_[o] = haveSteps ? fileCellSteps[o] : nT;
+            }
+        }
+        else
+        {
+            if (haveSteps && fileCellSteps.size() != cells.size())
+            {
+                FatalIOErrorInFunction(is)
+                    << "cellSteps has " << fileCellSteps.size()
+                    << " entries, the file lists " << cells.size()
+                    << " cells (" << path << ")" << exit(FatalIOError);
+            }
+            forAll(cells, i)
+            {
+                const label g = cells[i];
+                if (g < 0 || g >= mesh_.nCells())
+                {
+                    FatalIOErrorInFunction(is)
+                        << "global cell " << g << " is outside the mesh in "
+                        << path << exit(FatalIOError);
+                }
+                const label o = toOwned(g);
+                if (o >= 0)
+                {
+                    ++cellFound[o];
+                    resumeCellSteps_[o] = haveSteps ? fileCellSteps[i] : nT;
+                }
+            }
+            forAll(bfFaces, j)
+            {
+                forAll(bfFaces[j], i)
+                {
+                    const label f = bfFaces[j][i];
+                    if (f < 0 || f >= ownedFaceMask[j].size())
+                    {
+                        FatalIOErrorInFunction(is)
+                            << "face " << f << " of patch " << j
+                            << " is outside the patch in " << path
+                            << exit(FatalIOError);
+                    }
+                    if (ownedFaceMask[j][f])
+                    {
+                        ++faceFound[j][f];
+                    }
+                }
+            }
+        }
+
+        decided = true;
+        return true;
+    };
+
+    while (true)
+    {
+        token t(is);
+        if (!t.good())
+        {
+            break;
+        }
+        if (!t.isWord())
+        {
+            FatalIOErrorInFunction(is)
+                << "expected an entry keyword in " << path
+                << exit(FatalIOError);
+        }
+        const word key(t.wordToken());
+
+        if (key == "layout")
+        {
+            is >> layout;
+        }
+        else if (key == "fieldName")
+        {
+            word v;
+            is >> v;
+            if (v != fieldName_)
+            {
+                FatalIOErrorInFunction(is)
+                    << "file is for field " << v << ", expected "
+                    << fieldName_ << " (" << path << ")"
+                    << exit(FatalIOError);
+            }
+        }
+        else if (key == "nGlobalCells")
+        {
+            is >> nGlobal;
+        }
+        else if (key == "rank")
+        {
+            is >> rank;
+        }
+        else if (key == "nRanks")
+        {
+            is >> nRanks;
+        }
+        else if (key == "nOwnedCells")
+        {
+            is >> nOwnedCells;
+        }
+        else if (key == "nTimeSteps")
+        {
+            is >> nT;
+        }
+        else if (key == "writeTime")
+        {
+            string s;
+            is >> s;
+        }
+        else if (key == "cells")
+        {
+            is >> cells;
+            haveCells = true;
+        }
+        else if (key == "bfFaces")
+        {
+            is >> bfFaces;
+            haveBf = true;
+        }
+        else if (key == "cellSteps")
+        {
+            // cellwindow: per-cell step counts (owned layout, same order as
+            // cells); written only when the window is not uniform
+            if (decided)
+            {
+                FatalIOErrorInFunction(is)
+                    << "cellSteps must precede the arrays in " << path
+                    << exit(FatalIOError);
+            }
+            is >> fileCellSteps;
+            haveSteps = true;
+        }
+        else
+        {
+            if (!decided && !decide())
+            {
+                return false;
+            }
+
+            bool matched = false;
+            {
+                ResumeReadCellOp cop
+                (
+                    key,
+                    is,
+                    direct,
+                    cells,
+                    OwnedLookup{toOwnedCell_, sharedIndex_},
+                    myCells.size(),
+                    matched
+                );
+                visitResumeCellArrays(cop);
+                if (matched) seenCellKeys.insert(key);
+            }
+            if (!matched)
+            {
+                ResumeReadBFOp bop(key, is, bfFaces, ownedFaceMask, matched);
+                visitResumeBoundaryArrays(bop);
+            }
+
+            if (!matched)
+            {
+                if (!knownOptionalCellKey(key))
+                {
+                    WarningInFunction
+                        << "ignoring entry " << key << " in " << path << endl;
+                }
+                skipResumeEntry(is, key);
+                continue;
+            }
+        }
+
+        expectResumeEndStatement(is, key);
+    }
+
+    if (!decided && !decide())
+    {
+        return false;
+    }
+
+    ResumeRequireCellKey require = {seenCellKeys, is};
+    visitResumeCellArrays(require);
+
+    fileNTimeSteps = nT;
+    fileRank = rank;
+    fileNRanks = nRanks;
+
+    return true;
+}
+
+
+bool dsmcVolFields::readResumeOwned(char& readPath)
+{
+    const dsmcReplicatedMesh& replMesh = cloud_.replicatedMesh();
+    const UList<label>& myCells = replMesh.myCells();
+    const label myRank = replMesh.myRank();
+    const word leaf("resumeSampling_" + fieldName_);
+    const bool forceGeneral =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsResumeForceGeneralRead",
+            false
+        );
+
+    updateOwnedBoundaryFaces();
+
+    word instance = findResumeInstance(myRank);
+    const bool haveOwn = !instance.empty();
+
+    // Per-rank files are used by every rank or by none: some rank having one
+    // is enough, a rank without its own file then takes the general path.
+    int anyOwn = haveOwn ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &anyOwn, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (!anyOwn)
+    {
+        return false;
+    }
+
+    if (!haveOwn)
+    {
+        instance = findResumeInstance(0);
+        if (instance.empty())
+        {
+            FatalErrorInFunction
+                << "field " << fieldName_ << ": processor" << myRank
+                << " has no per-rank resume file " << leaf << " and"
+                << " processor0 has none either (some other rank has one)"
+                << exit(FatalError);
+        }
+    }
+
+    resumeInstanceValue_ = std::strtod(instance.c_str(), nullptr);
+    resumeUsedInstance_ = instance;
+
+    // avgfix: never pick up an older resume state silently
+    if (instance != resumeStartInstance_ && Foam::dsmcIsPrintingRank())
+    {
+        WarningInFunction
+            << "field " << fieldName_ << ": the per-rank resume files are"
+            << " taken from time " << instance << ", not from the start time"
+            << " of this run, " << resumeStartInstance_ << " (no per-rank"
+            << " resume file there): the averaging window continues from the"
+            << " older state." << endl;
+    }
+
+    const label nPatches = ownedBoundaryFaces_.size();
+    List<boolList> ownedMask(nPatches);
+    List<labelList> faceFound(nPatches);
+    forAll(ownedMask, j)
+    {
+        const label n = mesh_.boundaryMesh()[j].size();
+        ownedMask[j].setSize(n, false);
+        faceFound[j].setSize(n, 0);
+        forAll(ownedBoundaryFaces_[j], i)
+        {
+            ownedMask[j][ownedBoundaryFaces_[j][i]] = true;
+        }
+    }
+    labelList cellFound(myCells.size(), 0);
+    resumeCellSteps_.setSize(myCells.size());
+    resumeCellSteps_ = -1.0;
+
+    scalar nT = 0;
+    label fRank = -1;
+    label fNRanks = -1;
+    label nWriters = 1;
+    bool done = false;
+    readPath = 'b';
+
+    if (haveOwn && !forceGeneral)
+    {
+        done = loadResumeFile
+        (
+            resumeOwnedDir(myRank, instance)/leaf,
+            true,
+            ownedMask,
+            cellFound,
+            faceFound,
+            nT,
+            fRank,
+            fNRanks
+        );
+        if (done)
+        {
+            readPath = 'a';
+        }
+    }
+
+    if (!done)
+    {
+        scalar nT0 = 0;
+        for (label r = 0; r < nWriters; ++r)
+        {
+            const fileName rp = resumeOwnedDir(r, instance)/leaf;
+            if (!isFile(rp))
+            {
+                FatalErrorInFunction
+                    << "field " << fieldName_ << ": per-rank resume file of"
+                    << " writer " << r << " of " << nWriters << " is missing: "
+                    << rp << exit(FatalError);
+            }
+
+            scalar ntR = 0;
+            label rkR = -1;
+            label nrR = -1;
+            loadResumeFile
+            (
+                rp, false, ownedMask, cellFound, faceFound, ntR, rkR, nrR
+            );
+
+            if (rkR != r)
+            {
+                FatalErrorInFunction
+                    << rp << " says it was written by rank " << rkR
+                    << exit(FatalError);
+            }
+            if (r == 0)
+            {
+                nWriters = nrR;
+                nT0 = ntR;
+            }
+            else
+            {
+                if (nrR != nWriters)
+                {
+                    FatalErrorInFunction
+                        << rp << " says " << nrR << " writer ranks, the file"
+                        << " of rank 0 says " << nWriters << exit(FatalError);
+                }
+                if (ntR != nT0)
+                {
+                    FatalErrorInFunction
+                        << "inconsistent nTimeSteps: " << rp << " has " << ntR
+                        << ", rank 0's file has " << nT0 << exit(FatalError);
+                }
+            }
+        }
+
+        forAll(cellFound, o)
+        {
+            if (cellFound[o] != 1)
+            {
+                FatalErrorInFunction
+                    << "field " << fieldName_ << ": owned cell " << myCells[o]
+                    << " was found " << cellFound[o] << " times in the "
+                    << nWriters << " per-rank resume files at time "
+                    << instance << " (must be exactly once)"
+                    << exit(FatalError);
+            }
+        }
+        forAll(ownedBoundaryFaces_, j)
+        {
+            forAll(ownedBoundaryFaces_[j], i)
+            {
+                const label f = ownedBoundaryFaces_[j][i];
+                if (faceFound[j][f] != 1)
+                {
+                    FatalErrorInFunction
+                        << "field " << fieldName_ << ": owned boundary face "
+                        << f << " of patch " << j << " was found "
+                        << faceFound[j][f] << " times in the per-rank resume"
+                        << " files at time " << instance
+                        << " (must be exactly once)" << exit(FatalError);
+                }
+            }
+        }
+
+        nT = nT0;
+    }
+
+    nTimeSteps_ = nT;
+
+    // cellwindow: window of each owned cell = nTimeSteps - step count of the
+    // cell (a file without counts: the whole nTimeSteps)
+    {
+        label nShort = 0;
+        scalar minC = nT;
+        forAll(resumeCellSteps_, o)
+        {
+            const scalar c = resumeCellSteps_[o];
+            if (c < 0.0 || c > nT*(1.0 + 1e-12) + 1e-9)
+            {
+                FatalErrorInFunction
+                    << "field " << fieldName_ << ": owned cell " << myCells[o]
+                    << " has " << c << " averaging steps in the resume files"
+                    << " at time " << instance << " (nTimeSteps " << nT << ")"
+                    << exit(FatalError);
+            }
+            if (c < nT)
+            {
+                ++nShort;
+                minC = (c < minC) ? c : minC;
+            }
+        }
+
+        if (cellWindowEnabled_)
+        {
+            cellWindowStart_.setSize(myCells.size());
+            forAll(resumeCellSteps_, o)
+            {
+                cellWindowStart_[o] = nT - resumeCellSteps_[o];
+            }
+        }
+        else if (nShort > 0)
+        {
+            FatalErrorInFunction
+                << "field " << fieldName_ << ": " << nShort << " owned cells"
+                << " have fewer averaging steps than nTimeSteps " << nT
+                << " in the resume files (min " << minC << "), but"
+                << " dsmcVolFieldsCellWindow is false" << exit(FatalError);
+        }
+    }
+    resumeCellSteps_.clear();
+
+    return true;
+}
+
+
+void dsmcVolFields::maskCellsToOwned()
+{
+    ResumeMaskCellOp op(cloud_.replicatedMesh(), mesh_.nCells());
+    visitResumeCellArrays(op);
+}
+
+
+void dsmcVolFields::maskBoundaryToOwnedFaces()
+{
+    updateOwnedBoundaryFaces();
+    ResumeMaskBFOp op(ownedBoundaryFaces_);
+    visitResumeBoundaryArrays(op);
+}
+
+
+void dsmcVolFields::writeOutOwned()
+{
+    updateOwnedBoundaryFaces();
+
+    const auto wallStart = std::chrono::steady_clock::now();
+
+    const dsmcReplicatedMesh& replMesh = cloud_.replicatedMesh();
+    const UList<label>& myCells = replMesh.myCells();
+    const word timeName = time_.time().timeName();
+    const word leaf("resumeSampling_" + fieldName_);
+    const fileName dir = resumeOwnedDir(replMesh.myRank(), timeName);
+
+    int globalNonUniform = 0;
+    forAll(cellWindowStart_, i)
+    {
+        if (cellWindowStart_[i] != 0.0)
+        {
+            globalNonUniform = 1;
+            break;
+        }
+    }
+    if (replMesh.nProcs() > 1)
+    {
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &globalNonUniform, 1, MPI_INT, MPI_LOR, MPI_COMM_WORLD
+        );
+    }
+    const word layout(
+        globalNonUniform
+      ? (pruneUnusedCumArrays_ ? "ownedCellWindowPruned" : "ownedCellWindow")
+      : (pruneUnusedCumArrays_ ? "ownedPruned" : "owned")
+    );
+
+    if (!mkDir(dir))
+    {
+        FatalErrorInFunction
+            << "cannot create " << dir << exit(FatalError);
+    }
+
+    const fileName path = dir/leaf;
+    const Time& runTime = time_.time();
+
+    IOobject headerIO
+    (
+        leaf,
+        timeName,
+        "uniform",
+        runTime,
+        IOobject::NO_READ,
+        IOobject::NO_WRITE,
+        false
+    );
+
+    {
+        OFstream os
+        (
+            path,
+            runTime.writeFormat(),
+            runTime.writeVersion(),
+            runTime.writeCompression()
+        );
+        if (!os.good())
+        {
+            FatalErrorInFunction
+                << "cannot open " << path << " for writing"
+                << exit(FatalError);
+        }
+
+        // 17 digits round-trip a double exactly, so that the checksums of a
+        // write and of the read that follows it agree to the last bit
+        os.precision
+        (
+            mesh_.time().controlDict().lookupOrDefault<label>
+            (
+                "dsmcVolFieldsResumeWritePrecision",
+                17
+            )
+        );
+
+        headerIO.writeHeader(os, "dictionary");
+
+        os.writeEntry("layout", layout);
+        os.writeEntry("fieldName", fieldName_);
+        os.writeEntry("nGlobalCells", label(mesh_.nCells()));
+        os.writeEntry("rank", label(replMesh.myRank()));
+        os.writeEntry("nRanks", label(replMesh.nProcs()));
+        os.writeEntry("nTimeSteps", nTimeSteps_);
+        os.writeEntry("writeTime", string(timeName));
+        os.writeEntry("nOwnedCells", label(myCells.size()));
+        os.writeEntry("cells", myCells);
+        os.writeEntry("bfFaces", ownedBoundaryFaces_);
+
+        if (globalNonUniform)
+        {
+            scalarField steps(myCells.size());
+            forAll(steps, i)
+            {
+                steps[i] = cellSteps(i);
+            }
+            os.writeKeyword("cellSteps") << steps;
+            os.endEntry();
+        }
+
+        ResumeWriteCellOp cop(os);
+        visitResumeCellArrays(cop);
+
+        ResumeWriteBFOp bop(os, ownedBoundaryFaces_);
+        visitResumeBoundaryArrays(bop);
+
+        IOobject::writeEndDivider(os);
+
+        if (!os.good())
+        {
+            FatalErrorInFunction
+                << "write error on " << path << exit(FatalError);
+        }
+    }
+
+    double bytes = double(fileSize(path));
+    if (bytes < 0)
+    {
+        bytes = double(fileSize(path + ".gz"));
+    }
+
+    double gmax[2] =
+    {
+        std::chrono::duration<double>
+        (
+            std::chrono::steady_clock::now() - wallStart
+        ).count(),
+        bytes
+    };
+    double gsum = bytes;
+    int nRanksMpi = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &nRanksMpi);
+    MPI_Allreduce(MPI_IN_PLACE, gmax, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &gsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+
+    if (Foam::dsmcIsPrintingRank())
+    {
+        char buf[512];
+        std::snprintf
+        (
+            buf, sizeof(buf),
+            "resumeWrite field=%s layout=%s time=%s files=%d"
+            " (processor<rank>/%s/uniform/%s) bytesMax=%.0f bytesSum=%.0f"
+            " wallMax=%.3f s",
+            fieldName_.c_str(), layout.c_str(), timeName.c_str(), nRanksMpi,
+            timeName.c_str(), leaf.c_str(), gmax[1], gsum, gmax[0]
+        );
+        Info<< buf << endl;
+    }
+}
+
+
+void dsmcVolFields::resumeCheck(const char* phase, const char readPath)
+{
+    const bool ownedLayout = ownedStorageActive_;
+    const bool replicated = cloud_.replicatedMeshActive();
+
+    if (replicated)
+    {
+        updateOwnedBoundaryFaces();
+    }
+
+    const UList<label>* ownedCellList = nullptr;
+    if (ownedLayout)
+    {
+        ownedCellList = &cloud_.replicatedMesh().myCells();
+    }
+
+    std::vector<ResumeRow> rows;
+    ResumeSumCellOp cellOp(ownedCellList, rows);
+    visitResumeCellArrays(cellOp);
+    const size_t nCellRows = rows.size();
+    ResumeSumBFOp bfOp(ownedLayout ? &ownedBoundaryFaces_ : nullptr, rows);
+    visitResumeBoundaryArrays(bfOp);
+
+    int mpiInit = 0;
+    MPI_Initialized(&mpiInit);
+    int nRanks = 1;
+    int myRank = 0;
+    if (mpiInit)
+    {
+        MPI_Comm_size(MPI_COMM_WORLD, &nRanks);
+        MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
+    }
+
+    // cellwindow: per-cell step counts of the owned cells (sum, global-cell
+    // weighted sum, min, max); all equal to nTimeSteps_ unless a cell
+    // arrived after the window began
+    double cwSum = 0, cwW = 0;
+    double cwMin = nTimeSteps_, cwMax = nTimeSteps_;
+    bool cwLocalUniform = true;
+    if (ownedLayout && cellWindowStart_.size() == ownedCellList->size())
+    {
+        forAll(cellWindowStart_, i)
+        {
+            const double c = nTimeSteps_ - cellWindowStart_[i];
+            cwSum += c;
+            cwW += c*double((*ownedCellList)[i] + 1);
+            cwMin = (c < cwMin) ? c : cwMin;
+            cwMax = (c > cwMax) ? c : cwMax;
+            if (cellWindowStart_[i] != 0.0)
+            {
+                cwLocalUniform = false;
+            }
+        }
+    }
+
+    const size_t K = rows.size();
+    const size_t W = 2*K + 7;
+    std::vector<double> mine(W);
+    for (size_t k = 0; k < K; ++k)
+    {
+        mine[2*k] = rows[k].sum;
+        mine[2*k + 1] = rows[k].wsum;
+    }
+    mine[2*K] = nTimeSteps_;
+    mine[2*K + 1] = double(readPath);
+    mine[2*K + 2] = resumeInstanceValue_;
+    mine[2*K + 3] = cwSum;
+    mine[2*K + 4] = cwW;
+    mine[2*K + 5] = cwMin;
+    mine[2*K + 6] = cwMax;
+
+    std::vector<double> all(W*size_t(nRanks));
+    if (mpiInit)
+    {
+        MPI_Allgather
+        (
+            mine.data(), int(W), MPI_DOUBLE,
+            all.data(), int(W), MPI_DOUBLE,
+            MPI_COMM_WORLD
+        );
+    }
+    else
+    {
+        all = mine;
+    }
+
+    // extremes over the ranks and the number of ranks per read path
+    double ntMin = all[2*K];
+    double ntMax = all[2*K];
+    double instMin = all[2*K + 2];
+    double instMax = all[2*K + 2];
+    double cwSumAll = 0, cwWAll = 0;
+    double cwMinAll = all[2*K + 5], cwMaxAll = all[2*K + 6];
+    int nPathA = 0, nPathB = 0, nPathC = 0, nPathNone = 0;
+    for (int r = 0; r < nRanks; ++r)
+    {
+        cwSumAll += all[size_t(r)*W + 2*K + 3];
+        cwWAll += all[size_t(r)*W + 2*K + 4];
+        cwMinAll = std::min(cwMinAll, all[size_t(r)*W + 2*K + 5]);
+        cwMaxAll = std::max(cwMaxAll, all[size_t(r)*W + 2*K + 6]);
+        const double nt = all[size_t(r)*W + 2*K];
+        const double inst = all[size_t(r)*W + 2*K + 2];
+        ntMin = (nt < ntMin) ? nt : ntMin;
+        ntMax = (nt > ntMax) ? nt : ntMax;
+        instMin = (inst < instMin) ? inst : instMin;
+        instMax = (inst > instMax) ? inst : instMax;
+        switch (char(all[size_t(r)*W + 2*K + 1]))
+        {
+            case 'a': ++nPathA; break;
+            case 'b': ++nPathB; break;
+            case 'c': ++nPathC; break;
+            case 'n': ++nPathNone; break;
+            default: break;
+        }
+    }
+
+    if (readPath && (ntMin != ntMax || instMin != instMax))
+    {
+        FatalErrorInFunction
+            << "resume read of field " << fieldName_ << ": ranks disagree:"
+            << " nTimeSteps " << ntMin << " .. " << ntMax
+            << ", resume time instance " << instMin << " .. " << instMax
+            << exit(FatalError);
+    }
+
+    const bool dump =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsResumeDump",
+            false
+        );
+    if (dump)
+    {
+        const fileName dumpDir = time_.time().path()/"resumeCheck";
+        mkDir(dumpDir);
+        const fileName dumpFile =
+            dumpDir
+           /fileName
+            (
+                std::string(fieldName_.c_str()) + "." + phase + "."
+              + std::string(time_.time().timeName().c_str()) + ".rank"
+              + std::to_string(myRank) + ".txt"
+            );
+        std::ofstream df(dumpFile.c_str());
+        char line[512];
+        std::snprintf
+        (
+            line, sizeof(line), "nTimeSteps %.17e\n", double(nTimeSteps_)
+        );
+        df << line;
+        for (size_t k = 0; k < K; ++k)
+        {
+            std::snprintf
+            (
+                line, sizeof(line), "%s %.17e %.17e\n",
+                rows[k].name, rows[k].sum, rows[k].wsum
+            );
+            df << line;
+        }
+        if (!cwLocalUniform)
+        {
+            std::snprintf
+            (
+                line, sizeof(line), "cellSteps %.17e %.17e\n", cwSum, cwW
+            );
+            df << line;
+        }
+    }
+
+    auto index = [&](const char* name) -> size_t
+    {
+        for (size_t k = 0; k < nCellRows; ++k)
+        {
+            if (std::strcmp(rows[k].name, name) == 0)
+            {
+                return k;
+            }
+        }
+        return 0;
+    };
+
+    // Two groups of numbers: rankSum = sum over the ranks (what a following
+    // cross-rank reduction produces; the global value in owned layout), and
+    // for a replicated full layout rank0 = rank 0's own values (the reduced
+    // global values at a write).
+    auto group = [&](const int count) -> std::string
+    {
+        auto get = [&](const size_t row, const bool weighted) -> double
+        {
+            double s = 0;
+            for (int r = 0; r < count; ++r)
+            {
+                s += all[size_t(r)*W + 2*row + (weighted ? 1 : 0)];
+            }
+            return s;
+        };
+        double cellAll = 0, bnd = 0, bndW = 0;
+        for (size_t k = 0; k < nCellRows; ++k)
+        {
+            cellAll += get(k, false);
+        }
+        for (size_t k = nCellRows; k < K; ++k)
+        {
+            bnd += get(k, false);
+            bndW += get(k, true);
+        }
+        char b[1024];
+        std::snprintf
+        (
+            b, sizeof(b),
+            "dsmcNCum=%.12e dsmcMCum=%.12e dsmcLinearKECum=%.12e nCum=%.12e"
+            " cellAll=%.12e dsmcNCumW=%.12e bnd=%.12e bndW=%.12e",
+            get(index("dsmcNCum"), false),
+            get(index("dsmcMCum"), false),
+            get(index("dsmcLinearKECum"), false),
+            get(index("nCum"), false),
+            cellAll,
+            get(index("dsmcNCum"), true),
+            bnd,
+            bndW
+        );
+        return std::string(b);
+    };
+
+    if (Foam::dsmcIsPrintingRank())
+    {
+        std::string line =
+            "resumeCheck field=" + std::string(fieldName_.c_str())
+          + " phase=" + phase
+          + " layout=" + (ownedLayout ? "owned" : "full")
+          + " ranks=" + std::to_string(nRanks);
+        char b[128];
+        std::snprintf(b, sizeof(b), " nTimeSteps=%.17g", double(nTimeSteps_));
+        line += b;
+        if (readPath)
+        {
+            std::snprintf
+            (
+                b, sizeof(b), " readPaths(a=%d b=%d c=%d none=%d)",
+                nPathA, nPathB, nPathC, nPathNone
+            );
+            line += b;
+            line += " readInstance=" +
+                (
+                    (readPath == 'n' || resumeUsedInstance_.empty())
+                  ? std::string("-")
+                  : std::string(resumeUsedInstance_.c_str())
+                );
+            line += " startInstance=" +
+                (
+                    resumeStartInstance_.empty()
+                  ? std::string("-")
+                  : std::string(resumeStartInstance_.c_str())
+                );
+        }
+        line += " rankSum{" + group(nRanks) + "}";
+        if (cwMinAll != nTimeSteps_ || cwMaxAll != nTimeSteps_)
+        {
+            char cwbuf[256];
+            std::snprintf
+            (
+                cwbuf, sizeof(cwbuf), " cellSteps{sum=%.12e wsum=%.12e"
+                " min=%.17g max=%.17g}", cwSumAll, cwWAll, cwMinAll, cwMaxAll
+            );
+            line += cwbuf;
+        }
+        if (replicated && !ownedLayout)
+        {
+            line += " rank0{" + group(1) + "}";
+        }
+        Info<< line.c_str() << endl;
+    }
+}
+
+
+// cellwindow diagnostic: G[g] = sum over the ranks of diagShadow_[g], i.e.
+// the whole-window history of the parcels sampled in cell g whoever owned it
+void dsmcVolFields::windowDiagGlobalShadow(scalarField& G) const
+{
+    G = diagShadow_;
+    if (G.size())
+    {
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, G.begin(), int(G.size()), MPI_DOUBLE, MPI_SUM,
+            MPI_COMM_WORLD
+        );
+    }
+}
+
+
+// cellwindow: report at an output step (collective, owned mode only).  Always
+// one summary line (the averaging steps of the owned cells); the histogram of
+// the step counts with dsmcVolFieldsWindowHist or dsmcVolFieldsWindowDiag; the
+// shadow check with dsmcVolFieldsWindowDiag.
+void dsmcVolFields::windowReport(const char* phase)
+{
+    if (!ownedStorageActive_)
+    {
+        return;
+    }
+
+    const UList<label>& myCells = cloud_.replicatedMesh().myCells();
+    const label n = myCells.size();
+    const double T = nTimeSteps_;
+    const bool hist =
+        windowDiag_
+     || mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsWindowHist",
+            false
+        );
+
+    double v[6] = {0, 0, 0, 0, 0, 0};
+    double mn = T, mx = T;
     forAll(myCells, i)
     {
-        full[myCells[i]] = owned[i];
+        const double c = cellSteps(i);
+        v[0] += 1;
+        v[1] += c;
+        if (c < T)
+        {
+            v[2] += 1;
+        }
+        mn = (c < mn) ? c : mn;
+        mx = (c > mx) ? c : mx;
+        const double cum = dsmcNCum_[i];
+        v[5] += cum;
+        if (cum > 1e-3 && c > 0)
+        {
+            v[3] += cum/c;
+            v[4] += cum/c;
+        }
+        else
+        {
+            v[4] += 0.001;
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, v, 6, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &mn, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, &mx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    if (Foam::dsmcIsPrintingRank())
+    {
+        char b[768];
+        std::snprintf
+        (
+            b, sizeof(b),
+            "cellWindow field=%s phase=%s step=%d nTimeSteps=%.0f"
+            " ownedCells=%.0f cellsShorter=%.0f"
+            " steps(min/mean/max)=%.0f/%.3f/%.0f sumCum=%.12e"
+            " sumCumOverSteps=%.12e sumNMeanField=%.12e perCellWindow=%s",
+            fieldName_.c_str(), phase, int(time_.time().timeIndex()), T,
+            v[0], v[2], mn, (v[0] > 0 ? v[1]/v[0] : 0.0), mx, v[5], v[3],
+            v[4], (cellWindowStart_.size() ? "on" : "off")
+        );
+        Info<< b << endl;
+    }
+
+    const label Tint = label(T + 0.5);
+    std::vector<double> histCount;
+    std::vector<double> histShadow;
+    const bool doHist = hist && Tint >= 0 && Tint <= 5000000;
+    if (doHist)
+    {
+        histCount.assign(size_t(Tint) + 1, 0.0);
+        histShadow.assign(size_t(Tint) + 1, 0.0);
+    }
+
+    // shadow check
+    double mism = 0, maxDiff = 0, shadowTotal = 0;
+    scalarField G;
+    if (windowDiag_)
+    {
+        windowDiagGlobalShadow(G);
+        forAll(G, g)
+        {
+            shadowTotal += G[g];
+        }
+    }
+
+    if (doHist)
+    {
+        forAll(myCells, i)
+        {
+            const label c = label(cellSteps(i) + 0.5);
+            if (c >= 0 && c <= Tint)
+            {
+                histCount[size_t(c)] += 1;
+                if (windowDiag_)
+                {
+                    histShadow[size_t(c)] += G[myCells[i]];
+                }
+            }
+        }
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, histCount.data(), int(histCount.size()), MPI_DOUBLE,
+            MPI_SUM, MPI_COMM_WORLD
+        );
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, histShadow.data(), int(histShadow.size()),
+            MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD
+        );
+        if (Foam::dsmcIsPrintingRank())
+        {
+            std::string line =
+                "cellWindowHist field=" + std::string(fieldName_.c_str())
+              + " phase=" + phase + " (steps:cells)";
+            char b[64];
+            for (size_t c = 0; c < histCount.size(); ++c)
+            {
+                if (histCount[c] > 0)
+                {
+                    std::snprintf(b, sizeof(b), " %zu:%.0f", c, histCount[c]);
+                    line += b;
+                }
+            }
+            Info<< line.c_str() << endl;
+        }
+    }
+
+    if (windowDiag_)
+    {
+        forAll(myCells, i)
+        {
+            const label g = myCells[i];
+            const double expected = G[g] - diagBase_[g];
+            const double d = std::fabs(double(dsmcNCum_[i]) - expected);
+            if (d > 1e-9*(1.0 + std::fabs(expected)))
+            {
+                mism += 1;
+            }
+            maxDiff = (d > maxDiff) ? d : maxDiff;
+        }
+        double dropped = diagDropped_;
+        double mm[2] = {mism, dropped};
+        MPI_Allreduce(MPI_IN_PLACE, mm, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &maxDiff, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD
+        );
+
+        // total parcels sampled per step (summed over the ranks) and the
+        // window-weighted mean particle count
+        std::vector<double> S(diagStepSampled_.size());
+        double minLocal = 0;
+        forAll(diagStepSampled_, k)
+        {
+            S[size_t(k)] = diagStepSampled_[k];
+            minLocal = (S[size_t(k)] < minLocal) ? S[size_t(k)] : minLocal;
+        }
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &minLocal, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD
+        );
+        const bool haveSteps =
+            minLocal >= 0 && label(S.size()) == Tint && Tint > 0;
+        double sampledTotal = -1, ew = -1;
+        if (haveSteps)
+        {
+            MPI_Allreduce
+            (
+                MPI_IN_PLACE, S.data(), int(S.size()), MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD
+            );
+            std::vector<double> cumS(S.size() + 1, 0.0);
+            for (size_t k = 0; k < S.size(); ++k)
+            {
+                cumS[k + 1] = cumS[k] + S[k];
+            }
+            sampledTotal = cumS[S.size()];
+            ew = 0;
+            if (doHist && shadowTotal > 0 && cellWindowStart_.size())
+            {
+                for (label c = 1; c <= Tint; ++c)
+                {
+                    const double w = histShadow[size_t(c)];
+                    if (w > 0)
+                    {
+                        const label s = Tint - c;
+                        ew +=
+                            w/shadowTotal
+                           *(cumS[size_t(Tint)] - cumS[size_t(s)])/double(c);
+                    }
+                }
+            }
+        }
+
+        if (Foam::dsmcIsPrintingRank())
+        {
+            char b[768];
+            std::snprintf
+            (
+                b, sizeof(b),
+                "windowCheck field=%s phase=%s step=%d nTimeSteps=%.0f"
+                " mismatches=%.0f maxAbsDiff=%.6e shadowTotal=%.12e"
+                " sampledTotal=%.12e dropped=%.12e sumCumOverSteps=%.12e"
+                " Ew=%.12e",
+                fieldName_.c_str(), phase, int(time_.time().timeIndex()), T,
+                mm[0], maxDiff, shadowTotal, sampledTotal, mm[1], v[3], ew
+            );
+            Info<< b << endl;
+        }
     }
 }
 
@@ -3020,57 +6275,164 @@ static void gatherOwnedEntries
 }
 
 
-// M4: temporarily expand an owned-size cumulative array to the full-mesh
-// layout in place; the owned values are kept in `backup` for the restore.
-template<class Type>
-static void expandOwnedToFull
+// mem24 S1: allocate every per-cell cumulative array with n zeroed entries.
+// clear() before setSize() so a re-allocation (DLB owner change) never holds
+// the old and the new array at the same time.  Values are identical to the
+// pre-S1 ctor / createField / initOwnedStorage allocations; the only
+// differences are the point in time and (full layout) that speciesTvib_ keeps
+// the uninitialised allocation createField() used to make.
+void dsmcVolFields::allocateCumArrays
 (
-    Field<Type>& f,
-    Field<Type>& backup,
-    const UList<label>& myCells
+    const label n,
+    const bool ownedLayout,
+    const char* scalarMark,
+    const char* speciesMark
 )
 {
-    backup = f;
-    Field<Type> full(myCells.size(), pTraits<Type>::zero);
-    forAll(myCells, i)
+    auto resetScalar = [n](scalarField& f, bool active)
     {
-        full[myCells[i]] = backup[i];
+        f.clear();
+        if (active) f.setSize(n, 0.0);
+    };
+    resetScalar(dsmcNCum_, true);
+    resetScalar(nCum_, true);
+    resetScalar(dsmcNElecLvlCum_, keepDeadCumArrays());
+    resetScalar(dsmcMCum_, allocateHeatFluxCumArrays());
+    resetScalar(mCum_, true);
+    resetScalar(dsmcLinearKECum_, keepDeadCumArrays());
+    resetScalar(linearKECum_, true);
+    resetScalar(dsmcErotCum_, true);
+    resetScalar(dsmcZetaRotCum_, true);
+    resetScalar(dsmcMuuCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMuvCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMuwCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMvvCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMvwCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMwwCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMccCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMccuCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMccvCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcMccwCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcEuCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcEvCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcEwCum_, allocateHeatFluxCumArrays());
+    resetScalar(dsmcECum_, allocateHeatFluxCumArrays());
+    resetScalar(zetaVib_, true);
+    resetScalar(dsmcNClassICum_, allocateClassificationCumArrays());
+    resetScalar(dsmcNClassIICum_, allocateClassificationCumArrays());
+    resetScalar(dsmcNClassIIICum_, allocateClassificationCumArrays());
+    resetScalar(collisionSeparation_, allocateMeanFreePathCumArrays());
+    resetScalar(dsmcNCollsCum_, allocateMeanFreePathCumArrays());
+    dsmcMomentumCum_.clear();
+    if (keepDeadCumArrays())
+    {
+        dsmcMomentumCum_.setSize(n, vector::zero);
     }
-    f.transfer(full);
+    momentumCum_.clear();
+    momentumCum_.setSize(n, vector::zero);
+
+    dsmcMemProfile::mark(scalarMark);
+
+    forAll(dsmcNSpeciesCum_, i)
+    {
+        dsmcNSpeciesCum_[i].clear();
+        dsmcNSpeciesCum_[i].setSize(n, 0.0);
+        nSpeciesCum_[i].clear();
+        nSpeciesCum_[i].setSize(n, 0.0);
+        if (keepDeadCumArrays())
+        {
+            dsmcMccSpeciesCum_[i].clear();
+            dsmcMccSpeciesCum_[i].setSize(n, 0.0);
+        }
+        if (allocateOutputScratchArrays())
+        {
+            speciesMfp_[i].clear();
+            speciesMfp_[i].setSize(n, 0.0);
+            speciesMcr_[i].clear();
+            speciesMcr_[i].setSize(n, 0.0);
+        }
+        if (keepDeadCumArrays())
+        {
+            speciesTvib_[i].clear();
+            if (ownedLayout)
+            {
+                speciesTvib_[i].setSize(n, 0.0);
+            }
+            else
+            {
+                speciesTvib_[i].setSize(n);
+            }
+            dsmcSpeciesEelecCum_[i].clear();
+            dsmcSpeciesEelecCum_[i].setSize(n, 0.0);
+            dsmcNGrndElecLvlSpeciesCum_[i].clear();
+            dsmcNGrndElecLvlSpeciesCum_[i].setSize(n, 0.0);
+            dsmcN1stElecLvlSpeciesCum_[i].clear();
+            dsmcN1stElecLvlSpeciesCum_[i].setSize(n, 0.0);
+        }
+
+        forAll(dsmcSpeciesEvibModCum_[i], mod)
+        {
+            dsmcSpeciesEvibModCum_[i][mod].clear();
+            dsmcSpeciesEvibModCum_[i][mod].setSize(n, 0.0);
+        }
+    }
+
+    dsmcMemProfile::mark(speciesMark);
+
+    cumStorageAllocated_ = true;
 }
 
 
-template<class Type>
-static void expandOwnedListToFull
-(
-    List<Field<Type>>& fs,
-    List<Field<Type>>& backups,
-    const UList<label>& myCells
-)
+// cellwindow: owner change with per-cell windows.  The persistent
+// accumulators (the resume set, visitResumeCellArrays) are re-allocated one
+// array at a time (old and new copy of one array exist together, as in
+// allocateCumArrays after its clear()); entries of cells that stay are
+// copied, arriving cells start at zero.  The output scratch arrays are not
+// accumulators (zeroed here as at every re-allocation).
+void dsmcVolFields::remapCumArrays(const labelList& keepOld, const label n)
 {
-    backups.setSize(fs.size());
-    forAll(fs, i)
-    {
-        expandOwnedToFull(fs[i], backups[i], myCells);
-    }
+    ResumeRemapCellOp op(keepOld, n);
+    visitResumeCellArrays(op);
+    resetOwnedScratch(n);
+    dsmcMemProfile::mark("dsmcVolFields initOwnedStorage: cum arrays remapped (cell windows kept)");
+    cumStorageAllocated_ = true;
 }
 
 
-template<class Type>
-static void restoreOwnedList
-(
-    List<Field<Type>>& fs,
-    const List<Field<Type>>& backups
-)
+void dsmcVolFields::resetOwnedScratch(const label n)
 {
-    forAll(backups, i)
+    zetaVib_.clear();
+    zetaVib_.setSize(n, 0.0);
+    if (!measureClassifications_ && allocateClassificationCumArrays())
     {
-        restoreField(fs[i], backups[i]);
+        dsmcNClassICum_.clear();
+        dsmcNClassICum_.setSize(n, 0.0);
+        dsmcNClassIICum_.clear();
+        dsmcNClassIICum_.setSize(n, 0.0);
+        dsmcNClassIIICum_.clear();
+        dsmcNClassIIICum_.setSize(n, 0.0);
     }
+
+    forAll(speciesIds_, i)
+    {
+        if (allocateOutputScratchArrays())
+        {
+            speciesMfp_[i].clear();
+            speciesMfp_[i].setSize(n, 0.0);
+            speciesMcr_[i].clear();
+            speciesMcr_[i].setSize(n, 0.0);
+        }
+        if (keepDeadCumArrays())
+        {
+            speciesTvib_[i].clear();
+            speciesTvib_[i].setSize(n, 0.0);
+        }
+    }
+
 }
 
 
-void dsmcVolFields::initOwnedStorage()
+void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMigrate)
 {
     const bool ownedMode =
         cloud_.replicatedMeshActive()
@@ -3078,10 +6440,37 @@ void dsmcVolFields::initOwnedStorage()
 
     if (!ownedMode)
     {
-        if (pendingResumeReadIn_)
+        // mem24 S1: ownership was unknown at createField() (replicated mesh
+        // not yet built) or the run is not in owned mode: the arrays are
+        // allocated at full size here at the latest, i.e. before their
+        // first use (calculateField/resetField both call this first).
+        if (!cumStorageAllocated_)
+        {
+            allocateCumArrays
+            (
+                mesh_.nCells(),
+                false,
+                "dsmcVolFields initOwnedStorage: scalar/vector cum arrays allocated full-size",
+                "dsmcVolFields initOwnedStorage: per-species cum arrays allocated full-size"
+            );
+        }
+
+        if (applyResume && pendingResumeReadIn_)
         {
             pendingResumeReadIn_ = false;
-            readIn();
+            const bool gotRoot = readIn();
+
+            // avgfix (F-A): the root file holds the global sums (identical on
+            // every rank); in a replicated full layout every rank's arrays
+            // are summed over the ranks at the next output, so each rank may
+            // keep only the entries of the cells / faces it owns now
+            if (gotRoot && cloud_.replicatedMeshActive())
+            {
+                maskCellsToOwned();
+                maskBoundaryToOwnedFaces();
+            }
+
+            resumeCheck("read", gotRoot ? 'c' : 'n');
         }
         return;
     }
@@ -3095,27 +6484,195 @@ void dsmcVolFields::initOwnedStorage()
     (
         ownedStorageOwnerVersion_ == ownerVersion
      && dsmcNCum_.size() == myCells.size()
-     && !pendingResumeReadIn_
+     && !(applyResume && pendingResumeReadIn_)
     )
     {
         return;
+    }
+
+    // cellwindow: an owner change (or a first owned allocation) is not the
+    // same as the pending resume read of the first sampling call, which
+    // re-allocates the (still empty) arrays at the same owner version
+    const bool wasOwned = ownedStorageActive_;
+    const bool ownerChanged =
+        ownedStorageOwnerVersion_ != ownerVersion
+     || dsmcNCum_.size() != myCells.size();
+    const bool keepWindows =
+        cellWindowEnabled_
+     && wasOwned
+     && cumStorageAllocated_
+     && ownerChanged
+     && ownedCellsLayout_.size() == dsmcNCum_.size();
+
+    // cellwindow: new owned index -> old owned index of the cells that stay
+    // on this rank (found through the OLD global-to-owned map, before it is
+    // rebuilt; an entry of a cell that left earlier is stale and is
+    // recognised by the old layout list not holding the cell at that index)
+    labelList keepOld;
+    label nKept = 0;
+    double oldCumSum = 0;
+    if (keepWindows || (windowDiag_ && wasOwned && ownerChanged))
+    {
+        label oldSlot = 0;
+        keepOld.setSize(myCells.size(), -1);
+        forAll(myCells, i)
+        {
+            const label g = myCells[i];
+            // Merge against the saved ascending layout. The cloud index can
+            // already describe the new partition when migration starts.
+            while (sharedIndex_ && oldSlot < ownedCellsLayout_.size()
+                && ownedCellsLayout_[oldSlot] < g) ++oldSlot;
+            const label o = sharedIndex_ ? oldSlot :
+                (g >= 0 && g < toOwnedCell_.size()) ? toOwnedCell_[g] : -1;
+            if
+            (
+                o >= 0
+             && o < ownedCellsLayout_.size()
+             && ownedCellsLayout_[o] == g
+            )
+            {
+                keepOld[i] = o;
+                ++nKept;
+            }
+        }
+        forAll(dsmcNCum_, o)
+        {
+            oldCumSum += dsmcNCum_[o];
+        }
     }
 
     ownedStorageActive_ = true;
     ownedStorageOwnerVersion_ = ownerVersion;
 
     // Rebuild the global-cell -> owned-index mapping.
-    toOwnedCell_.setSize(mesh_.nCells(), -1);
-    forAll(myCells, i)
+    if (cloud_.collisionRemainderOwned()
+     && mesh_.time().controlDict().lookupOrDefault<bool>("dsmcVolFieldsShareOwnedIndex", false))
     {
-        toOwnedCell_[myCells[i]] = i;
+        if (!sharedIndex_)
+            Info<< "sec32b_owned_index_share: enabled=1" << endl;
+        sharedIndex_ = &cloud_.ownedCellIndex();
+        toOwnedCell_.clear();
+    }
+    else
+    {
+        sharedIndex_ = nullptr;
+        toOwnedCell_.setSize(mesh_.nCells(), -1);
+        forAll(myCells, i) toOwnedCell_[myCells[i]] = i;
     }
 
-    // First owned allocation (ctor storage is full-size and zeroed) or
-    // re-allocation after a DLB owner reassignment: per-cell history cannot
-    // be remapped onto the new owned layout, so the averaging window
-    // restarts here (memory_opt.md M4 step 1, accepted cost).
+    dsmcMemProfile::mark("dsmcVolFields initOwnedStorage: realloc begin (toOwnedCell_ built)");
+
+    const bool migratedEffective = keepWindows && migrateAccumulatorsEnabled_ && allowMigrate;
+    long long globalSendTotal = 0;
+    label migratedArrays = 0;
+    double migrateWall = 0;
+    bool zeroStep = false;
+    if (migratedEffective)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        long long localSend = 0;
+        forAll(ownedCellsLayout_, o)
+        {
+            const label g = ownedCellsLayout_[o];
+            if (g < 0 || g >= mesh_.nCells())
+            {
+                FatalErrorInFunction << "Old global cell out of range: " << g << exit(FatalError);
+            }
+            const label owner = replMesh.cellOwner()[g];
+            if (owner < 0 || owner >= replMesh.nProcs())
+            {
+                FatalErrorInFunction << "Invalid owner " << owner << " of cell " << g
+                    << exit(FatalError);
+            }
+            if (owner != replMesh.myRank()) ++localSend;
+        }
+        double maxSteps = nTimeSteps_;
+        MPI_Allreduce(MPI_IN_PLACE, &maxSteps, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(&localSend, &globalSendTotal, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        zeroStep = maxSteps <= 0;
+        if (zeroStep)
+        {
+            allocateCumArrays(myCells.size(), true, "zero-step scalar/vector allocation",
+                "zero-step species allocation");
+            cellWindowStart_.clear();
+            cellWindowStart_.setSize(myCells.size(), 0.0);
+        }
+        else if (globalSendTotal == 0)
+        {
+            cellWindowStart_.setSize(ownedCellsLayout_.size(), 0.0);
+            ResumeRemapCellOp local(keepOld, myCells.size());
+            local("cellWindowStart", cellWindowStart_);
+            remapCumArrays(keepOld, myCells.size());
+        }
+        else
+        {
+            CellMigrationPlan plan(replMesh, ownedCellsLayout_, OwnedLookup{toOwnedCell_, sharedIndex_}, keepOld, nKept);
+            ResumeMigrateCellOp op(plan, keepOld, ownedCellsLayout_.size());
+            visitResumeCellArrays(op);
+            cellWindowStart_.setSize(ownedCellsLayout_.size(), 0.0);
+            op("cellWindowStart", cellWindowStart_);
+            if (dsmcMemProfile::observeVma)
+            {
+                dsmcMemProfile::Members scratch;
+                dsmcMemProfile::member(scratch, "dlb_scratch.op.sendBuf", op.sendBuf.data(), op.sendBuf.size(), op.sendBuf.capacity());
+                dsmcMemProfile::member(scratch, "dlb_scratch.op.recvBuf", op.recvBuf.data(), op.recvBuf.size(), op.recvBuf.capacity());
+                dsmcMemProfile::member(scratch, "dlb_scratch.plan.sendOldIdx", plan.sendOldIdx.data(), plan.sendOldIdx.size(), plan.sendOldIdx.capacity());
+                dsmcMemProfile::member(scratch, "dlb_scratch.plan.recvNewIdx", plan.recvNewIdx.data(), plan.recvNewIdx.size(), plan.recvNewIdx.capacity());
+                dsmcMemProfile::peak("accumulator_allocated", scratch);
+            }
+            migratedArrays = op.arrays;
+            resetOwnedScratch(myCells.size());
+        }
+        if (dsmcMemProfile::observeVma && migratedArrays) dsmcMemProfile::peak("accumulator_released");
+        migrateWall = std::chrono::duration<double>
+            (std::chrono::steady_clock::now() - start).count();
+        MPI_Allreduce(MPI_IN_PLACE, &migrateWall, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    }
+    else if (keepWindows)
+    {
+        // cellwindow (memory_opt.md 27.10): the cells that stay on this rank
+        // keep their accumulators and their averaging window, a cell that
+        // arrives starts a new window now, a departed cell is dropped.
+        // nTimeSteps_ keeps counting (it is the step count since the last
+        // reset, the same on every rank).  The boundary accumulators are
+        // per-face, accumulated on whichever rank moved the parcel, and
+        // summed over the ranks at output: they do not depend on the owner
+        // map and keep the whole window.
+        scalarField newStart(myCells.size(), nTimeSteps_);
+        if (cellWindowStart_.size() == dsmcNCum_.size())
+        {
+            forAll(keepOld, i)
+            {
+                if (keepOld[i] >= 0)
+                {
+                    newStart[i] = cellWindowStart_[keepOld[i]];
+                }
+            }
+        }
+        else
+        {
+            forAll(keepOld, i)
+            {
+                if (keepOld[i] >= 0)
+                {
+                    newStart[i] = 0.0;
+                }
+            }
+        }
+
+        remapCumArrays(keepOld, myCells.size());
+
+        cellWindowStart_.transfer(newStart);
+    }
+    else
+    {
+    // First owned allocation (createField, nothing allocated before) or
+    // re-allocation after a DLB owner reassignment with
+    // dsmcVolFieldsCellWindow false: per-cell history is not remapped onto
+    // the new owned layout, so the averaging window restarts here
+    // (memory_opt.md M4 step 1).
     nTimeSteps_ = 0.0;
+    diagStepSampled_.clear();
 
     // The boundary accumulators share nTimeSteps_ as their averaging-window
     // denominator (qBF_/nAvTimeSteps etc. at output).  They are per-face
@@ -3161,132 +6718,243 @@ void dsmcVolFields::initOwnedStorage()
         }
     }
 
-    dsmcNCum_ = scalarField(myCells.size(), 0.0);
-    nCum_ = scalarField(myCells.size(), 0.0);
-    dsmcNElecLvlCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMCum_ = scalarField(myCells.size(), 0.0);
-    mCum_ = scalarField(myCells.size(), 0.0);
-    dsmcLinearKECum_ = scalarField(myCells.size(), 0.0);
-    linearKECum_ = scalarField(myCells.size(), 0.0);
-    dsmcErotCum_ = scalarField(myCells.size(), 0.0);
-    dsmcZetaRotCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMuuCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMuvCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMuwCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMvvCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMvwCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMwwCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMccCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMccuCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMccvCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMccwCum_ = scalarField(myCells.size(), 0.0);
-    dsmcEuCum_ = scalarField(myCells.size(), 0.0);
-    dsmcEvCum_ = scalarField(myCells.size(), 0.0);
-    dsmcEwCum_ = scalarField(myCells.size(), 0.0);
-    dsmcECum_ = scalarField(myCells.size(), 0.0);
-    zetaVib_ = scalarField(myCells.size(), 0.0);
-    dsmcNClassICum_ = scalarField(myCells.size(), 0.0);
-    dsmcNClassIICum_ = scalarField(myCells.size(), 0.0);
-    dsmcNClassIIICum_ = scalarField(myCells.size(), 0.0);
-    collisionSeparation_ = scalarField(myCells.size(), 0.0);
-    dsmcNCollsCum_ = scalarField(myCells.size(), 0.0);
-    dsmcMomentumCum_ = vectorField(myCells.size(), vector::zero);
-    momentumCum_ = vectorField(myCells.size(), vector::zero);
+    allocateCumArrays
+    (
+        myCells.size(),
+        true,
+        "dsmcVolFields initOwnedStorage: scalar/vector cum arrays allocated owned-size",
+        "dsmcVolFields initOwnedStorage: per-species cum arrays allocated owned-size"
+    );
 
-    forAll(dsmcNSpeciesCum_, i)
+    if (cellWindowEnabled_)
     {
-        dsmcNSpeciesCum_[i] = scalarField(myCells.size(), 0.0);
-        nSpeciesCum_[i] = scalarField(myCells.size(), 0.0);
-        dsmcMccSpeciesCum_[i] = scalarField(myCells.size(), 0.0);
-        speciesMfp_[i] = scalarField(myCells.size(), 0.0);
-        speciesMcr_[i] = scalarField(myCells.size(), 0.0);
-        speciesTvib_[i] = scalarField(myCells.size(), 0.0);
-        dsmcSpeciesEelecCum_[i] = scalarField(myCells.size(), 0.0);
-        dsmcNGrndElecLvlSpeciesCum_[i] = scalarField(myCells.size(), 0.0);
-        dsmcN1stElecLvlSpeciesCum_[i] = scalarField(myCells.size(), 0.0);
+        cellWindowStart_.clear();
+        cellWindowStart_.setSize(myCells.size(), 0.0);
+    }
+    }   // keepWindows
 
-        forAll(dsmcSpeciesEvibModCum_[i], mod)
+    if (cellWindowEnabled_)
+    {
+        ownedCellsLayout_.setSize(myCells.size());
+        forAll(myCells, i)
         {
-            dsmcSpeciesEvibModCum_[i][mod] =
-                scalarField(myCells.size(), 0.0);
+            ownedCellsLayout_[i] = myCells[i];
         }
     }
 
-    if (pendingResumeReadIn_)
+    // cellwindow: one summary line per owner change (collective)
+    if (wasOwned && ownerChanged)
     {
-        pendingResumeReadIn_ = false;
-        readIn();
-
-        // A resume file written by an earlier full-size layout holds
-        // full-mesh lists: keep only the owned entries.
-        if (dsmcNCum_.size() != myCells.size())
+        double sums[3] = {double(myCells.size()), double(nKept), oldCumSum};
+        MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        if (Foam::dsmcIsPrintingRank())
         {
-            gatherOwnedEntries(dsmcNCum_, myCells);
-            gatherOwnedEntries(nCum_, myCells);
-            gatherOwnedEntries(dsmcNElecLvlCum_, myCells);
-            gatherOwnedEntries(dsmcMCum_, myCells);
-            gatherOwnedEntries(mCum_, myCells);
-            gatherOwnedEntries(dsmcLinearKECum_, myCells);
-            gatherOwnedEntries(linearKECum_, myCells);
-            gatherOwnedEntries(dsmcErotCum_, myCells);
-            gatherOwnedEntries(dsmcZetaRotCum_, myCells);
-            gatherOwnedEntries(dsmcMuuCum_, myCells);
-            gatherOwnedEntries(dsmcMuvCum_, myCells);
-            gatherOwnedEntries(dsmcMuwCum_, myCells);
-            gatherOwnedEntries(dsmcMvvCum_, myCells);
-            gatherOwnedEntries(dsmcMvwCum_, myCells);
-            gatherOwnedEntries(dsmcMwwCum_, myCells);
-            gatherOwnedEntries(dsmcMccCum_, myCells);
-            gatherOwnedEntries(dsmcMccuCum_, myCells);
-            gatherOwnedEntries(dsmcMccvCum_, myCells);
-            gatherOwnedEntries(dsmcMccwCum_, myCells);
-            gatherOwnedEntries(dsmcEuCum_, myCells);
-            gatherOwnedEntries(dsmcEvCum_, myCells);
-            gatherOwnedEntries(dsmcEwCum_, myCells);
-            gatherOwnedEntries(dsmcECum_, myCells);
-            gatherOwnedEntries(zetaVib_, myCells);
-            gatherOwnedEntries(dsmcNClassICum_, myCells);
-            gatherOwnedEntries(dsmcNClassIICum_, myCells);
-            gatherOwnedEntries(dsmcNClassIIICum_, myCells);
-            gatherOwnedEntries(collisionSeparation_, myCells);
-            gatherOwnedEntries(dsmcNCollsCum_, myCells);
-            gatherOwnedEntries(dsmcMomentumCum_, myCells);
-            gatherOwnedEntries(momentumCum_, myCells);
-
-            forAll(dsmcNSpeciesCum_, i)
+            Info<< "cellWindow field=" << fieldName_ << " owner change at"
+                << " step " << time_.time().timeIndex()
+                << (migratedEffective ? " (migrated)" :
+                    keepWindows ? " (per-cell windows)" : " (whole-window restart)")
+                << ": owned cells " << label(sums[0]) << ", kept on their rank "
+                << (keepWindows ? label(sums[1]) : label(0))
+                << ", arrived "
+                << (keepWindows ? label(sums[0] - sums[1]) : label(sums[0]))
+                << ", nTimeSteps " << nTimeSteps_;
+            if (migratedEffective)
             {
-                gatherOwnedEntries(dsmcNSpeciesCum_[i], myCells);
-                gatherOwnedEntries(nSpeciesCum_[i], myCells);
-                gatherOwnedEntries(dsmcMccSpeciesCum_[i], myCells);
-                gatherOwnedEntries(speciesMfp_[i], myCells);
-                gatherOwnedEntries(speciesMcr_[i], myCells);
-                gatherOwnedEntries(speciesTvib_[i], myCells);
-                gatherOwnedEntries(dsmcSpeciesEelecCum_[i], myCells);
-                gatherOwnedEntries(dsmcNGrndElecLvlSpeciesCum_[i], myCells);
-                gatherOwnedEntries(dsmcN1stElecLvlSpeciesCum_[i], myCells);
+                Info<< ", migratedCells " << label(globalSendTotal)
+                    << ", migratedArrays " << migratedArrays
+                    << ", migrateWall " << migrateWall << " s"
+                    << (zeroStep ? " (zero-step skip)" : "");
+            }
+            Info<< endl;
+        }
+    }
 
-                forAll(dsmcSpeciesEvibModCum_[i], mod)
+    // cellwindow diagnostic: shadow bookkeeping (collective)
+    if (windowDiag_)
+    {
+        if (!wasOwned)
+        {
+            diagShadow_.setSize(mesh_.nCells(), 0.0);
+            diagBase_.setSize(mesh_.nCells(), 0.0);
+        }
+        else if (ownerChanged)
+        {
+            scalarField G;
+            windowDiagGlobalShadow(G);
+            double newCumSum = 0;
+            forAll(dsmcNCum_, o)
+            {
+                newCumSum += dsmcNCum_[o];
+            }
+            diagDropped_ += oldCumSum - newCumSum;
+            forAll(myCells, i)
+            {
+                if (!keepWindows || (!migratedEffective && keepOld[i] < 0))
                 {
-                    gatherOwnedEntries
-                    (
-                        dsmcSpeciesEvibModCum_[i][mod],
-                        myCells
-                    );
+                    diagBase_[myCells[i]] = G[myCells[i]];
                 }
             }
         }
     }
+
+    if (applyResume && pendingResumeReadIn_)
+    {
+        pendingResumeReadIn_ = false;
+
+        // avgfix: (a)/(b) per-rank owned-layout files of processor-write
+        // mode; (c) no per-rank file: the root full-layout file written by
+        // the other modes
+        char readPath = 'c';
+        if (!readResumeOwned(readPath))
+        {
+            const bool gotRoot = readIn();
+            readPath = gotRoot ? 'c' : 'n';
+
+            // A resume file written by an earlier full-size layout holds
+            // full-mesh lists: keep only the owned entries.
+            if (dsmcNCum_.size() != myCells.size())
+            {
+                gatherOwnedEntries(dsmcNCum_, myCells);
+                gatherOwnedEntries(nCum_, myCells);
+                if (keepDeadCumArrays())
+                {
+                    gatherOwnedEntries(dsmcNElecLvlCum_, myCells);
+                }
+                if (allocateHeatFluxCumArrays())
+                {
+                    gatherOwnedEntries(dsmcMCum_, myCells);
+                }
+                gatherOwnedEntries(mCum_, myCells);
+                if (keepDeadCumArrays())
+                {
+                    gatherOwnedEntries(dsmcLinearKECum_, myCells);
+                }
+                gatherOwnedEntries(linearKECum_, myCells);
+                gatherOwnedEntries(dsmcErotCum_, myCells);
+                gatherOwnedEntries(dsmcZetaRotCum_, myCells);
+                if (allocateHeatFluxCumArrays())
+                {
+                    gatherOwnedEntries(dsmcMuuCum_, myCells);
+                    gatherOwnedEntries(dsmcMuvCum_, myCells);
+                    gatherOwnedEntries(dsmcMuwCum_, myCells);
+                    gatherOwnedEntries(dsmcMvvCum_, myCells);
+                    gatherOwnedEntries(dsmcMvwCum_, myCells);
+                    gatherOwnedEntries(dsmcMwwCum_, myCells);
+                    gatherOwnedEntries(dsmcMccCum_, myCells);
+                    gatherOwnedEntries(dsmcMccuCum_, myCells);
+                    gatherOwnedEntries(dsmcMccvCum_, myCells);
+                    gatherOwnedEntries(dsmcMccwCum_, myCells);
+                    gatherOwnedEntries(dsmcEuCum_, myCells);
+                    gatherOwnedEntries(dsmcEvCum_, myCells);
+                    gatherOwnedEntries(dsmcEwCum_, myCells);
+                    gatherOwnedEntries(dsmcECum_, myCells);
+                }
+                gatherOwnedEntries(zetaVib_, myCells);
+                if (allocateClassificationCumArrays())
+                {
+                    gatherOwnedEntries(dsmcNClassICum_, myCells);
+                    gatherOwnedEntries(dsmcNClassIICum_, myCells);
+                    gatherOwnedEntries(dsmcNClassIIICum_, myCells);
+                }
+                if (allocateMeanFreePathCumArrays())
+                {
+                    gatherOwnedEntries(collisionSeparation_, myCells);
+                    gatherOwnedEntries(dsmcNCollsCum_, myCells);
+                }
+                if (keepDeadCumArrays())
+                {
+                    gatherOwnedEntries(dsmcMomentumCum_, myCells);
+                }
+                gatherOwnedEntries(momentumCum_, myCells);
+
+                forAll(dsmcNSpeciesCum_, i)
+                {
+                    gatherOwnedEntries(dsmcNSpeciesCum_[i], myCells);
+                    gatherOwnedEntries(nSpeciesCum_[i], myCells);
+                    if (keepDeadCumArrays())
+                    {
+                        gatherOwnedEntries(dsmcMccSpeciesCum_[i], myCells);
+                    }
+                    if (allocateOutputScratchArrays())
+                    {
+                        gatherOwnedEntries(speciesMfp_[i], myCells);
+                        gatherOwnedEntries(speciesMcr_[i], myCells);
+                    }
+                    if (keepDeadCumArrays())
+                    {
+                        gatherOwnedEntries(speciesTvib_[i], myCells);
+                        gatherOwnedEntries(dsmcSpeciesEelecCum_[i], myCells);
+                        gatherOwnedEntries(dsmcNGrndElecLvlSpeciesCum_[i], myCells);
+                        gatherOwnedEntries(dsmcN1stElecLvlSpeciesCum_[i], myCells);
+                    }
+
+                    forAll(dsmcSpeciesEvibModCum_[i], mod)
+                    {
+                        gatherOwnedEntries
+                        (
+                            dsmcSpeciesEvibModCum_[i][mod],
+                            myCells
+                        );
+                    }
+                }
+            }
+
+            // The boundary arrays of that file are global sums (identical on
+            // every rank), and they are summed over the ranks again at the
+            // next output: keep only the faces this rank owns.
+            maskBoundaryToOwnedFaces();
+        }
+
+        // cellwindow diagnostic: the history read from the resume file is
+        // the shadow history of the cells (on their owner); the step totals
+        // of the earlier run are unknown
+        if (windowDiag_)
+        {
+            diagShadow_ = 0.0;
+            diagBase_ = 0.0;
+            forAll(myCells, i)
+            {
+                diagShadow_[myCells[i]] = dsmcNCum_[i];
+            }
+            diagStepSampled_.clear();
+            for (label s = 0; s < label(nTimeSteps_); ++s)
+            {
+                diagStepSampled_.append(-1.0);
+            }
+        }
+
+        resumeCheck("read", readPath);
+    }
 }
 
 
-void dsmcVolFields::readIn()
+bool dsmcVolFields::readIn()
 {
+    // avgfix: look in the instance the run started from first (a restart
+    // finds the file written at T there; the first sampling call is at
+    // T + deltaT and v1706 Time::findInstancePath cannot step back to T), then
+    // at the current time as before (resume files placed by hand there)
+    word readInstance = time_.time().timeName();
+    if
+    (
+        !resumeStartInstance_.empty()
+     && resumeStartInstance_ != readInstance
+     && isFile
+        (
+            time_.time().path()/fileName(resumeStartInstance_)/"uniform"
+           /fileName("resumeSampling_" + fieldName_)
+        )
+    )
+    {
+        readInstance = resumeStartInstance_;
+    }
+
     IOdictionary resumeSampling
     (
         IOobject
         (
             "resumeSampling_" + fieldName_,
-            time_.time().timeName(),
+            readInstance,
             "uniform",
             time_.time(),
             IOobject::READ_IF_PRESENT,
@@ -3295,6 +6963,12 @@ void dsmcVolFields::readIn()
         )
     );
     
+    if (resumeSampling.size() == 0 && !resumeSampling.filePath().empty())
+    {
+        FatalIOErrorInFunction(resumeSampling)
+            << "empty root resume checkpoint (missing required entry nTimeSteps) in "
+            << resumeSampling.filePath() << exit(FatalIOError);
+    }
     if (resumeSampling.size() > 0)
     {
         dictionary dict
@@ -3302,52 +6976,35 @@ void dsmcVolFields::readIn()
             resumeSampling.readStream(resumeSampling.filePath())
         );
 
-        dict.readIfPresent("nTimeSteps", nTimeSteps_);
-
-        // DSMC parcel related cumulative values
-        dict.readIfPresent("dsmcNCum", dsmcNCum_);
-        dict.readIfPresent("dsmcMCum", dsmcMCum_);
-
-        dict.readIfPresent("dsmcLinearKECum", dsmcLinearKECum_);
-        dict.readIfPresent("dsmcMomentumCum", dsmcMomentumCum_);
-        dict.readIfPresent("dsmcErotCum", dsmcErotCum_);
-        dict.readIfPresent("dsmcZetaRotCum", dsmcZetaRotCum_);
-        dict.readIfPresent("dsmcSpeciesEelecCum", dsmcSpeciesEelecCum_);
-        dict.readIfPresent("dsmcNSpeciesCum", dsmcNSpeciesCum_);
-        dict.readIfPresent("dsmcMccSpeciesCum", dsmcMccSpeciesCum_);
-        dict.readIfPresent("dsmcMuuCum", dsmcMuuCum_);
-        dict.readIfPresent("dsmcMuvCum", dsmcMuvCum_);
-        dict.readIfPresent("dsmcMuwCum", dsmcMuwCum_);
-        dict.readIfPresent("dsmcMvvCum", dsmcMvvCum_);
-        dict.readIfPresent("dsmcMvwCum", dsmcMvwCum_);
-        dict.readIfPresent("dsmcMwwCum", dsmcMwwCum_);
-        dict.readIfPresent("dsmcMccCum", dsmcMccCum_);
-        dict.readIfPresent("dsmcMccuCum", dsmcMccuCum_);
-        dict.readIfPresent("dsmcMccvCum", dsmcMccvCum_);
-        dict.readIfPresent("dsmcMccwCum", dsmcMccwCum_);
-        dict.readIfPresent("dsmcEuCum", dsmcEuCum_);
-        dict.readIfPresent("dsmcEvCum", dsmcEvCum_);
-        dict.readIfPresent("dsmcEwCum", dsmcEwCum_);
-        dict.readIfPresent("dsmcECum", dsmcECum_);
-        dict.readIfPresent("dsmcNElecLvlCum", dsmcNElecLvlCum_);
-        dict.readIfPresent
-        (
-            "dsmcNGrndElecLvlSpeciesCum",
-            dsmcNGrndElecLvlSpeciesCum_
-        );
-        dict.readIfPresent
-        (
-            "dsmcN1stElecLvlSpeciesCum",
-            dsmcN1stElecLvlSpeciesCum_
-        );
-        if (measureClassifications_)
+        if (dict.found("layout"))
         {
-          dict.readIfPresent("dsmcNClassICum", dsmcNClassICum_);
-          dict.readIfPresent("dsmcNClassIICum", dsmcNClassIICum_);
-          dict.readIfPresent("dsmcNClassIIICum", dsmcNClassIIICum_);
+            // avgfix: a per-rank file of owned mode (written by writeOutOwned)
+            // has the owned cell layout of the rank that wrote it; only an
+            // owned-mode run, which does not come through here, can read it.
+            FatalErrorInFunction
+                << "field " << fieldName_ << ": " << resumeSampling.filePath()
+                << " was written in owned layout (per-rank file of"
+                << " replicatedMeshWriteMode processor) and cannot be read by"
+                << " a full-layout run (replicatedMeshWriteMode gathered, no"
+                << " replicated mesh, or -parallel). Restart in processor"
+                << " write mode (replicatedMesh true, replicatedMeshWriteMode"
+                << " processor) from the same time, or supply a root"
+                << " full-layout resume file."
+                << exit(FatalError);
         }
-        dict.readIfPresent("dsmcSpeciesEvibModCum", dsmcSpeciesEvibModCum_);
-        dict.readIfPresent("dsmcNCollsCum", dsmcNCollsCum_);
+
+        resumeUsedInstance_ = readInstance;
+        resumeInstanceValue_ = std::strtod(readInstance.c_str(), nullptr);
+
+        if (!dict.readIfPresent("nTimeSteps", nTimeSteps_) || nTimeSteps_ < 0)
+        {
+            FatalIOErrorInFunction(dict)
+                << "missing or invalid required entry nTimeSteps in "
+                << resumeSampling.filePath() << exit(FatalIOError);
+        }
+
+        ResumeReadRootCellOp readCell = {dict, true};
+        visitResumeCellArrays(readCell);
         
         // boundary measurements
         dict.readIfPresent("rhoNBF", rhoNBF_);
@@ -3366,14 +7023,31 @@ void dsmcVolFields::readIn()
         dict.readIfPresent("speciesMccBF", speciesMccBF_);
         dict.readIfPresent("speciesEvibModBF", speciesEvibModBF_);
 
-        // cumulative values
-        dict.readIfPresent("nCum", nCum_);
-        dict.readIfPresent("mCum", mCum_);
-        dict.readIfPresent("nSpeciesCum", nSpeciesCum_);
-        dict.readIfPresent("momentumCum", momentumCum_);
-        dict.readIfPresent("linearKECum", linearKECum_);
-        dict.readIfPresent("collisionSeparation", collisionSeparation_);
+
+        return true;
     }
+
+    // avgfix: no root file.  A full-layout replicated run (gathered write)
+    // must not silently start a new averaging window when the checkpoint it
+    // restarts from holds per-rank owned-layout resume files.
+    if (cloud_.replicatedMeshActive() && !ownedStorageActive_)
+    {
+        const word inst0 = findResumeInstance(0);
+        if (!inst0.empty())
+        {
+            FatalErrorInFunction
+                << "field " << fieldName_ << ": no root resume file, but"
+                << " per-rank owned-layout resume files exist (e.g. "
+                << resumeOwnedDir(0, inst0) << "/resumeSampling_"
+                << fieldName_ << "). They can only be read in processor"
+                << " write mode (replicatedMeshWriteMode processor, same MPI"
+                << " rank count or the general read path); this run uses"
+                << " gathered write."
+                << exit(FatalError);
+        }
+    }
+
+    return false;
 }
 
 
@@ -3381,6 +7055,26 @@ void dsmcVolFields::writeOut()
 {
     if (time_.time().outputTime())
     {
+        // avgfix: checksum line (collective: every rank)
+        resumeCheck("write", 0);
+
+        if (ownedStorageActive_)
+        {
+            // Owned mode: one owned-layout file per rank in its own
+            // processor<rank>/<time>/uniform (no expansion to the full mesh,
+            // no shared file).
+            writeOutOwned();
+            return;
+        }
+
+        // Replicated mesh, gathered write: after the output-time reduction
+        // every rank holds the same global arrays, so one writer is enough
+        // (all ranks used to open the same file at the same time).
+        if (cloud_.replicatedMeshActive() && !cloud_.isOutputRank())
+        {
+            return;
+        }
+
         IOdictionary dict
         (
             IOobject
@@ -3395,134 +7089,11 @@ void dsmcVolFields::writeOut()
             )
         );
 
-        // M4: the resume file keeps the full-mesh layout regardless of the
-        // storage mode.  In owned mode, temporarily expand the cumulative
-        // arrays in place, write, then restore.
-        bool expandedOwned = false;
-        const UList<label>* writeCellsPtr = nullptr;
-        Field<scalar> bDsmcNCum, bNCum, bDsmcNElecLvlCum, bDsmcMCum, bMCum,
-            bDsmcLinearKECum, bLinearKECum, bDsmcErotCum, bDsmcZetaRotCum,
-            bDsmcMuuCum, bDsmcMuvCum, bDsmcMuwCum, bDsmcMvvCum, bDsmcMvwCum,
-            bDsmcMwwCum, bDsmcMccCum, bDsmcMccuCum, bDsmcMccvCum, bDsmcMccwCum,
-            bDsmcEuCum, bDsmcEvCum, bDsmcEwCum, bDsmcECum, bZetaVib,
-            bDsmcNClassICum, bDsmcNClassIICum, bDsmcNClassIIICum,
-            bCollisionSeparation, bDsmcNCollsCum;
-        vectorField bDsmcMomentumCum, bMomentumCum;
-        List<Field<scalar>> bDsmcSpeciesEelecCum, bDsmcNSpeciesCum,
-            bNSpeciesCum, bDsmcMccSpeciesCum, bDsmcNGrndElecLvlSpeciesCum,
-            bDsmcN1stElecLvlSpeciesCum;
-        List<List<Field<scalar>>> bDsmcSpeciesEvibModCum;
-
-        if (ownedStorageActive_)
-        {
-            expandedOwned = true;
-            writeCellsPtr = &cloud_.replicatedMesh().myCells();
-            const UList<label>& writeCells = *writeCellsPtr;
-
-            expandOwnedToFull(dsmcNCum_, bDsmcNCum, writeCells);
-            expandOwnedToFull(nCum_, bNCum, writeCells);
-            expandOwnedToFull(dsmcNElecLvlCum_, bDsmcNElecLvlCum, writeCells);
-            expandOwnedToFull(dsmcMCum_, bDsmcMCum, writeCells);
-            expandOwnedToFull(mCum_, bMCum, writeCells);
-            expandOwnedToFull(dsmcLinearKECum_, bDsmcLinearKECum, writeCells);
-            expandOwnedToFull(linearKECum_, bLinearKECum, writeCells);
-            expandOwnedToFull(dsmcErotCum_, bDsmcErotCum, writeCells);
-            expandOwnedToFull(dsmcZetaRotCum_, bDsmcZetaRotCum, writeCells);
-            expandOwnedToFull(dsmcMuuCum_, bDsmcMuuCum, writeCells);
-            expandOwnedToFull(dsmcMuvCum_, bDsmcMuvCum, writeCells);
-            expandOwnedToFull(dsmcMuwCum_, bDsmcMuwCum, writeCells);
-            expandOwnedToFull(dsmcMvvCum_, bDsmcMvvCum, writeCells);
-            expandOwnedToFull(dsmcMvwCum_, bDsmcMvwCum, writeCells);
-            expandOwnedToFull(dsmcMwwCum_, bDsmcMwwCum, writeCells);
-            expandOwnedToFull(dsmcMccCum_, bDsmcMccCum, writeCells);
-            expandOwnedToFull(dsmcMccuCum_, bDsmcMccuCum, writeCells);
-            expandOwnedToFull(dsmcMccvCum_, bDsmcMccvCum, writeCells);
-            expandOwnedToFull(dsmcMccwCum_, bDsmcMccwCum, writeCells);
-            expandOwnedToFull(dsmcEuCum_, bDsmcEuCum, writeCells);
-            expandOwnedToFull(dsmcEvCum_, bDsmcEvCum, writeCells);
-            expandOwnedToFull(dsmcEwCum_, bDsmcEwCum, writeCells);
-            expandOwnedToFull(dsmcECum_, bDsmcECum, writeCells);
-            expandOwnedToFull(zetaVib_, bZetaVib, writeCells);
-            expandOwnedToFull(dsmcNClassICum_, bDsmcNClassICum, writeCells);
-            expandOwnedToFull(dsmcNClassIICum_, bDsmcNClassIICum, writeCells);
-            expandOwnedToFull(dsmcNClassIIICum_, bDsmcNClassIIICum, writeCells);
-            expandOwnedToFull(collisionSeparation_, bCollisionSeparation, writeCells);
-            expandOwnedToFull(dsmcNCollsCum_, bDsmcNCollsCum, writeCells);
-            expandOwnedToFull(dsmcMomentumCum_, bDsmcMomentumCum, writeCells);
-            expandOwnedToFull(momentumCum_, bMomentumCum, writeCells);
-
-            expandOwnedListToFull(dsmcSpeciesEelecCum_, bDsmcSpeciesEelecCum, writeCells);
-            expandOwnedListToFull(dsmcNSpeciesCum_, bDsmcNSpeciesCum, writeCells);
-            expandOwnedListToFull(nSpeciesCum_, bNSpeciesCum, writeCells);
-            expandOwnedListToFull(dsmcMccSpeciesCum_, bDsmcMccSpeciesCum, writeCells);
-            expandOwnedListToFull(dsmcNGrndElecLvlSpeciesCum_, bDsmcNGrndElecLvlSpeciesCum, writeCells);
-            expandOwnedListToFull(dsmcN1stElecLvlSpeciesCum_, bDsmcN1stElecLvlSpeciesCum, writeCells);
-
-            bDsmcSpeciesEvibModCum.setSize(dsmcSpeciesEvibModCum_.size());
-            forAll(dsmcSpeciesEvibModCum_, i)
-            {
-                bDsmcSpeciesEvibModCum[i].setSize
-                (
-                    dsmcSpeciesEvibModCum_[i].size()
-                );
-                forAll(dsmcSpeciesEvibModCum_[i], mod)
-                {
-                    expandOwnedToFull
-                    (
-                        dsmcSpeciesEvibModCum_[i][mod],
-                        bDsmcSpeciesEvibModCum[i][mod],
-                        writeCells
-                    );
-                }
-            }
-        }
-
         dict.add("nTimeSteps", nTimeSteps_);
 
-        // DSMC parcel related cumulative values
-        dict.add("dsmcNCum", dsmcNCum_);
-        dict.add("dsmcMCum", dsmcMCum_);
-
-        dict.add("dsmcLinearKECum", dsmcLinearKECum_);
-        dict.add("dsmcMomentumCum", dsmcMomentumCum_);
-        dict.add("dsmcErotCum", dsmcErotCum_);
-        dict.add("dsmcZetaRotCum", dsmcZetaRotCum_);
-        dict.add("dsmcSpeciesEelecCum", dsmcSpeciesEelecCum_);
-        dict.add("dsmcNSpeciesCum", dsmcNSpeciesCum_);
-        dict.add("dsmcMccSpeciesCum", dsmcMccSpeciesCum_);
-        dict.add("dsmcMuuCum", dsmcMuuCum_);
-        dict.add("dsmcMuvCum", dsmcMuvCum_);
-        dict.add("dsmcMuwCum", dsmcMuwCum_);
-        dict.add("dsmcMvvCum", dsmcMvvCum_);
-        dict.add("dsmcMvwCum", dsmcMvwCum_);
-        dict.add("dsmcMwwCum", dsmcMwwCum_);
-        dict.add("dsmcMccCum", dsmcMccCum_);
-        dict.add("dsmcMccuCum", dsmcMccuCum_);
-        dict.add("dsmcMccvCum", dsmcMccvCum_);
-        dict.add("dsmcMccwCum", dsmcMccwCum_);
-        dict.add("dsmcEuCum", dsmcEuCum_);
-        dict.add("dsmcEvCum", dsmcEvCum_);
-        dict.add("dsmcEwCum", dsmcEwCum_);
-        dict.add("dsmcECum", dsmcECum_);
-        dict.add("dsmcNElecLvlCum", dsmcNElecLvlCum_);
-        dict.add("dsmcNGrndElecLvlSpeciesCum", dsmcNGrndElecLvlSpeciesCum_);
-        dict.add("dsmcN1stElecLvlSpeciesCum", dsmcN1stElecLvlSpeciesCum_);
-        if (measureClassifications_)
-        {
-            dict.add("dsmcNClassICum", dsmcNClassICum_);
-            dict.add("dsmcNClassIICum", dsmcNClassIICum_);
-            dict.add("dsmcNClassIIICum", dsmcNClassIIICum_);
-        }
-        dict.add("dsmcSpeciesEvibModCum", dsmcSpeciesEvibModCum_);
-        dict.add("dsmcNCollsCum", dsmcNCollsCum_);
-
-        // cumulative values
-        dict.add("nCum", nCum_);
-        dict.add("mCum", mCum_);
-        dict.add("nSpeciesCum", nSpeciesCum_);
-        dict.add("momentumCum", momentumCum_);
-        dict.add("linearKECum", linearKECum_);
-        dict.add("collisionSeparation", collisionSeparation_);
+        if (pruneUnusedCumArrays_) dict.add("pruned", word("true"));
+        ResumeWriteRootCellOp writeCell = {dict};
+        visitResumeCellArrays(writeCell);
         
         // boundary measurements
         dict.add("rhoNBF", rhoNBF_);
@@ -3546,60 +7117,6 @@ void dsmcVolFields::writeOut()
         IOstream::compressionType cmp = time_.time().writeCompression();
 
         dict.regIOobject::writeObject(fmt, ver, cmp);
-
-        if (expandedOwned)
-        {
-            restoreField(dsmcNCum_, bDsmcNCum);
-            restoreField(nCum_, bNCum);
-            restoreField(dsmcNElecLvlCum_, bDsmcNElecLvlCum);
-            restoreField(dsmcMCum_, bDsmcMCum);
-            restoreField(mCum_, bMCum);
-            restoreField(dsmcLinearKECum_, bDsmcLinearKECum);
-            restoreField(linearKECum_, bLinearKECum);
-            restoreField(dsmcErotCum_, bDsmcErotCum);
-            restoreField(dsmcZetaRotCum_, bDsmcZetaRotCum);
-            restoreField(dsmcMuuCum_, bDsmcMuuCum);
-            restoreField(dsmcMuvCum_, bDsmcMuvCum);
-            restoreField(dsmcMuwCum_, bDsmcMuwCum);
-            restoreField(dsmcMvvCum_, bDsmcMvvCum);
-            restoreField(dsmcMvwCum_, bDsmcMvwCum);
-            restoreField(dsmcMwwCum_, bDsmcMwwCum);
-            restoreField(dsmcMccCum_, bDsmcMccCum);
-            restoreField(dsmcMccuCum_, bDsmcMccuCum);
-            restoreField(dsmcMccvCum_, bDsmcMccvCum);
-            restoreField(dsmcMccwCum_, bDsmcMccwCum);
-            restoreField(dsmcEuCum_, bDsmcEuCum);
-            restoreField(dsmcEvCum_, bDsmcEvCum);
-            restoreField(dsmcEwCum_, bDsmcEwCum);
-            restoreField(dsmcECum_, bDsmcECum);
-            restoreField(zetaVib_, bZetaVib);
-            restoreField(dsmcNClassICum_, bDsmcNClassICum);
-            restoreField(dsmcNClassIICum_, bDsmcNClassIICum);
-            restoreField(dsmcNClassIIICum_, bDsmcNClassIIICum);
-            restoreField(collisionSeparation_, bCollisionSeparation);
-            restoreField(dsmcNCollsCum_, bDsmcNCollsCum);
-            restoreField(dsmcMomentumCum_, bDsmcMomentumCum);
-            restoreField(momentumCum_, bMomentumCum);
-
-            restoreOwnedList(dsmcSpeciesEelecCum_, bDsmcSpeciesEelecCum);
-            restoreOwnedList(dsmcNSpeciesCum_, bDsmcNSpeciesCum);
-            restoreOwnedList(nSpeciesCum_, bNSpeciesCum);
-            restoreOwnedList(dsmcMccSpeciesCum_, bDsmcMccSpeciesCum);
-            restoreOwnedList(dsmcNGrndElecLvlSpeciesCum_, bDsmcNGrndElecLvlSpeciesCum);
-            restoreOwnedList(dsmcN1stElecLvlSpeciesCum_, bDsmcN1stElecLvlSpeciesCum);
-
-            forAll(dsmcSpeciesEvibModCum_, i)
-            {
-                forAll(dsmcSpeciesEvibModCum_[i], mod)
-                {
-                    restoreField
-                    (
-                        dsmcSpeciesEvibModCum_[i][mod],
-                        bDsmcSpeciesEvibModCum[i][mod]
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -3609,95 +7126,368 @@ void dsmcVolFields::writeOut()
 // derive pass unconditionally or consumed through the virtual accessors)
 // are always built; the rest follow their measure/write switches so that
 // disabled families never pay their memory.
-void dsmcVolFields::constructOutputFields()
+void dsmcVolFields::chooseOwnedMode()
 {
-    // Core set: derive pass writes these unconditionally; Tov_ backs the
-    // virtual overallT() accessor used by the collision model.
-    #define M2_MAKE_FIELD(NAME, TYPE, DIMS)                          \
-        if (NAME##_.empty())                                         \
-        {                                                            \
-            NAME##_.reset                                            \
-            (                                                        \
-                new TYPE                                             \
-                (                                                    \
-                    IOobject                                         \
-                    (                                                \
-                        #NAME + fieldName_,                          \
-                        time_.time().timeName(),                     \
-                        mesh_,                                       \
-                        IOobject::NO_READ,                           \
-                        IOobject::AUTO_WRITE                         \
-                    ),                                               \
-                    mesh_,                                           \
-                    dimensionedScalar("0.0", DIMS, 0.0)              \
-                )                                                    \
-            );                                                       \
+    const dictionary& dict = mesh_.time().controlDict();
+    const bool full = dict.lookupOrDefault<bool>("dsmcVolFieldsOwnedOutput", false);
+    const bool wall = dict.lookupOrDefault<bool>("dsmcVolFieldsOwnedOutputWallOnly", false);
+    ownedMode_ = OwnedMode::fallback;
+    if (!full && !wall) ownedReason_ = "disabled";
+    else if (!cloud_.replicatedMeshActive() || !cloud_.replicatedMesh().processorWriteEnabled())
+        ownedReason_ = "nonProcessor";
+    else if (functionsNeedResidentFields(mesh_.time())) ownedReason_ = "functionObjects";
+    else if (averagingAcrossManyRuns_) ownedReason_ = "averagingAcrossManyRuns";
+    else if (!lazyOutputFields_) ownedReason_ = "resident";
+    else if (tovResident_) ownedReason_ = "residentTov";
+    else if (measureMeanFreePath_ || measureErrors_ || measureClassifications_ || measureHeatFluxShearStress_)
+        ownedReason_ = "measurementFamily";
+    else
+    {
+        ownedMode_ = full ? OwnedMode::full : OwnedMode::wallOnly;
+        ownedReason_ = "none";
+    }
+}
+
+template<class Type>
+void dsmcVolFields::constructSlot
+(
+    OutputField<Type>& out, const word& name, const dimensionSet& dims,
+    bool wall, IOobject::writeOption opt
+)
+{
+    if (out.live()) return;
+    if (ownedMode_ == OwnedMode::full || (ownedMode_ == OwnedMode::wallOnly && wall))
+    {
+        out.model = this;
+        out.objectName = name;
+        out.dims.reset(dims);
+        out.selected = opt == IOobject::AUTO_WRITE;
+        if (!wall)
+            out.internal.setSize(cloud_.replicatedMesh().myCells().size(), pTraits<Type>::zero);
+        out.boundary.setSize(ownedBoundaryFaces_.size());
+        forAll(out.boundary, patchi)
+            out.boundary[patchi].setSize(ownedBoundaryFaces_[patchi].size(), pTraits<Type>::zero);
+        ownedVersion_ = ownedBoundaryFacesOwnerVersion_;
+        ++constructedOwned_;
+        savedInternalBytes_ += std::int64_t(mesh_.nCells() - out.internal.size())*sizeof(Type);
+    }
+    else
+    {
+        out.reset
+        (
+            new GeometricField<Type, fvPatchField, volMesh>
+            (
+                IOobject(name, time_.time().timeName(), mesh_, IOobject::NO_READ, opt),
+                mesh_, dimensioned<Type>("0.0", dims, pTraits<Type>::zero)
+            )
+        );
+        ++constructedGlobal_;
+    }
+}
+
+void dsmcVolFields::constructOutputFields(const bool tovOnly)
+{
+    if (tovOnly)
+    {
+        constructSlot(Tov_, "Tov" + fieldName_, dimTemperature, false);
+        return;
+    }
+    constructSlot(dsmcN_, "dsmcN" + fieldName_, dimless, false);
+    constructSlot(dsmcNMean_, "dsmcNMean" + fieldName_, dimless, false);
+    constructSlot(rhoN_, "rhoN" + fieldName_, dimless/dimVolume, false);
+    constructSlot(rhoM_, "rhoM" + fieldName_, dimMass/dimVolume, false);
+    constructSlot(p_, "p" + fieldName_, dimPressure, false);
+    constructSlot(Ttra_, "Ttra" + fieldName_, dimTemperature, false);
+    constructSlot(Trot_, "Trot" + fieldName_, dimTemperature, false);
+    constructSlot(Tvib_, "Tvib" + fieldName_, dimTemperature, false);
+    constructSlot(Telec_, "Telec" + fieldName_, dimTemperature, false);
+    constructSlot(Ma_, "Ma" + fieldName_, dimless, false);
+    constructSlot(q_, "q" + fieldName_, dimensionSet(1, 0, -3, 0, 0), true);
+    constructSlot(fD_, "fD_" + fieldName_, dimPressure, true);
+    constructSlot(tau_, "tau" + fieldName_, dimPressure, true);
+    constructSlot(UMean_, "UMean_" + fieldName_, dimensionSet(0, 1, -1, 0, 0), false);
+    constructSlot(Tov_, "Tov" + fieldName_, dimTemperature, false);
+    makeCoefficientFields();
+}
+
+
+void dsmcVolFields::exchangeInterfaceDsmcN()
+{
+    // Both sides visit complete-mesh internal faces in identical order.
+    // Exchange the instantaneous cell counts before densityOnly applies its floor.
+    const auto& repl = cloud_.replicatedMesh();
+    const auto& owners = repl.cellOwner();
+    const auto& own = mesh_.faceOwner();
+    const auto& nei = mesh_.faceNeighbour();
+    const label nr = repl.nProcs();
+    const label me = repl.myRank();
+    List<DynamicList<label>> interfaces(nr);
+    forAll(nei, face)
+    {
+        const label a = owners[own[face]], b = owners[nei[face]];
+        if (a != b && (a == me || b == me))
+            interfaces[a == me ? b : a].append(face);
+    }
+    labelList counts(nr), offsets(nr);
+    label total = 0;
+    forAll(interfaces, peer)
+    {
+        offsets[peer] = total;
+        counts[peer] = interfaces[peer].size();
+        total += counts[peer];
+    }
+    scalarField send(total), recv(total);
+    forAll(interfaces, peer)
+        forAll(interfaces[peer], i)
+        {
+            const label face = interfaces[peer][i];
+            const label local = owners[own[face]] == me ? own[face] : nei[face];
+            send[offsets[peer] + i] = dsmcN_.cell(local);
         }
+    static scalar emptySend, emptyRecv;
+    MPI_Alltoallv(total ? send.data() : &emptySend, counts.data(), offsets.data(), MPI_DOUBLE,
+        total ? recv.data() : &emptyRecv, counts.data(), offsets.data(), MPI_DOUBLE, MPI_COMM_WORLD);
+    forAll(interfaces, peer)
+        forAll(interfaces[peer], i)
+            interfaceDsmcN_.insert(interfaces[peer][i], recv[offsets[peer] + i]);
+}
 
-    M2_MAKE_FIELD(dsmcN, volScalarField, dimless)
-    M2_MAKE_FIELD(dsmcNMean, volScalarField, dimless)
-    M2_MAKE_FIELD(rhoN, volScalarField, dimless/dimVolume)
-    M2_MAKE_FIELD(rhoM, volScalarField, dimMass/dimVolume)
-    M2_MAKE_FIELD(p, volScalarField, dimPressure)
-    M2_MAKE_FIELD(Ttra, volScalarField, dimTemperature)
-    M2_MAKE_FIELD(Trot, volScalarField, dimTemperature)
-    M2_MAKE_FIELD(Tvib, volScalarField, dimTemperature)
-    M2_MAKE_FIELD(Telec, volScalarField, dimTemperature)
-    M2_MAKE_FIELD(Ma, volScalarField, dimless)
-    M2_MAKE_FIELD(q, volScalarField, dimensionSet(1, 0, -3, 0, 0))
-    if (fD_.empty())
+void dsmcVolFields::ownedOutputNames(DynamicList<word>& names) const
+{
+    if (dsmcN_.model && dsmcN_.selected) names.append(dsmcN_.objectName);
+    if (dsmcNMean_.model && dsmcNMean_.selected) names.append(dsmcNMean_.objectName);
+    if (rhoN_.model && rhoN_.selected) names.append(rhoN_.objectName);
+    if (rhoM_.model && rhoM_.selected) names.append(rhoM_.objectName);
+    if (p_.model && p_.selected) names.append(p_.objectName);
+    if (Ttra_.model && Ttra_.selected) names.append(Ttra_.objectName);
+    if (Trot_.model && Trot_.selected) names.append(Trot_.objectName);
+    if (Tvib_.model && Tvib_.selected) names.append(Tvib_.objectName);
+    if (Telec_.model && Telec_.selected) names.append(Telec_.objectName);
+    if (Tov_.model && Tov_.selected) names.append(Tov_.objectName);
+    if (Ma_.model && Ma_.selected) names.append(Ma_.objectName);
+    if (q_.model && q_.selected) names.append(q_.objectName);
+    if (tau_.model && tau_.selected) names.append(tau_.objectName);
+    if (Cp_.model && Cp_.selected) names.append(Cp_.objectName);
+    if (Ch_.model && Ch_.selected) names.append(Ch_.objectName);
+    if (fD_.model && fD_.selected) names.append(fD_.objectName);
+    if (UMean_.model && UMean_.selected) names.append(UMean_.objectName);
+}
+
+template<class Type>
+void dsmcVolFields::writeSlot
+(
+    const OutputField<Type>& slot, const fvMesh& proc, const labelList& cells,
+    const labelList& faces, const labelList& patches, bool checked, bool instant
+) const
+{
+    if (!slot.model || !slot.selected) return;
+    typedef GeometricField<Type, fvPatchField, volMesh> Geo;
+    Geo local
+    (
+        IOobject(slot.objectName, proc.time().timeName(), proc,
+            IOobject::NO_READ, IOobject::NO_WRITE, false),
+        proc, dimensioned<Type>("zero", slot.dims, pTraits<Type>::zero)
+    );
+    const auto& repl = cloud_.replicatedMesh();
+    auto cellValue = [&](label cell) -> Type
     {
-        fD_.reset
-        (
-            new volVectorField
-            (
-                IOobject
-                (
-                    "fD_"+ fieldName_,
-                    time_.time().timeName(),
-                    mesh_,
-                    IOobject::NO_READ,
-                    IOobject::AUTO_WRITE
-                ),
-                mesh_,
-                dimensionedVector
-                (
-                    "0.0",
-                    dimensionSet(1, -1, -2, 0, 0),
-                    vector::zero
-                )
-            )
-        );
-    }
-    M2_MAKE_FIELD(tau, volScalarField, dimPressure)
-    if (UMean_.empty())
+        if (cell < 0 || cell >= mesh_.nCells() || !repl.isMyCell(cell))
+            FatalErrorInFunction << "Invalid owner addressing for " << cell << exit(FatalError);
+        return slot.internal.empty() ? pTraits<Type>::zero : slot.internal[toOwned(cell)];
+    };
+    auto& internal = local.primitiveFieldRef();
+    forAll(cells, i) internal[i] = cellValue(cells[i]);
+    auto& boundary = local.boundaryFieldRef();
+    forAll(boundary, pi)
     {
-        UMean_.reset
-        (
-            new volVectorField
-            (
-                IOobject
-                (
-                    "UMean_"+ fieldName_,
-                    time_.time().timeName(),
-                    mesh_,
-                    IOobject::NO_READ,
-                    IOobject::AUTO_WRITE
-                ),
-                mesh_,
-                dimensionedVector("0.0", dimensionSet(0, 1, -1, 0, 0), vector::zero)
-            )
-        );
+        auto& patch = boundary[pi];
+        const label original = patches[pi];
+        forAll(patch, i)
+        {
+            const label globalFace = mag(faces[proc.boundary()[pi].start() + i]) - 1;
+            if (original >= 0)
+            {
+                const auto& ids = ownedBoundaryFaces_[original];
+                const label k = globalFace - mesh_.boundaryMesh()[original].start();
+                const auto found = std::lower_bound(ids.begin(), ids.end(), k);
+                if (found == ids.end() || *found != k)
+                    FatalErrorInFunction << "Unknown owned boundary face " << globalFace << exit(FatalError);
+                patch[i] = slot.boundary[original][found - ids.begin()];
+            }
+            else if (globalFace >= mesh_.nInternalFaces())
+            {
+                patch[i] = cellValue(mesh_.faceOwner()[globalFace]);
+            }
+            else if (instant)
+            {
+                const auto it = interfaceDsmcN_.find(globalFace);
+                // An output without samples retains the initial zero field.
+                if (it != interfaceDsmcN_.end()) patch[i] = pTraits<Type>::one*it();
+            }
+        }
     }
-    M2_MAKE_FIELD(Tov, volScalarField, dimTemperature)
+    const bool ok = checked
+        ? processorCloudIO::writeObjectChecked(local, proc.time().writeFormat(),
+            proc.time().writeCompression(), local.type())
+        : local.write();
+    if (!ok) FatalErrorInFunction << "Failed writing " << local.objectPath() << exit(FatalError);
+}
 
-    #undef M2_MAKE_FIELD
+void dsmcVolFields::writeOwnedOutput
+(
+    const fvMesh& proc, const labelList& cells, const labelList& faces,
+    const labelList& patches, bool checked
+) const
+{
+    if (ownedVersion_ < 0) return;
+    const auto& repl = cloud_.replicatedMesh();
+    if (ownedVersion_ != repl.rebalanceCount() + repl.autoRebalanceCount()
+        || cells.size() != proc.nCells() || faces.size() != proc.nFaces()
+        || patches.size() != proc.boundary().size())
+        FatalErrorInFunction << "Stale owned output addressing for " << fieldName_ << exit(FatalError);
+    writeSlot(dsmcN_, proc, cells, faces, patches, checked, true);
+    writeSlot(dsmcNMean_, proc, cells, faces, patches, checked, false);
+    writeSlot(rhoN_, proc, cells, faces, patches, checked, false);
+    writeSlot(rhoM_, proc, cells, faces, patches, checked, false);
+    writeSlot(p_, proc, cells, faces, patches, checked, false);
+    writeSlot(Ttra_, proc, cells, faces, patches, checked, false);
+    writeSlot(Trot_, proc, cells, faces, patches, checked, false);
+    writeSlot(Tvib_, proc, cells, faces, patches, checked, false);
+    writeSlot(Telec_, proc, cells, faces, patches, checked, false);
+    writeSlot(Tov_, proc, cells, faces, patches, checked, false);
+    writeSlot(Ma_, proc, cells, faces, patches, checked, false);
+    writeSlot(q_, proc, cells, faces, patches, checked, false);
+    writeSlot(tau_, proc, cells, faces, patches, checked, false);
+    writeSlot(Cp_, proc, cells, faces, patches, checked, false);
+    writeSlot(Ch_, proc, cells, faces, patches, checked, false);
+    writeSlot(fD_, proc, cells, faces, patches, checked, false);
+    writeSlot(UMean_, proc, cells, faces, patches, checked, false);
+}
 
+void dsmcVolFields::releaseOutputFields()
+{
+    if (ownedVersion_ >= 0)
+    {
+        dsmcN_.releaseOwned();
+        dsmcNMean_.releaseOwned();
+        rhoN_.releaseOwned();
+        rhoM_.releaseOwned();
+        p_.releaseOwned();
+        Ttra_.releaseOwned();
+        Trot_.releaseOwned();
+        Tvib_.releaseOwned();
+        Telec_.releaseOwned();
+        Tov_.releaseOwned();
+        Ma_.releaseOwned();
+        q_.releaseOwned();
+        tau_.releaseOwned();
+        Cp_.releaseOwned();
+        Ch_.releaseOwned();
+        fD_.releaseOwned();
+        UMean_.releaseOwned();
+        interfaceDsmcN_.clear();
+        ownedVersion_ = -1;
+    }
+
+    if (!lazyOutputFields_)
+    {
+        return;
+    }
+
+    if
+    (
+        !dsmcN_.valid() && !dsmcNMean_.valid() && !rhoN_.valid()
+     && !Cp_.valid() && !Ch_.valid()
+     && (tovResident_ || !Tov_.valid())
+    )
+    {
+        return;
+    }
+
+    if (!mesh_.time().functionObjects().empty())
+    {
+        return;
+    }
+
+    dsmcMemProfile::mark("dsmcVolFields outfields: before release");
+
+    dsmcN_.clear();
+    dsmcNMean_.clear();
+    rhoN_.clear();
+    rhoM_.clear();
+    p_.clear();
+    Ttra_.clear();
+    Trot_.clear();
+    Tvib_.clear();
+    Telec_.clear();
+    Ma_.clear();
+    q_.clear();
+    fD_.clear();
+    tau_.clear();
+    UMean_.clear();
+    Cp_.clear();
+    Ch_.clear();
+    if (!tovResident_)
+    {
+        Tov_.clear();
+    }
+
+    dsmcMemProfile::mark("dsmcVolFields outfields: after release");
+    memProfileInventory("outfields: after release");
 }
 
 
 void dsmcVolFields::createField()
 {
+    dsmcMemProfile::mark("dsmcVolFields createField: entry (after ctor incl. constructOutputFields)");
+
+    // memory_opt.md 22.12: on-demand-page storage of the static sample cache
+    sharedSampleCache_.lazy =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsLazySampleCache",
+            false
+        );
+    dsmcLazyZeroArrayConfig::noHuge() =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsLazySampleCacheNoHugePage",
+            true
+        );
+    sharedSampleCache_.validate =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsLazySampleCacheValidate",
+            false
+        );
+    // memory_opt.md 27.5: with exactly one instance the shared cache is
+    // skipped (direct sampling into the instance's own accumulators);
+    // dsmcVolFieldsForceSharedSampleCache true keeps the cache path (A/B)
+    sharedSampleCache_.forceShared =
+        mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsForceSharedSampleCache",
+            false
+        );
+    if (Foam::dsmcIsPrintingRank())
+    {
+        Info<< "dsmcVolFields sample cache: lazy zero pages "
+            << (sharedSampleCache_.lazy ? "ON" : "off")
+            << ", validate " << (sharedSampleCache_.validate ? "ON" : "off")
+            << endl;
+        Info<< "dsmcVolFields [" << fieldName_ << "]: " << sharedSampleCache_.nInstances
+            << " instance(s), sampling "
+            << (
+                   (sharedSampleCache_.nInstances == 1
+                 && !sharedSampleCache_.forceShared
+                 && cloud_.openmpEnabled())
+                 ? "direct into the instance accumulators (no shared sample cache)"
+                 : "through the shared sample cache"
+               )
+            << (sharedSampleCache_.forceShared ? " (dsmcVolFieldsForceSharedSampleCache true)" : "")
+            << endl;
+    }
+
     if (Foam::dsmcIsPrintingRank())
     {
         Info << "Initialising dsmcVolFields field" << endl;
@@ -3749,21 +7539,32 @@ void dsmcVolFields::createField()
         }
     }
     
-    const label nCells = mesh_.nCells();
     const label nSpecies = speciesIds_.size();
     const label nPatches = mesh_.boundaryMesh().size();
 
     //- Volume fields initialisation
     dsmcNSpeciesCum_.setSize(nSpecies);
     nSpeciesCum_.setSize(nSpecies);
-    dsmcMccSpeciesCum_.setSize(nSpecies);
-    speciesMfp_.setSize(nSpecies);
-    speciesMcr_.setSize(nSpecies);
-    speciesTvib_.setSize(nSpecies);
+    if (keepDeadCumArrays())
+    {
+        dsmcMccSpeciesCum_.setSize(nSpecies);
+    }
+    if (allocateOutputScratchArrays())
+    {
+        speciesMfp_.setSize(nSpecies);
+        speciesMcr_.setSize(nSpecies);
+    }
+    if (keepDeadCumArrays())
+    {
+        speciesTvib_.setSize(nSpecies);
+    }
     dsmcSpeciesEvibModCum_.setSize(nSpecies);
-    dsmcSpeciesEelecCum_.setSize(nSpecies);
-    dsmcNGrndElecLvlSpeciesCum_.setSize(nSpecies);
-    dsmcN1stElecLvlSpeciesCum_.setSize(nSpecies);
+    if (keepDeadCumArrays())
+    {
+        dsmcSpeciesEelecCum_.setSize(nSpecies);
+        dsmcNGrndElecLvlSpeciesCum_.setSize(nSpecies);
+        dsmcN1stElecLvlSpeciesCum_.setSize(nSpecies);
+    }
     
     forAll(speciesIds_, i)
     {
@@ -3788,23 +7589,13 @@ void dsmcVolFields::createField()
             writeElectronicTemperature_ = true;
         }
         
-        dsmcNSpeciesCum_[i].setSize(nCells, 0.0);
-        nSpeciesCum_[i].setSize(nCells, 0.0);
-        dsmcMccSpeciesCum_[i].setSize(nCells, 0.0);
-        speciesMfp_[i].setSize(nCells, 0.0);
-        speciesMcr_[i].setSize(nCells, 0.0);
-        speciesTvib_[i].setSize(nCells);
+        // mem24 S1: only the list shells are sized here; the per-cell
+        // arrays (formerly setSize(nCells, 0.0) in this loop) are created by
+        // allocateCumArrays() at the end of createField().
         dsmcSpeciesEvibModCum_[i].setSize(nVibMod);
-
-        forAll(dsmcSpeciesEvibModCum_[i], j)
-        {
-            dsmcSpeciesEvibModCum_[i][j].setSize(nCells, 0.0);
-        }
-        
-        dsmcSpeciesEelecCum_[i].setSize(nCells, 0.0);
-        dsmcNGrndElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
-        dsmcN1stElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
     }
+
+    dsmcMemProfile::mark("dsmcVolFields createField: per-species list shells sized (per-cell arrays not allocated yet)");
 
     //- Boundary fields initialisation
     boundaryCells_.setSize(nPatches);
@@ -3988,6 +7779,28 @@ void dsmcVolFields::createField()
     measureMeanFreePath_ =
         propsDict_.lookupOrDefault<bool>("measureMeanFreePath", false);
 
+    if (dsmcIsPrintingRank())
+    {
+        Info<< "dsmcVolFields [" << fieldName_ << "]: unused cum arrays ";
+        if (pruneUnusedCumArrays_)
+        {
+            label core = 7 + 2*nSpecies;  // six scalar fields and one vector
+            forAll(dsmcSpeciesEvibModCum_, i) core += dsmcSpeciesEvibModCum_[i].size();
+            const label classes = measureClassifications_ ? 3 : 0;
+            const label active = core + classes + (measureHeatFluxShearStress_ ? 15 : 0)
+                + (measureMeanFreePath_ ? 2 : 0);
+            const label full = core + classes + 15 + 2 + 3 + 4*nSpecies;
+            Info<< "pruned (active=" << active << '/' << full << ", dead=off, heatFlux="
+                << (measureHeatFluxShearStress_ ? "on" : "off") << ", class="
+                << (measureClassifications_ ? "on" : "off") << ", mfp="
+                << (measureMeanFreePath_ ? "on" : "off") << ", scratch=local)" << endl;
+        }
+        else
+        {
+            Info<< "full (dsmcVolFieldsPruneUnusedCumArrays false)" << endl;
+        }
+    }
+
     mfpTref_ =
         propsDict_.lookupOrDefault<scalar>("mfpReferenceTemperature", 273.0);
 
@@ -4009,6 +7822,12 @@ void dsmcVolFields::createField()
             // sampling call) so that, in owned mode, the resume file can
             // be gathered onto the owned-cell layout.
             pendingResumeReadIn_ = true;
+
+            // avgfix: the instance current now is the run's start time (the
+            // time a restart reads its resume file from); the deferred read
+            // happens at the first sampling call, one time step later
+            resumeStartInstance_ = time_.time().timeName();
+
             Info<< "Averaging across many runs for field " << fieldName_
                 << " is enabled. Sampled data will be read from file at the"
                 << " first sampling step."
@@ -4024,8 +7843,77 @@ void dsmcVolFields::createField()
 
     updateOwnedBoundaryFaces();
 
-    // M2: GeoFields are built here, after all gate flags are known.
-    constructOutputFields();
+    // mem24 S1: allocate the per-cell cumulative arrays now if the storage
+    // layout is known: owned-size when the replicated mesh runs in
+    // processor-write mode (initOwnedStorage), full-size for gathered write
+    // or when no replicated mesh is requested.  When the replicated mesh is
+    // requested but not built yet (cloud constructor path that reads the
+    // initial fields before replicatedMesh_->initialize()), the allocation is
+    // deferred to the first initOwnedStorage() call of calculateField() /
+    // resetField(); nothing reads the arrays in between (audited).
+    {
+        const bool replicatedMeshRequested =
+            mesh_.time().controlDict().lookupOrDefault<bool>
+            (
+                "replicatedMesh",
+                false
+            );
+
+        if (cloud_.replicatedMeshActive() || !replicatedMeshRequested)
+        {
+            initOwnedStorage(false);
+            dsmcMemProfile::mark("dsmcVolFields createField: cumulative arrays allocated (layout known)");
+        }
+        else
+        {
+            dsmcMemProfile::mark("dsmcVolFields createField: cumulative arrays deferred (replicated mesh not built yet)");
+        }
+    }
+
+    dsmcMemProfile::mark("dsmcVolFields createField: before constructOutputFields");
+
+    // outfields (memory_opt.md 27.4): Tov_ stays resident only when a reader
+    // can ask for it: the collision model formulation that calls overallT()
+    // (the same predicate as dsmcCloud::collisionModelUsesMacroscopicField-
+    // Temperature(), inverseZvFormulation 2008) or the explicit switch.
+    tovResident_ =
+        !lazyOutputFields_
+     || mesh_.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcVolFieldsKeepTovResident",
+            false
+        )
+     || cloud_.binaryCollision().coeffDict().lookupOrDefault<word>
+        (
+            "inverseZvFormulation",
+            word::null
+        ) == "2008";
+
+    if (Foam::dsmcIsPrintingRank())
+    {
+        Info<< "dsmcVolFields [" << fieldName_ << "]: output fields "
+            << (
+                   lazyOutputFields_
+                 ? "built at output steps only (released after the write)"
+                 : functionsNeedResidentFields(mesh_.time())
+                 ? "resident (auto: controlDict functions / functionObjects active)"
+                 : "resident (dsmcVolFieldsResidentOutputFields true)"
+               )
+            << ", Tov_ " << (tovResident_ ? "resident" : "on demand")
+            << endl;
+    }
+
+    if (!lazyOutputFields_)
+    {
+        // M2: GeoFields are built here, after all gate flags are known.
+        constructOutputFields();
+    }
+    else if (tovResident_)
+    {
+        constructOutputFields(true);
+    }
+
+    dsmcMemProfile::mark("dsmcVolFields createField: end (after constructOutputFields)");
 }
 
 
@@ -4076,8 +7964,21 @@ void dsmcVolFields::updateOwnedBoundaryFaces()
 
 void dsmcVolFields::calculateField()
 {
+    chooseOwnedMode();
+    if (lazyOutputFields_ && functionsNeedResidentFields(mesh_.time()))
+    {
+        lazyOutputFields_ = false;
+        if (Foam::dsmcIsPrintingRank())
+        {
+            Info<< "dsmcVolFields [" << fieldName_ << "]: switching output fields"
+                << " to resident (runtime functionObjects detected)" << endl;
+        }
+        constructOutputFields();
+    }
 
     sampleCounter_++;
+
+    dsmcMemProfile::stageMark("dsmcVolFields calculateField: entry");
 
     updateOwnedBoundaryFaces();
 
@@ -4085,6 +7986,16 @@ void dsmcVolFields::calculateField()
     // (first call: allocate owned-size and apply any deferred resume load;
     // after a DLB owner reassignment: restart the averaging window).
     initOwnedStorage();
+
+    dsmcMemProfile::stageMark("dsmcVolFields calculateField: after initOwnedStorage");
+
+    // cellwindow (memory_opt.md 27.10): the averaging steps of a cell: its own
+    // window when per-cell windows are active (owned mode), else nTimeSteps_.
+    // Value of nTimeSteps_ - 0.0 = nTimeSteps_ when no cell ever moved.
+    auto nAvCell = [this](const label celli) -> scalar
+    {
+        return cellSteps(toOwned(celli));
+    };
 
     const scalar kB = physicoChemical::k.value();
     const scalar NAvo = physicoChemical::NA.value();
@@ -4104,15 +8015,52 @@ void dsmcVolFields::calculateField()
 
     ++profileCalls_;
     
-    // dsmcN is an instantaneous field.  In a replicated mesh, a cell can
-    // change owner between samples, so an active-cell-only reset can expose
-    // an older value left on its new owner.
-    dsmcN_() = 0.0;
+    // outfields (memory_opt.md 27.4): an output step builds the output
+    // fields now (they are written after this call by the solver and then
+    // released); other steps never touch them.
+    if (lazyOutputFields_)
+    {
+        // safety net: nothing from an earlier output step may survive
+        releaseOutputFields();
+
+        if (time_.time().outputTime())
+        {
+            dsmcMemProfile::mark("dsmcVolFields outfields: output step, before construct");
+            constructOutputFields();
+            dsmcMemProfile::mark("dsmcVolFields outfields: output step, after construct");
+            memProfileInventory("outfields: output step, after construct");
+        }
+    }
+
+    // fields alive in this call (always in resident mode)
+    const bool fieldsLive = dsmcN_.live();
+    if (dsmcN_.valid()) dsmcN_() = 0.0;
+    if (Foam::dsmcIsPrintingRank())
+    {
+        if (time_.time().outputTime())
+            Info<< "sec34_owned_volfields: mode="
+                << (ownedMode_ == OwnedMode::full ? "full" :
+                    ownedMode_ == OwnedMode::wallOnly ? "wallOnly" : "fallback")
+                << " fields=" << constructedOwned_ << " bytesSavedEst=" << std::to_string(static_cast<long long>(savedInternalBytes_)).c_str()
+                << " skippedReason=" << ownedReason_ << endl;
+        Info<< "sec34_output_construct: step=" << time_.time().timeIndex()
+            << " instance=" << fieldName_ << " fullMesh=" << constructedGlobal_
+            << " owned=" << constructedOwned_ << endl;
+    }
+    constructedOwned_ = constructedGlobal_ = 0;
+    savedInternalBytes_ = 0;
+
+    dsmcMemProfile::stageMark("dsmcVolFields calculateField: after dsmcN_() = 0");
 
     if (sampleInterval_ <= sampleCounter_)
     {
         nTimeSteps_ += 1.0;
         const scalar nAvTimeSteps = nTimeSteps_;
+        (void)nAvTimeSteps;
+        if (windowDiag_ && ownedStorageActive_)
+        {
+            diagBefore_ = dsmcNCum_;
+        }
         const auto sampleAccumStart =
             doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
         const bool useOpenMPSampling =
@@ -4179,7 +8127,7 @@ void dsmcVolFields::calculateField()
                     }
 
                     dsmcNCum_[toOwned(cell)] += dsmcNLocal;
-                    dsmcN_()[cell] += dsmcNLocal;
+                    if (fieldsLive) { dsmcN_.cell(cell) += dsmcNLocal; }
                     nCum_[toOwned(cell)] += nLocal;
                     mCum_[toOwned(cell)] += mLocal;
                 }
@@ -4208,7 +8156,7 @@ void dsmcVolFields::calculateField()
                         // cumulative number of DSMC parcels
                         dsmcNCum_[toOwned(cell)] += 1.0;
                         // instantaneous number of DSMC parcels in this time step
-                        dsmcN_()[cell] += 1.0;
+                        if (fieldsLive) { dsmcN_.cell(cell) += 1.0; }
                         // cumulative number of real particles
                         nCum_[toOwned(cell)] += nParticles;
                         // cumulative mass of real particles
@@ -4232,6 +8180,320 @@ void dsmcVolFields::calculateField()
             const bool needElectronic = false;
             const bool needClassification = measureClassifications_;
             const bool needHeatFluxShearStress = measureHeatFluxShearStress_;
+
+            // memory_opt.md 27.5: exactly one dsmcVolFields instance (the
+            // production configuration): nothing is shared, so the parcels
+            // are accumulated per cell and added straight to this
+            // instance's own accumulators; the full-mesh per-species cache
+            // is never allocated.  Needs the OpenMP cell loops of the cache
+            // build (cloud.openmpEnabled()); otherwise, or with
+            // dsmcVolFieldsForceSharedSampleCache true or several
+            // instances, the cache path below is used unchanged.
+            const bool directSample =
+                sharedSampleCache_.nInstances == 1
+             && !sharedSampleCache_.forceShared
+             && cloud_.openmpEnabled();
+
+            if (directSample)
+            {
+                const auto directStart =
+                    doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
+                dsmcVolSharedSampleCache::BuildProfile directProfile;
+
+                const bool singleSpeciesField = (speciesIds_.size() == 1);
+                const label onlyTypeId =
+                    singleSpeciesField ? speciesIds_[0] : -1;
+                bool allSpeciesField =
+                    !singleSpeciesField
+                 && speciesIds_.size() == cloud_.constProps().size();
+                if (allSpeciesField)
+                {
+                    for (label typeId = 0; typeId < typeIdToSpeciesIndex_.size(); ++typeId)
+                    {
+                        if (typeIdToSpeciesIndex_[typeId] < 0)
+                        {
+                            allSpeciesField = false;
+                            break;
+                        }
+                    }
+                }
+
+                const bool replicated = cloud_.replicatedMeshActive();
+
+                // One call per occupied cell, from the OpenMP loop of
+                // sampleCache.build(): a cell is handled by exactly one
+                // thread and every accumulator element written below is
+                // indexed by that cell (toOwned(cell), or the cell itself
+                // for the instantaneous field), so the writes are disjoint.
+                // The statements are those of the shared-cache combine
+                // loop below with column[typeId] in place of
+                // cache[typeId][cell].
+                const dsmcVolDirectSink directSink =
+                [&](const label cell, dsmcVolCellColumn& col)
+                {
+                    if (replicated && !cloud_.replicatedMesh().isMyCell(cell))
+                    {
+                        // the combine loop of the cache path visits only
+                        // the owned cells
+                        return;
+                    }
+
+                    const scalar cellNParticles = cloud_.nParticles(cell);
+                    scalar dsmcNLocal = 0.0;
+                    scalar dsmcMLocal = 0.0;
+                    scalar dsmcLinearKELocal = 0.0;
+                    vector dsmcMomentumLocal = vector::zero;
+                    scalar dsmcErotLocal = 0.0;
+                    scalar dsmcZetaRotLocal = 0.0;
+                    scalar dsmcNElecLvlLocal = 0.0;
+                    scalar nLocal = 0.0;
+                    scalar mLocal = 0.0;
+                    vector momentumLocal = vector::zero;
+                    scalar linearKELocal = 0.0;
+                    scalar dsmcMuuLocal = 0.0;
+                    scalar dsmcMuvLocal = 0.0;
+                    scalar dsmcMuwLocal = 0.0;
+                    scalar dsmcMvvLocal = 0.0;
+                    scalar dsmcMvwLocal = 0.0;
+                    scalar dsmcMwwLocal = 0.0;
+                    scalar dsmcMccLocal = 0.0;
+                    scalar dsmcMccuLocal = 0.0;
+                    scalar dsmcMccvLocal = 0.0;
+                    scalar dsmcMccwLocal = 0.0;
+                    scalar dsmcEuLocal = 0.0;
+                    scalar dsmcEvLocal = 0.0;
+                    scalar dsmcEwLocal = 0.0;
+                    scalar dsmcECumLocal = 0.0;
+                    scalar dsmcNClassILocal = 0.0;
+                    scalar dsmcNClassIILocal = 0.0;
+                    scalar dsmcNClassIIILocal = 0.0;
+
+                    if (singleSpeciesField)
+                    {
+                        dsmcNLocal = col.dsmcN[onlyTypeId];
+                        dsmcMLocal = col.dsmcM[onlyTypeId];
+                        dsmcLinearKELocal = col.dsmcLinearKE[onlyTypeId];
+                        dsmcMomentumLocal = col.dsmcMomentum[onlyTypeId];
+                        dsmcErotLocal = col.dsmcErot[onlyTypeId];
+                        dsmcZetaRotLocal = col.dsmcZetaRot[onlyTypeId];
+                        nLocal = dsmcNLocal*cellNParticles;
+                        mLocal = dsmcMLocal*cellNParticles;
+                        momentumLocal = dsmcMomentumLocal*cellNParticles;
+                        linearKELocal = dsmcLinearKELocal*cellNParticles;
+
+                        dsmcNSpeciesCum_[0][toOwned(cell)] += dsmcNLocal;
+                        if (keepDeadCumArrays())
+                        {
+                            dsmcMccSpeciesCum_[0][toOwned(cell)] += dsmcLinearKELocal;
+                        }
+                        nSpeciesCum_[0][toOwned(cell)] += nLocal;
+
+                        if (needVibrational)
+                        {
+                            forAll(dsmcSpeciesEvibModCum_[0], mod)
+                            {
+                                dsmcSpeciesEvibModCum_[0][mod][toOwned(cell)] +=
+                                    col.dsmcSpeciesEvibMod[onlyTypeId][mod];
+                            }
+                        }
+
+                        if (needHeatFluxShearStress)
+                        {
+                            dsmcMuuLocal = col.dsmcMuu[onlyTypeId];
+                            dsmcMuvLocal = col.dsmcMuv[onlyTypeId];
+                            dsmcMuwLocal = col.dsmcMuw[onlyTypeId];
+                            dsmcMvvLocal = col.dsmcMvv[onlyTypeId];
+                            dsmcMvwLocal = col.dsmcMvw[onlyTypeId];
+                            dsmcMwwLocal = col.dsmcMww[onlyTypeId];
+                            dsmcMccLocal = col.dsmcMcc[onlyTypeId];
+                            dsmcMccuLocal = col.dsmcMccu[onlyTypeId];
+                            dsmcMccvLocal = col.dsmcMccv[onlyTypeId];
+                            dsmcMccwLocal = col.dsmcMccw[onlyTypeId];
+                            dsmcEuLocal = col.dsmcEu[onlyTypeId];
+                            dsmcEvLocal = col.dsmcEv[onlyTypeId];
+                            dsmcEwLocal = col.dsmcEw[onlyTypeId];
+                            dsmcECumLocal = col.dsmcECum[onlyTypeId];
+                        }
+
+                        if (needClassification)
+                        {
+                            dsmcNClassILocal = col.dsmcNClassI[onlyTypeId];
+                            dsmcNClassIILocal = col.dsmcNClassII[onlyTypeId];
+                            dsmcNClassIIILocal = col.dsmcNClassIII[onlyTypeId];
+                        }
+                    }
+                    else
+                    {
+                        if (allSpeciesField)
+                        {
+                            dsmcNLocal = col.totalDsmcN;
+                            dsmcMLocal = col.totalDsmcM;
+                            dsmcLinearKELocal = col.totalDsmcLinearKE;
+                            dsmcMomentumLocal = col.totalDsmcMomentum;
+                            dsmcErotLocal = col.totalDsmcErot;
+                            dsmcZetaRotLocal = col.totalDsmcZetaRot;
+                            nLocal = dsmcNLocal*cellNParticles;
+                            mLocal = dsmcMLocal*cellNParticles;
+                            momentumLocal = dsmcMomentumLocal*cellNParticles;
+                            linearKELocal = dsmcLinearKELocal*cellNParticles;
+                        }
+
+                        forAll(speciesIds_, i)
+                        {
+                            const label typeId = speciesIds_[i];
+
+                            const scalar speciesDsmcN = col.dsmcN[typeId];
+                            const scalar speciesDsmcLinearKE =
+                                col.dsmcLinearKE[typeId];
+                            const scalar speciesNReal =
+                                speciesDsmcN*cellNParticles;
+
+                            if (!allSpeciesField)
+                            {
+                                dsmcNLocal += speciesDsmcN;
+                                dsmcMLocal += col.dsmcM[typeId];
+                                dsmcLinearKELocal += speciesDsmcLinearKE;
+                                dsmcMomentumLocal += col.dsmcMomentum[typeId];
+                                dsmcErotLocal += col.dsmcErot[typeId];
+                                dsmcZetaRotLocal += col.dsmcZetaRot[typeId];
+                                nLocal += speciesNReal;
+                                mLocal += col.dsmcM[typeId]*cellNParticles;
+                                momentumLocal +=
+                                    col.dsmcMomentum[typeId]*cellNParticles;
+                                linearKELocal +=
+                                    speciesDsmcLinearKE*cellNParticles;
+                            }
+
+                            dsmcNSpeciesCum_[i][toOwned(cell)] += speciesDsmcN;
+                            if (keepDeadCumArrays())
+                            {
+                                dsmcMccSpeciesCum_[i][toOwned(cell)] += speciesDsmcLinearKE;
+                            }
+                            nSpeciesCum_[i][toOwned(cell)] += speciesNReal;
+
+                            if (needVibrational)
+                            {
+                                forAll(dsmcSpeciesEvibModCum_[i], mod)
+                                {
+                                    dsmcSpeciesEvibModCum_[i][mod][toOwned(cell)] +=
+                                        col.dsmcSpeciesEvibMod[typeId][mod];
+                                }
+                            }
+
+                            if (needHeatFluxShearStress)
+                            {
+                                dsmcMuuLocal += col.dsmcMuu[typeId];
+                                dsmcMuvLocal += col.dsmcMuv[typeId];
+                                dsmcMuwLocal += col.dsmcMuw[typeId];
+                                dsmcMvvLocal += col.dsmcMvv[typeId];
+                                dsmcMvwLocal += col.dsmcMvw[typeId];
+                                dsmcMwwLocal += col.dsmcMww[typeId];
+                                dsmcMccLocal += col.dsmcMcc[typeId];
+                                dsmcMccuLocal += col.dsmcMccu[typeId];
+                                dsmcMccvLocal += col.dsmcMccv[typeId];
+                                dsmcMccwLocal += col.dsmcMccw[typeId];
+                                dsmcEuLocal += col.dsmcEu[typeId];
+                                dsmcEvLocal += col.dsmcEv[typeId];
+                                dsmcEwLocal += col.dsmcEw[typeId];
+                                dsmcECumLocal += col.dsmcECum[typeId];
+                            }
+
+                            if (needClassification)
+                            {
+                                dsmcNClassILocal += col.dsmcNClassI[typeId];
+                                dsmcNClassIILocal += col.dsmcNClassII[typeId];
+                                dsmcNClassIIILocal += col.dsmcNClassIII[typeId];
+                            }
+                        }
+                    }
+
+                    dsmcNCum_[toOwned(cell)] += dsmcNLocal;
+                    if (fieldsLive) { dsmcN_.cell(cell) += dsmcNLocal; }
+                    if (allocateHeatFluxCumArrays())
+                    {
+                        dsmcMCum_[toOwned(cell)] += dsmcMLocal;
+                    }
+                    if (keepDeadCumArrays())
+                    {
+                        dsmcLinearKECum_[toOwned(cell)] += dsmcLinearKELocal;
+                        dsmcMomentumCum_[toOwned(cell)] += dsmcMomentumLocal;
+                    }
+                    dsmcErotCum_[toOwned(cell)] += dsmcErotLocal;
+                    dsmcZetaRotCum_[toOwned(cell)] += dsmcZetaRotLocal;
+                    if (keepDeadCumArrays())
+                    {
+                        dsmcNElecLvlCum_[toOwned(cell)] += dsmcNElecLvlLocal;
+                    }
+                    nCum_[toOwned(cell)] += nLocal;
+                    mCum_[toOwned(cell)] += mLocal;
+                    momentumCum_[toOwned(cell)] += momentumLocal;
+                    linearKECum_[toOwned(cell)] += linearKELocal;
+
+                    if (needHeatFluxShearStress)
+                    {
+                        dsmcMuuCum_[toOwned(cell)] += dsmcMuuLocal;
+                        dsmcMuvCum_[toOwned(cell)] += dsmcMuvLocal;
+                        dsmcMuwCum_[toOwned(cell)] += dsmcMuwLocal;
+                        dsmcMvvCum_[toOwned(cell)] += dsmcMvvLocal;
+                        dsmcMvwCum_[toOwned(cell)] += dsmcMvwLocal;
+                        dsmcMwwCum_[toOwned(cell)] += dsmcMwwLocal;
+                        dsmcMccCum_[toOwned(cell)] += dsmcMccLocal;
+                        dsmcMccuCum_[toOwned(cell)] += dsmcMccuLocal;
+                        dsmcMccvCum_[toOwned(cell)] += dsmcMccvLocal;
+                        dsmcMccwCum_[toOwned(cell)] += dsmcMccwLocal;
+                        dsmcEuCum_[toOwned(cell)] += dsmcEuLocal;
+                        dsmcEvCum_[toOwned(cell)] += dsmcEvLocal;
+                        dsmcEwCum_[toOwned(cell)] += dsmcEwLocal;
+                        dsmcECum_[toOwned(cell)] += dsmcECumLocal;
+                    }
+
+                    if (needClassification)
+                    {
+                        dsmcNClassICum_[toOwned(cell)] += dsmcNClassILocal;
+                        dsmcNClassIICum_[toOwned(cell)] += dsmcNClassIILocal;
+                        dsmcNClassIIICum_[toOwned(cell)] += dsmcNClassIIILocal;
+                    }
+                };
+
+                sharedSampleCache_.build
+                (
+                    cloud_,
+                    cloud_.hasOccupancyOrderedParcels() ? nullptr : &cloud_.cellOccupancy(),
+                    cloud_.hasOccupancyOrderedParcels()
+                      ? &cloud_.occupancyOrderedParcels()
+                      : nullptr,
+                    cloud_.hasOccupancyOrderedParcels()
+                      ? &cloud_.occupancyCellOffsets()
+                      : nullptr,
+                    time_.time().value(),
+                    needVibrational,
+                    needElectronic,
+                    needClassification,
+                    needHeatFluxShearStress,
+                    doProfile ? &directProfile : nullptr,
+                    profileDetailEnabled_,
+                    &directSink
+                );
+
+                dsmcMemProfile::stageMark("dsmcVolFields calculateField: after direct sampling (no shared sample cache)");
+
+                if (doProfile)
+                {
+                    const scalar directWall =
+                        wallSeconds(directStart, wallClockNow());
+                    profileSharedCacheBuildWallTime_ += directWall;
+                    profileSharedCacheParcelAccumWallTime_ +=
+                        directProfile.parcelAccumWallTime;
+                    profileSharedCacheDetailSampleCells_ +=
+                        directProfile.detailSampleCells;
+                    profileSharedCacheDetailSampleParcels_ +=
+                        directProfile.detailSampleParcels;
+                    profileSampleAccumWallTime_ +=
+                        wallSeconds(sampleAccumStart, wallClockNow());
+                }
+            }
+            else
+            {
             const auto sharedCacheBuildStart =
                 doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
             dsmcVolSharedSampleCache::BuildProfile sharedCacheBuildProfile;
@@ -4254,6 +8516,8 @@ void dsmcVolFields::calculateField()
                 doProfile ? &sharedCacheBuildProfile : nullptr,
                 profileDetailEnabled_
             );
+
+            dsmcMemProfile::stageMark("dsmcVolFields calculateField: after sharedSampleCache_.build (allocate+accumulate)");
 
             if (doProfile)
             {
@@ -4375,7 +8639,10 @@ void dsmcVolFields::calculateField()
                     linearKELocal = dsmcLinearKELocal*cellNParticles;
 
                     dsmcNSpeciesCum_[0][toOwned(cell)] += dsmcNLocal;
-                    dsmcMccSpeciesCum_[0][toOwned(cell)] += dsmcLinearKELocal;
+                    if (keepDeadCumArrays())
+                    {
+                        dsmcMccSpeciesCum_[0][toOwned(cell)] += dsmcLinearKELocal;
+                    }
                     nSpeciesCum_[0][toOwned(cell)] += nLocal;
 
                     if (needVibrational)
@@ -4469,7 +8736,10 @@ void dsmcVolFields::calculateField()
 	                        }
 
                         dsmcNSpeciesCum_[i][toOwned(cell)] += speciesDsmcN;
-                        dsmcMccSpeciesCum_[i][toOwned(cell)] += speciesDsmcLinearKE;
+                        if (keepDeadCumArrays())
+                        {
+                            dsmcMccSpeciesCum_[i][toOwned(cell)] += speciesDsmcLinearKE;
+                        }
                         nSpeciesCum_[i][toOwned(cell)] += speciesNReal;
 
                         if (needVibrational)
@@ -4512,13 +8782,22 @@ void dsmcVolFields::calculateField()
                 }
 
                 dsmcNCum_[toOwned(cell)] += dsmcNLocal;
-                dsmcN_()[cell] += dsmcNLocal;
-                dsmcMCum_[toOwned(cell)] += dsmcMLocal;
-                dsmcLinearKECum_[toOwned(cell)] += dsmcLinearKELocal;
-                dsmcMomentumCum_[toOwned(cell)] += dsmcMomentumLocal;
+                if (fieldsLive) { dsmcN_.cell(cell) += dsmcNLocal; }
+                if (allocateHeatFluxCumArrays())
+                {
+                    dsmcMCum_[toOwned(cell)] += dsmcMLocal;
+                }
+                if (keepDeadCumArrays())
+                {
+                    dsmcLinearKECum_[toOwned(cell)] += dsmcLinearKELocal;
+                    dsmcMomentumCum_[toOwned(cell)] += dsmcMomentumLocal;
+                }
                 dsmcErotCum_[toOwned(cell)] += dsmcErotLocal;
                 dsmcZetaRotCum_[toOwned(cell)] += dsmcZetaRotLocal;
-                dsmcNElecLvlCum_[toOwned(cell)] += dsmcNElecLvlLocal;
+                if (keepDeadCumArrays())
+                {
+                    dsmcNElecLvlCum_[toOwned(cell)] += dsmcNElecLvlLocal;
+                }
                 nCum_[toOwned(cell)] += nLocal;
                 mCum_[toOwned(cell)] += mLocal;
                 momentumCum_[toOwned(cell)] += momentumLocal;
@@ -4560,6 +8839,7 @@ void dsmcVolFields::calculateField()
                 profileSampleAccumWallTime_ +=
                     wallSeconds(sampleAccumStart, wallClockNow());
             }
+            }   // !directSample (shared sample cache path)
 
             //- Loop over all cells
             const auto cellReduceStart =
@@ -4591,51 +8871,62 @@ void dsmcVolFields::calculateField()
             {
                 const label celli =
                     reduceCellsPtr ? (*reduceCellsPtr)[reduceI] : reduceI;
-                collisionSeparation_[toOwned(celli)] +=
-                    cloud_.cellPropMeasurements().collisionSeparation()[celli];
-                    
-                dsmcNCollsCum_[toOwned(celli)] +=
-                    cloud_.cellPropMeasurements().nColls()[celli];
+                if (allocateMeanFreePathCumArrays())
+                {
+                    collisionSeparation_[toOwned(celli)] +=
+                        cloud_.cellPropMeasurements().collisionSeparation()[celli];
+
+                    dsmcNCollsCum_[toOwned(celli)] +=
+                        cloud_.cellPropMeasurements().nColls()[celli];
+                }
+
+                // outfields: between output steps the output fields are not
+                // resident and nothing reads these per-sample values (the
+                // output step recomputes them from the cumulative arrays)
+                if (!fieldsLive)
+                {
+                    continue;
+                }
 
                 if (dsmcNCum_[toOwned(celli)] > 1e-3)
                 {
                     const scalar cellVolume = mesh_.cellVolumes()[celli];
 
-                    dsmcNMean_()[celli] = dsmcNCum_[toOwned(celli)]/nAvTimeSteps;
+                    dsmcNMean_.cell(celli) = dsmcNCum_[toOwned(celli)]/nAvCell(celli);
 
                     const scalar rhoNMean = nCum_[toOwned(celli)]
-                        /(nAvTimeSteps*cellVolume);
+                        /(nAvCell(celli)*cellVolume);
                     const scalar rhoMMean = mCum_[toOwned(celli)]
-                        /(nAvTimeSteps*cellVolume);
+                        /(nAvCell(celli)*cellVolume);
 
-                    rhoN_()[celli] = rhoNMean;
-                    rhoM_()[celli] = rhoMMean;
+                    rhoN_.cell(celli) = rhoNMean;
+                    rhoM_.cell(celli) = rhoMMean;
                     
-                    UMean_()[celli] = momentumCum_[toOwned(celli)]/mCum_[toOwned(celli)];
+                    UMean_.cell(celli) = momentumCum_[toOwned(celli)]/mCum_[toOwned(celli)];
 
                     const scalar linearKEMean = 0.5*linearKECum_[toOwned(celli)]
-                        /(cellVolume*nAvTimeSteps);
+                        /(cellVolume*nAvCell(celli));
 
-                    Ttra_()[celli] =
+                    Ttra_.cell(celli) =
                         2.0/(3.0*kB*rhoNMean)
                        *(
                             linearKEMean - 0.5*rhoMMean
                            *(
-                                UMean_()[celli] & UMean_()[celli]
+                                UMean_.cell(celli) & UMean_.cell(celli)
                             )
                         );
 
-                    p_()[celli] = rhoNMean*kB*Ttra_()[celli];
+                    p_.cell(celli) = rhoNMean*kB*Ttra_.cell(celli);
                 }
                 else
                 {
                     // not zero so that weighted decomposition still works
-                    dsmcNMean_()[celli] = 0.001;
-                    rhoN_()[celli] = 0.0;
-                    rhoM_()[celli] = 0.0;
-                    UMean_()[celli] = vector::zero;
-                    Ttra_()[celli] = 0.0;
-                    p_()[celli] = 0.0;
+                    dsmcNMean_.cell(celli) = 0.001;
+                    rhoN_.cell(celli) = 0.0;
+                    rhoM_.cell(celli) = 0.0;
+                    UMean_.cell(celli) = vector::zero;
+                    Ttra_.cell(celli) = 0.0;
+                    p_.cell(celli) = 0.0;
                 }
             }
             #ifdef _OPENMP
@@ -4731,6 +9022,46 @@ void dsmcVolFields::calculateField()
                 profileBoundaryAccumWallTime_ +=
                     wallSeconds(boundaryAccumStart, wallClockNow());
             }
+        }
+
+        dsmcMemProfile::stageMark("dsmcVolFields calculateField: sampling/accumulation done");
+
+        // memory_opt.md 27.5 diagnostic (default off): at the time step
+        // dsmcVolFieldsSampleDumpStep the owned accumulators are summed and,
+        // with dsmcVolFieldsResumeDump true, dumped (17 digits, per rank and
+        // array) by the resume check, whether or not an output step follows;
+        // compares the direct and the cache path where no output exists
+        // (e.g. measureHeatFluxShearStress, measureClassifications)
+        {
+            static const label sampleDumpStep =
+                mesh_.time().controlDict().lookupOrDefault<label>
+                (
+                    "dsmcVolFieldsSampleDumpStep",
+                    label(-1)
+                );
+            if (sampleDumpStep >= 0 && time_.time().timeIndex() == sampleDumpStep)
+            {
+                resumeCheck("sample", 0);
+            }
+        }
+
+        // cellwindow diagnostic: the parcels this step added to each owned
+        // cell go into the shadow history of the cell and the step total
+        if (windowDiag_ && ownedStorageActive_)
+        {
+            const UList<label>& myCellsD = cloud_.replicatedMesh().myCells();
+            double tot = 0;
+            forAll(myCellsD, i)
+            {
+                const double d = dsmcNCum_[i] - diagBefore_[i];
+                diagShadow_[myCellsD[i]] += d;
+                tot += d;
+            }
+            while (label(diagStepSampled_.size()) < label(nTimeSteps_) - 1)
+            {
+                diagStepSampled_.append(-1.0);
+            }
+            diagStepSampled_.append(tot);
         }
 
         sampleCounter_ = 0;
@@ -4843,50 +9174,77 @@ void dsmcVolFields::calculateField()
                 doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
             snapshotField(dsmcNCum_, localDsmcNCum);
             snapshotField(nCum_, localNCum);
-            snapshotField(dsmcNElecLvlCum_, localDsmcNElecLvlCum);
-            snapshotField(dsmcMCum_, localDsmcMCum);
+            if (keepDeadCumArrays())
+            {
+                snapshotField(dsmcNElecLvlCum_, localDsmcNElecLvlCum);
+            }
+            if (allocateHeatFluxCumArrays())
+            {
+                snapshotField(dsmcMCum_, localDsmcMCum);
+            }
             snapshotField(mCum_, localMCum);
-            snapshotField(dsmcLinearKECum_, localDsmcLinearKECum);
+            if (keepDeadCumArrays())
+            {
+                snapshotField(dsmcLinearKECum_, localDsmcLinearKECum);
+            }
             snapshotField(linearKECum_, localLinearKECum);
             snapshotField(dsmcErotCum_, localDsmcErotCum);
             snapshotField(dsmcZetaRotCum_, localDsmcZetaRotCum);
-            snapshotField(dsmcMuuCum_, localDsmcMuuCum);
-            snapshotField(dsmcMuvCum_, localDsmcMuvCum);
-            snapshotField(dsmcMuwCum_, localDsmcMuwCum);
-            snapshotField(dsmcMvvCum_, localDsmcMvvCum);
-            snapshotField(dsmcMvwCum_, localDsmcMvwCum);
-            snapshotField(dsmcMwwCum_, localDsmcMwwCum);
-            snapshotField(dsmcMccCum_, localDsmcMccCum);
-            snapshotField(dsmcMccuCum_, localDsmcMccuCum);
-            snapshotField(dsmcMccvCum_, localDsmcMccvCum);
-            snapshotField(dsmcMccwCum_, localDsmcMccwCum);
-            snapshotField(dsmcEuCum_, localDsmcEuCum);
-            snapshotField(dsmcEvCum_, localDsmcEvCum);
-            snapshotField(dsmcEwCum_, localDsmcEwCum);
-            snapshotField(dsmcECum_, localDsmcECum);
+            if (allocateHeatFluxCumArrays())
+            {
+                snapshotField(dsmcMuuCum_, localDsmcMuuCum);
+                snapshotField(dsmcMuvCum_, localDsmcMuvCum);
+                snapshotField(dsmcMuwCum_, localDsmcMuwCum);
+                snapshotField(dsmcMvvCum_, localDsmcMvvCum);
+                snapshotField(dsmcMvwCum_, localDsmcMvwCum);
+                snapshotField(dsmcMwwCum_, localDsmcMwwCum);
+                snapshotField(dsmcMccCum_, localDsmcMccCum);
+                snapshotField(dsmcMccuCum_, localDsmcMccuCum);
+                snapshotField(dsmcMccvCum_, localDsmcMccvCum);
+                snapshotField(dsmcMccwCum_, localDsmcMccwCum);
+                snapshotField(dsmcEuCum_, localDsmcEuCum);
+                snapshotField(dsmcEvCum_, localDsmcEvCum);
+                snapshotField(dsmcEwCum_, localDsmcEwCum);
+                snapshotField(dsmcECum_, localDsmcECum);
+            }
             snapshotField(zetaVib_, localZetaVib);
-            snapshotField(dsmcNClassICum_, localDsmcNClassICum);
-            snapshotField(dsmcNClassIICum_, localDsmcNClassIICum);
-            snapshotField(dsmcNClassIIICum_, localDsmcNClassIIICum);
-            snapshotField(collisionSeparation_, localCollisionSeparation);
-            snapshotField(dsmcNCollsCum_, localDsmcNCollsCum);
-            snapshotField(dsmcMomentumCum_, localDsmcMomentumCum);
+            if (allocateClassificationCumArrays())
+            {
+                snapshotField(dsmcNClassICum_, localDsmcNClassICum);
+                snapshotField(dsmcNClassIICum_, localDsmcNClassIICum);
+                snapshotField(dsmcNClassIIICum_, localDsmcNClassIIICum);
+            }
+            if (allocateMeanFreePathCumArrays())
+            {
+                snapshotField(collisionSeparation_, localCollisionSeparation);
+                snapshotField(dsmcNCollsCum_, localDsmcNCollsCum);
+            }
+            if (keepDeadCumArrays())
+            {
+                snapshotField(dsmcMomentumCum_, localDsmcMomentumCum);
+            }
             snapshotField(momentumCum_, localMomentumCum);
 
-            snapshotFieldList(dsmcSpeciesEelecCum_, localDsmcSpeciesEelecCum);
+            if (keepDeadCumArrays())
+            {
+                snapshotFieldList(dsmcSpeciesEelecCum_, localDsmcSpeciesEelecCum);
+            }
             snapshotFieldList(dsmcNSpeciesCum_, localDsmcNSpeciesCum);
             snapshotFieldList(nSpeciesCum_, localNSpeciesCum);
-            snapshotFieldList(dsmcMccSpeciesCum_, localDsmcMccSpeciesCum);
-            snapshotFieldList
-            (
-                dsmcNGrndElecLvlSpeciesCum_,
-                localDsmcNGrndElecLvlSpeciesCum
-            );
-            snapshotFieldList
-            (
-                dsmcN1stElecLvlSpeciesCum_,
-                localDsmcN1stElecLvlSpeciesCum
-            );
+            if (keepDeadCumArrays())
+            {
+                snapshotFieldList(dsmcMccSpeciesCum_, localDsmcMccSpeciesCum);
+                snapshotFieldList
+                (
+                    dsmcNGrndElecLvlSpeciesCum_,
+                    localDsmcNGrndElecLvlSpeciesCum
+                );
+                snapshotFieldList
+                (
+                    dsmcN1stElecLvlSpeciesCum_,
+                    localDsmcN1stElecLvlSpeciesCum
+                );
+            }
             snapshotFieldListList
             (
                 dsmcSpeciesEvibModCum_,
@@ -4926,7 +9284,8 @@ void dsmcVolFields::calculateField()
         {
             const auto outputReduceStart =
                 doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
-            sumReduceField(dsmcN_().primitiveFieldRef());
+            if (dsmcN_.model) exchangeInterfaceDsmcN();
+            else sumReduceField(dsmcN_().primitiveFieldRef());
             // M4: in owned mode the per-cell cumulative arrays are
             // owned-size and each cell has exactly one owner rank, so the
             // cross-rank sum is unnecessary (and would mismatch sizes
@@ -4935,42 +9294,69 @@ void dsmcVolFields::calculateField()
             {
             sumReduceField(dsmcNCum_);
             sumReduceField(nCum_);
-            sumReduceField(dsmcNElecLvlCum_);
-            sumReduceField(dsmcMCum_);
+            if (keepDeadCumArrays())
+            {
+                sumReduceField(dsmcNElecLvlCum_);
+            }
+            if (allocateHeatFluxCumArrays())
+            {
+                sumReduceField(dsmcMCum_);
+            }
             sumReduceField(mCum_);
-            sumReduceField(dsmcLinearKECum_);
+            if (keepDeadCumArrays())
+            {
+                sumReduceField(dsmcLinearKECum_);
+            }
             sumReduceField(linearKECum_);
             sumReduceField(dsmcErotCum_);
             sumReduceField(dsmcZetaRotCum_);
-            sumReduceField(dsmcMuuCum_);
-            sumReduceField(dsmcMuvCum_);
-            sumReduceField(dsmcMuwCum_);
-            sumReduceField(dsmcMvvCum_);
-            sumReduceField(dsmcMvwCum_);
-            sumReduceField(dsmcMwwCum_);
-            sumReduceField(dsmcMccCum_);
-            sumReduceField(dsmcMccuCum_);
-            sumReduceField(dsmcMccvCum_);
-            sumReduceField(dsmcMccwCum_);
-            sumReduceField(dsmcEuCum_);
-            sumReduceField(dsmcEvCum_);
-            sumReduceField(dsmcEwCum_);
-            sumReduceField(dsmcECum_);
+            if (allocateHeatFluxCumArrays())
+            {
+                sumReduceField(dsmcMuuCum_);
+                sumReduceField(dsmcMuvCum_);
+                sumReduceField(dsmcMuwCum_);
+                sumReduceField(dsmcMvvCum_);
+                sumReduceField(dsmcMvwCum_);
+                sumReduceField(dsmcMwwCum_);
+                sumReduceField(dsmcMccCum_);
+                sumReduceField(dsmcMccuCum_);
+                sumReduceField(dsmcMccvCum_);
+                sumReduceField(dsmcMccwCum_);
+                sumReduceField(dsmcEuCum_);
+                sumReduceField(dsmcEvCum_);
+                sumReduceField(dsmcEwCum_);
+                sumReduceField(dsmcECum_);
+            }
             sumReduceField(zetaVib_);
-            sumReduceField(dsmcNClassICum_);
-            sumReduceField(dsmcNClassIICum_);
-            sumReduceField(dsmcNClassIIICum_);
-            sumReduceField(collisionSeparation_);
-            sumReduceField(dsmcNCollsCum_);
-            sumReduceField(dsmcMomentumCum_);
+            if (allocateClassificationCumArrays())
+            {
+                sumReduceField(dsmcNClassICum_);
+                sumReduceField(dsmcNClassIICum_);
+                sumReduceField(dsmcNClassIIICum_);
+            }
+            if (allocateMeanFreePathCumArrays())
+            {
+                sumReduceField(collisionSeparation_);
+                sumReduceField(dsmcNCollsCum_);
+            }
+            if (keepDeadCumArrays())
+            {
+                sumReduceField(dsmcMomentumCum_);
+            }
             sumReduceField(momentumCum_);
 
-            sumReduceFieldList(dsmcSpeciesEelecCum_);
+            if (keepDeadCumArrays())
+            {
+                sumReduceFieldList(dsmcSpeciesEelecCum_);
+            }
             sumReduceFieldList(dsmcNSpeciesCum_);
             sumReduceFieldList(nSpeciesCum_);
-            sumReduceFieldList(dsmcMccSpeciesCum_);
-            sumReduceFieldList(dsmcNGrndElecLvlSpeciesCum_);
-            sumReduceFieldList(dsmcN1stElecLvlSpeciesCum_);
+            if (keepDeadCumArrays())
+            {
+                sumReduceFieldList(dsmcMccSpeciesCum_);
+                sumReduceFieldList(dsmcNGrndElecLvlSpeciesCum_);
+                sumReduceFieldList(dsmcN1stElecLvlSpeciesCum_);
+            }
             sumReduceFieldListList(dsmcSpeciesEvibModCum_);
             }
 
@@ -5019,37 +9405,37 @@ void dsmcVolFields::calculateField()
                 {
                     const scalar cellVolume = mesh_.cellVolumes()[celli];
 
-                    dsmcNMean_()[celli] = dsmcNCum_[toOwned(celli)]/nAvTimeSteps;
+                    dsmcNMean_.cell(celli) = dsmcNCum_[toOwned(celli)]/nAvCell(celli);
 
                     const scalar rhoNMean =
-                        nCum_[toOwned(celli)]/(nAvTimeSteps*cellVolume);
+                        nCum_[toOwned(celli)]/(nAvCell(celli)*cellVolume);
                     const scalar rhoMMean =
-                        mCum_[toOwned(celli)]/(nAvTimeSteps*cellVolume);
+                        mCum_[toOwned(celli)]/(nAvCell(celli)*cellVolume);
 
-                    rhoN_()[celli] = rhoNMean;
-                    rhoM_()[celli] = rhoMMean;
-                    UMean_()[celli] = momentumCum_[toOwned(celli)]/mCum_[toOwned(celli)];
+                    rhoN_.cell(celli) = rhoNMean;
+                    rhoM_.cell(celli) = rhoMMean;
+                    UMean_.cell(celli) = momentumCum_[toOwned(celli)]/mCum_[toOwned(celli)];
 
                     const scalar linearKEMean =
-                        0.5*linearKECum_[toOwned(celli)]/(cellVolume*nAvTimeSteps);
+                        0.5*linearKECum_[toOwned(celli)]/(cellVolume*nAvCell(celli));
 
-                    Ttra_()[celli] =
+                    Ttra_.cell(celli) =
                         2.0/(3.0*kBLocal*rhoNMean)
                        *(
                             linearKEMean
-                          - 0.5*rhoMMean*(UMean_()[celli] & UMean_()[celli])
+                          - 0.5*rhoMMean*(UMean_.cell(celli) & UMean_.cell(celli))
                         );
 
-                    p_()[celli] = rhoNMean*kBLocal*Ttra_()[celli];
+                    p_.cell(celli) = rhoNMean*kBLocal*Ttra_.cell(celli);
                 }
                 else
                 {
-                    dsmcNMean_()[celli] = 0.001;
-                    rhoN_()[celli] = 0.0;
-                    rhoM_()[celli] = 0.0;
-                    UMean_()[celli] = vector::zero;
-                    Ttra_()[celli] = 0.0;
-                    p_()[celli] = 0.0;
+                    dsmcNMean_.cell(celli) = 0.001;
+                    rhoN_.cell(celli) = 0.0;
+                    rhoM_.cell(celli) = 0.0;
+                    UMean_.cell(celli) = vector::zero;
+                    Ttra_.cell(celli) = 0.0;
+                    p_.cell(celli) = 0.0;
                 }
             }
         }
@@ -5066,23 +9452,23 @@ void dsmcVolFields::calculateField()
                     {
                         const scalar cellVolume = mesh_.cellVolumes()[celli];
 
-                        dsmcNMean_()[celli] = dsmcNCum_[toOwned(celli)]/nAvTimeSteps;
+                        dsmcNMean_.cell(celli) = dsmcNCum_[toOwned(celli)]/nAvCell(celli);
 
-                        rhoN_()[celli] = nCum_[toOwned(celli)]/(nAvTimeSteps*cellVolume);
-                        rhoM_()[celli] = mCum_[toOwned(celli)]/(nAvTimeSteps*cellVolume);
+                        rhoN_.cell(celli) = nCum_[toOwned(celli)]/(nAvCell(celli)*cellVolume);
+                        rhoM_.cell(celli) = mCum_[toOwned(celli)]/(nAvCell(celli)*cellVolume);
                     }
                     else
                     {
                         // not zero so that weighted decomposition still works
-                        dsmcNMean_()[celli] = 0.001;
-                        rhoN_()[celli] = 0.0;
-                        rhoM_()[celli] = 0.0;
+                        dsmcNMean_.cell(celli) = 0.001;
+                        rhoN_.cell(celli) = 0.0;
+                        rhoM_.cell(celli) = 0.0;
                     }
 
-                    if (dsmcN_()[celli] < SMALL)
+                    if (dsmcN_.cell(celli) < SMALL)
                     {
                         // not zero so that weighted decomposition still works
-                        dsmcN_()[celli] = 0.001;
+                        dsmcN_.cell(celli) = 0.001;
                     }
                 }
             }
@@ -5096,7 +9482,7 @@ void dsmcVolFields::calculateField()
                     outputCellsPtr ? (*outputCellsPtr)[outputI] : outputI;
                 //- Fields initialisation 
                 scalar moleculesRhoN = 0.0;
-                Tvib_()[celli] = 0.0;
+                Tvib_.cell(celli) = 0.0;
                 scalarList speciesTvib(nSpecies, 0.0);
                 List<scalarList> speciesTvibMod(nSpecies);
                 scalarList speciesZetaVib(nSpecies, 0.0);
@@ -5116,7 +9502,7 @@ void dsmcVolFields::calculateField()
                   : 0.0
                 );
 
-                Trot_()[celli] =
+                Trot_.cell(celli) =
                 (
                     dsmcZetaRotCum_[toOwned(celli)] > SMALL
                   ? 2.0*dsmcErotCum_[toOwned(celli)]/(kB*dsmcZetaRotCum_[toOwned(celli)])
@@ -5177,7 +9563,7 @@ void dsmcVolFields::calculateField()
                     {
                         speciesTvib[i] = zetaByTvibMod/speciesZetaVib[i];
                         
-                        Tvib_()[celli] += nSpeciesCum_[i][toOwned(celli)]*speciesTvib[i];
+                        Tvib_.cell(celli) += nSpeciesCum_[i][toOwned(celli)]*speciesTvib[i];
                             
                         zetaVib_[toOwned(celli)] += nSpeciesCum_[i][toOwned(celli)]
                             *speciesZetaVib[i];    
@@ -5187,22 +9573,22 @@ void dsmcVolFields::calculateField()
 
                 if (moleculesRhoN > SMALL)
                 {
-                    Tvib_()[celli] /= moleculesRhoN;
+                    Tvib_.cell(celli) /= moleculesRhoN;
                     zetaVib_[toOwned(celli)] /= moleculesRhoN;
                 }
 
                 //- Electronic energy mode // TODO Vincent
                 //  To reintroduce - I do not trust this part
                 scalar zetaElecTot = 0.0;
-                Telec_()[celli] = 0.0;
+                Telec_.cell(celli) = 0.0;
 
                 //- Overall temperature
-                Tov_()[celli] =
+                Tov_.cell(celli) =
                     (
-                        3.0*Ttra_()[celli]
-                      + zetaRotTot*Trot_()[celli]
-                      + zetaVib_[toOwned(celli)]*Tvib_()[celli]
-                      + zetaElecTot*Telec_()[celli]
+                        3.0*Ttra_.cell(celli)
+                      + zetaRotTot*Trot_.cell(celli)
+                      + zetaVib_[toOwned(celli)]*Tvib_.cell(celli)
+                      + zetaElecTot*Telec_.cell(celli)
                     ) /
                     (3.0 + zetaRotTot + zetaVib_[toOwned(celli)] + zetaElecTot);
 
@@ -5212,40 +9598,40 @@ void dsmcVolFields::calculateField()
                     if (dsmcNCum_[toOwned(celli)] > SMALL)
                     {
                         pressureTensor_()[celli].xx() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMuuCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_()[celli].x())
+                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_.cell(celli).x())
                             );
                         pressureTensor_()[celli].xy() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMuvCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*UMean_()[celli].x()
-                              * UMean_()[celli].y()
+                              - dsmcMCum_[toOwned(celli)]*UMean_.cell(celli).x()
+                              * UMean_.cell(celli).y()
                             );
                         pressureTensor_()[celli].xz() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMuwCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*UMean_()[celli].x()
-                              * UMean_()[celli].z()
+                              - dsmcMCum_[toOwned(celli)]*UMean_.cell(celli).x()
+                              * UMean_.cell(celli).z()
                             );
 
                         pressureTensor_()[celli].yx() =
                             pressureTensor_()[celli].xy();
                         pressureTensor_()[celli].yy() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMvvCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_()[celli].y())
+                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_.cell(celli).y())
                             );
                         pressureTensor_()[celli].yz() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMvwCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*UMean_()[celli].y()
-                              * UMean_()[celli].z()
+                              - dsmcMCum_[toOwned(celli)]*UMean_.cell(celli).y()
+                              * UMean_.cell(celli).z()
                             );
 
                         pressureTensor_()[celli].zx() =
@@ -5253,10 +9639,10 @@ void dsmcVolFields::calculateField()
                         pressureTensor_()[celli].zy() =
                             pressureTensor_()[celli].yz();
                         pressureTensor_()[celli].zz() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 dsmcMwwCum_[toOwned(celli)]
-                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_()[celli].z())
+                              - dsmcMCum_[toOwned(celli)]*sqr(UMean_.cell(celli).z())
                             );
 
                         const scalar scalarPressure =
@@ -5277,40 +9663,40 @@ void dsmcVolFields::calculateField()
                         //  (see Bird corrigendum)
 
                         heatFluxVector_()[celli].x() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 0.5*dsmcMccuCum_[toOwned(celli)]
-                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_()[celli].x()
+                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_.cell(celli).x()
                               + dsmcEuCum_[toOwned(celli)]
-                              - dsmcECum_[toOwned(celli)]*UMean_()[celli].x()
+                              - dsmcECum_[toOwned(celli)]*UMean_.cell(celli).x()
                             )
-                          - pressureTensor_()[celli].xx()*UMean_()[celli].x()
-                          - pressureTensor_()[celli].xy()*UMean_()[celli].y()
-                          - pressureTensor_()[celli].xz()*UMean_()[celli].z();
+                          - pressureTensor_()[celli].xx()*UMean_.cell(celli).x()
+                          - pressureTensor_()[celli].xy()*UMean_.cell(celli).y()
+                          - pressureTensor_()[celli].xz()*UMean_.cell(celli).z();
 
                         heatFluxVector_()[celli].y() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 0.5*dsmcMccvCum_[toOwned(celli)]
-                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_()[celli].y()
+                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_.cell(celli).y()
                               + dsmcEvCum_[toOwned(celli)]
-                              - dsmcECum_[toOwned(celli)]*UMean_()[celli].y()
+                              - dsmcECum_[toOwned(celli)]*UMean_.cell(celli).y()
                             )
-                          - pressureTensor_()[celli].yx()*UMean_()[celli].x()
-                          - pressureTensor_()[celli].yy()*UMean_()[celli].y()
-                          - pressureTensor_()[celli].yz()*UMean_()[celli].z();
+                          - pressureTensor_()[celli].yx()*UMean_.cell(celli).x()
+                          - pressureTensor_()[celli].yy()*UMean_.cell(celli).y()
+                          - pressureTensor_()[celli].yz()*UMean_.cell(celli).z();
 
                         heatFluxVector_()[celli].z() =
-                            rhoN_()[celli]/dsmcNCum_[toOwned(celli)]
+                            rhoN_.cell(celli)/dsmcNCum_[toOwned(celli)]
                            *(
                                 0.5*dsmcMccwCum_[toOwned(celli)]
-                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_()[celli].z()
+                              - 0.5*dsmcMccCum_[toOwned(celli)]*UMean_.cell(celli).z()
                               + dsmcEwCum_[toOwned(celli)]
-                              - dsmcECum_[toOwned(celli)]*UMean_()[celli].z()
+                              - dsmcECum_[toOwned(celli)]*UMean_.cell(celli).z()
                             )
-                          - pressureTensor_()[celli].zx()*UMean_()[celli].x()
-                          - pressureTensor_()[celli].zy()*UMean_()[celli].y()
-                          - pressureTensor_()[celli].zz()*UMean_()[celli].z();
+                          - pressureTensor_()[celli].zx()*UMean_.cell(celli).x()
+                          - pressureTensor_()[celli].zy()*UMean_.cell(celli).y()
+                          - pressureTensor_()[celli].zz()*UMean_.cell(celli).z();
                     }
                     else
                     {
@@ -5320,7 +9706,7 @@ void dsmcVolFields::calculateField()
                     }
                 }
                 
-                if (dsmcNCum_[toOwned(celli)] > SMALL and Ttra_()[celli] > SMALL)
+                if (dsmcNCum_[toOwned(celli)] > SMALL and Ttra_.cell(celli) > SMALL)
                 {
                     forAll(speciesIds_, i)
                     {
@@ -5349,18 +9735,30 @@ void dsmcVolFields::calculateField()
 
                     const scalar speedOfSound = sqrt
                         (
-                            gamma*kB/molecularMass*Ttra_()[celli]
+                            gamma*kB/molecularMass*Ttra_.cell(celli)
                         );
 
-                    Ma_()[celli] = mag(UMean_()[celli])/speedOfSound;
+                    Ma_.cell(celli) = mag(UMean_.cell(celli))/speedOfSound;
                 }
                 else
                 {
-                    Ma_()[celli] = 0.0;
+                    Ma_.cell(celli) = 0.0;
                 }
 
-                if (measureMeanFreePath_ && Ttra_()[celli] > 1.0)
+                if (measureMeanFreePath_ && Ttra_.cell(celli) > 1.0)
                 {
+                    const label scratchSize = allocateOutputScratchArrays() ? 0 : speciesIds_.size();
+                    scalarList speciesMfpCell(scratchSize, 0.0);
+                    scalarList speciesMcrCell(scratchSize, 0.0);
+                    const label owned = toOwned(celli);
+                    auto mfpFor = [&](label i) -> scalar&
+                    {
+                        return allocateOutputScratchArrays() ? speciesMfp_[i][owned] : speciesMfpCell[i];
+                    };
+                    auto mcrFor = [&](label i) -> scalar&
+                    {
+                        return allocateOutputScratchArrays() ? speciesMcr_[i][owned] : speciesMcrCell[i];
+                    };
                     const scalar deltaT = cloud_.deltaTValue(celli);
                     
                     mfp_()[celli] = 0.0;
@@ -5370,8 +9768,8 @@ void dsmcVolFields::calculateField()
                     {
                         const label spIdp = speciesIds_[s];
                         
-                        speciesMfp_[s][toOwned(celli)] = 0.0;
-                        speciesMcr_[s][toOwned(celli)] = 0.0;
+                        mfpFor(s) = 0.0;
+                        mcrFor(s) = 0.0;
 
                         forAll(speciesIds_, r)
                         {
@@ -5396,12 +9794,12 @@ void dsmcVolFields::calculateField()
                             if
                             (
                                 dsmcNSpeciesCum_[r][toOwned(celli)] > SMALL
-                             && Ttra_()[celli] > SMALL
+                             && Ttra_.cell(celli) > SMALL
                             )
                             {
                                 const scalar nDensQ =
                                     nSpeciesCum_[r][toOwned(celli)]
-                                   /(mesh_.cellVolumes()[celli]*nAvTimeSteps);
+                                   /(mesh_.cellVolumes()[celli]*nAvCell(celli));
                                 const scalar reducedMass =
                                     cloud_.constProps(spIdp).mass()
                                    *cloud_.constProps(spIdq).mass()
@@ -5412,18 +9810,18 @@ void dsmcVolFields::calculateField()
                                     );
 
                                 // Bird 1994, eq (4.76)
-                                speciesMfp_[s][toOwned(celli)] += pi*sqr(dPQ)*nDensQ
+                                mfpFor(s) += pi*sqr(dPQ)*nDensQ
                                    *pow
                                     (
-                                        mfpTref_/Ttra_()[celli], omegaPQ - 0.5
+                                        mfpTref_/Ttra_.cell(celli), omegaPQ - 0.5
                                     )*sqrt(1.0+massRatio);
 
                                 // Bird 1994, eq (4.74)
-                                speciesMcr_[s][toOwned(celli)] +=
+                                mcrFor(s) +=
                                     2.0*sqrt(pi)*sqr(dPQ)*nDensQ
                                    *pow
                                     (
-                                        Ttra_()[celli]/mfpTref_, 1.0 - omegaPQ
+                                        Ttra_.cell(celli)/mfpTref_, 1.0 - omegaPQ
                                     )
                                    *sqrt
                                     (
@@ -5432,9 +9830,9 @@ void dsmcVolFields::calculateField()
                             }
                         }
 
-                        if (speciesMfp_[s][toOwned(celli)] > SMALL)
+                        if (mfpFor(s) > SMALL)
                         {
-                            speciesMfp_[s][toOwned(celli)] = 1.0/speciesMfp_[s][toOwned(celli)];
+                            mfpFor(s) = 1.0/mfpFor(s);
                         }
                     }
 
@@ -5453,19 +9851,19 @@ void dsmcVolFields::calculateField()
                             *cloud_.nParticles(celli)/(nCum_[toOwned(celli)]*deltaT);
                     }
 
-                    if (rhoN_()[celli] > SMALL)
+                    if (rhoN_.cell(celli) > SMALL)
                     {
                         forAll(speciesIds_, i)
                         {
                             const scalar rhoNi = nSpeciesCum_[i][toOwned(celli)];
 
                             // Bird 1994, eq (4.77)
-                            mfp_()[celli] += speciesMfp_[i][toOwned(celli)]
+                            mfp_()[celli] += mfpFor(i)
                                 *rhoNi/nCum_[toOwned(celli)];
 
                             // Bird 1994, eq (1.38)
                             meanCollisionRate_()[celli] +=
-                                speciesMcr_[i][toOwned(celli)]*rhoNi/nCum_[toOwned(celli)];
+                                mcrFor(i)*rhoNi/nCum_[toOwned(celli)];
                         }
                     }
 
@@ -5493,7 +9891,7 @@ void dsmcVolFields::calculateField()
 
                         const labelList& pLabels
                         (
-                            mesh_.cells()[celli].labels(mesh_.faces())
+                            cell(cloudCellFaces::faces(mesh_,celli).labels()).labels(mesh_.faces())
                         );
                         pointField pLocal(pLabels.size(), vector::zero);
 
@@ -5536,7 +9934,7 @@ void dsmcVolFields::calculateField()
 
                     // when few particles in cell, undesired refinement
                     // this condition should eliminates this problem
-                    if (dsmcN_()[celli] >= 4.0)
+                    if (dsmcN_.cell(celli) >= 4.0)
                     {
                         DxToMfp_()[celli] = 1.0/mfpToDx_()[celli];
                     }
@@ -5559,14 +9957,14 @@ void dsmcVolFields::calculateField()
                 {
                     if
                     (
-                         dsmcNMean_()[celli] > SMALL && Ma_()[celli] > SMALL
+                         dsmcNMean_.cell(celli) > SMALL && Ma_.cell(celli) > SMALL
                       && gamma > SMALL && particleCv > SMALL
                     )
                     {
-                        const scalar deno = sqrt(dsmcNMean_()[celli]*nAvTimeSteps);
+                        const scalar deno = sqrt(dsmcNMean_.cell(celli)*nAvCell(celli));
                         
                         densityError_()[celli] = 1.0/deno;
-                        velocityError_()[celli] = 1.0/(deno*Ma_()[celli]*sqrt(gamma));
+                        velocityError_()[celli] = 1.0/(deno*Ma_.cell(celli)*sqrt(gamma));
                         temperatureError_()[celli] = sqrt(kB/particleCv)/deno;
                         pressureError_()[celli] = sqrt(gamma)/deno;
                     }
@@ -5607,7 +10005,7 @@ void dsmcVolFields::calculateField()
                         const label celli = boundaryCells_[j][k];
                         
                         //- Initialise face fields
-                        Tvib_().boundaryFieldRef()[j][k] = 0.0;
+                        Tvib_.face(j, k, facei) = 0.0;
                         zetaVibBF_[j][k] = 0.0;
                         scalar molecularMassBF = 0.0;
                         scalar molarCvBF_trarot = 0.0;
@@ -5631,34 +10029,34 @@ void dsmcVolFields::calculateField()
                         const scalar linearKEMean =
                             linearKEBF_[j][k]*nParticles/nAvTimeSteps;
 
-                        rhoN_().boundaryFieldRef()[j][k] = rhoNMean;
-                        rhoM_().boundaryFieldRef()[j][k] = rhoMMean;
+                        rhoN_.face(j, k, facei) = rhoNMean;
+                        rhoM_.face(j, k, facei) = rhoMMean;
                         
                         //- Instantaneous and sampled numbers of DSMC parcels
                         //  are that of the neighbouring cell
-                        dsmcN_().boundaryFieldRef()[j][k] = dsmcN_()[celli];
-                        dsmcNMean_().boundaryFieldRef()[j][k] = dsmcNMean_()[celli];
+                        dsmcN_.face(j, k, facei) = dsmcN_.cell(celli);
+                        dsmcNMean_.face(j, k, facei) = dsmcNMean_.cell(celli);
 
                         //- Translational energy mode and velocity
                         if (rhoMMean > VSMALL)
                         {
-                            UMean_().boundaryFieldRef()[j][k] = momentumBF_[j][k]
+                            UMean_.face(j, k, facei) = momentumBF_[j][k]
                                 /rhoMBF_[j][k];
 
-                            Ttra_().boundaryFieldRef()[j][k] =
+                            Ttra_.face(j, k, facei) =
                                 2.0/(3.0*kB*rhoNMean)*
                                 (
                                     linearKEMean - 0.5*rhoMMean*
                                     (
-                                        UMean_().boundaryField()[j][k]
-                                      & UMean_().boundaryField()[j][k]
+                                        UMean_.readFace(j, k, facei)
+                                      & UMean_.readFace(j, k, facei)
                                     )
                                 );
                         }
                         else
                         {
-                            UMean_().boundaryFieldRef()[j][k] = vector::zero;
-                            Ttra_().boundaryFieldRef()[j][k] = 0.0;
+                            UMean_.face(j, k, facei) = vector::zero;
+                            Ttra_.face(j, k, facei) = 0.0;
                         }
 
                         //- Rotational energy mode
@@ -5669,7 +10067,7 @@ void dsmcVolFields::calculateField()
                           : 0.0
                         );
 
-                        Trot_().boundaryFieldRef()[j][k] =
+                        Trot_.face(j, k, facei) =
                         (
                             zetaRotBF_[j][k] > SMALL
                           ? 2.0*ErotBF_[j][k]/(kB*zetaRotBF_[j][k])
@@ -5747,7 +10145,7 @@ void dsmcVolFields::calculateField()
                                 speciesTvibBF_[i][j][k] = zetaByTvibMod
                                     /speciesZetaVibBF_[i][j][k];
                                     
-                                Tvib_().boundaryFieldRef()[j][k] +=
+                                Tvib_.face(j, k, facei) +=
                                     speciesRhoNBF_[i][j][k]
                                    *speciesTvibBF_[i][j][k];
 
@@ -5759,26 +10157,26 @@ void dsmcVolFields::calculateField()
 
                         if (moleculesRhoN > SMALL)
                         {
-                            Tvib_().boundaryFieldRef()[j][k] /= moleculesRhoN;
+                            Tvib_.face(j, k, facei) /= moleculesRhoN;
                             zetaVibBF_[j][k] /= moleculesRhoN;
                         }
 
                         //- Electronic energy mode // TODO Vincent
                         //  Removed temporarily - I don't trust this part
                         scalar zetaElecTot = 0.0;
-                        Telec_().boundaryFieldRef()[j][k] = 0.0;
+                        Telec_.face(j, k, facei) = 0.0;
 
-                        Tov_().boundaryFieldRef()[j][k] =
+                        Tov_.face(j, k, facei) =
                             (
-                                (3.0*Ttra_().boundaryField()[j][k])
-                              + (zetaRotTot*Trot_().boundaryField()[j][k])
+                                (3.0*Ttra_.readFace(j, k, facei))
+                              + (zetaRotTot*Trot_.readFace(j, k, facei))
                               + (
                                     zetaVibBF_[j][k]
-                                   *Tvib_().boundaryField()[j][k]
+                                   *Tvib_.readFace(j, k, facei)
                                 )
                               + (
                                     zetaElecTot
-                                   *Telec_().boundaryFieldRef()[j][k]
+                                   *Telec_.readFace(j, k, facei)
                                 )
                             )
                            /(
@@ -5816,7 +10214,7 @@ void dsmcVolFields::calculateField()
                             const scalar gasConstant = 
                                 (
                                     rhoNBF_[j][k] > SMALL
-                                 && Ttra_().boundaryFieldRef()[j][k] > SMALL
+                                 && Ttra_.readFace(j, k, facei) > SMALL
                                   ? kB/molecularMassBF
                                   : 0.0
                                 );
@@ -5826,48 +10224,48 @@ void dsmcVolFields::calculateField()
                             const scalar speedOfSound =
                                 sqrt
                                 (
-                                    gamma*gasConstant*Ttra_().boundaryField()[j][k]
+                                    gamma*gasConstant*Ttra_.readFace(j, k, facei)
                                 );
 
-                            Ma_().boundaryFieldRef()[j][k] =
-                                mag(UMean_().boundaryField()[j][k])/speedOfSound;
+                            Ma_.face(j, k, facei) =
+                                mag(UMean_.readFace(j, k, facei))/speedOfSound;
                         }
                         else
                         {
-                            Ma_().boundaryFieldRef()[j][k] = 0.0;
+                            Ma_.face(j, k, facei) = 0.0;
                         }
 
                         //- Force density
-                        fD_().boundaryFieldRef()[j][k] = fDBF_[j][k]/nAvTimeSteps;
+                        fD_.face(j, k, facei) = fDBF_[j][k]/nAvTimeSteps;
 
                         //- Surface pressure
-                        p_().boundaryFieldRef()[j][k] =
-                            fD_().boundaryField()[j][k] & n_[j][k];
+                        p_.face(j, k, facei) =
+                            fD_.readFace(j, k, facei) & n_[j][k];
                             
                         //- Wall shear stress
-                        tau_().boundaryFieldRef()[j][k] =
+                        tau_.face(j, k, facei) =
                             sqrt
                             (
-                                sqr(fD_().boundaryField()[j][k] & t1_[j][k])
-                              + sqr(fD_().boundaryField()[j][k] & t2_[j][k])
+                                sqr(fD_.readFace(j, k, facei) & t1_[j][k])
+                              + sqr(fD_.readFace(j, k, facei) & t2_[j][k])
                             );
                             
                         //- Heat flux
-                        q_().boundaryFieldRef()[j][k] = qBF_[j][k]/nAvTimeSteps;
+                        q_.face(j, k, facei) = qBF_[j][k]/nAvTimeSteps;
 
                         if (writeWallPressureCoefficient_)
                         {
-                            Cp_->boundaryFieldRef()[j][k] =
+                            Cp_.face(j, k, facei) =
                                 (
-                                    p_().boundaryField()[j][k]
+                                    p_.readFace(j, k, facei)
                                   - forceMomentPInf_
                                 )/forceMomentQInf_;
                         }
 
                         if (writeForceMomentCoefficients_)
                         {
-                            Ch_->boundaryFieldRef()[j][k] =
-                                q_().boundaryField()[j][k]
+                            Ch_.face(j, k, facei) =
+                                q_.readFace(j, k, facei)
                                /forceMomentHeatFluxInf_;
                         }
                         
@@ -5904,24 +10302,24 @@ void dsmcVolFields::calculateField()
 
                         //- Instantaneous and sampled numbers of DSMC parcels
                         //  are that of the neighbouring cell
-                        dsmcN_().boundaryFieldRef()[j][k] = dsmcN_()[celli];
-                        dsmcNMean_().boundaryFieldRef()[j][k] =
-                            dsmcNMean_()[celli];
+                        dsmcN_.face(j, k, facei) = dsmcN_.cell(celli);
+                        dsmcNMean_.face(j, k, facei) =
+                            dsmcNMean_.cell(celli);
                             
                         //- Number density and mass density fields
-                        rhoN_().boundaryFieldRef()[j][k] = rhoN_()[celli];
-                        rhoM_().boundaryFieldRef()[j][k] = rhoM_()[celli];
+                        rhoN_.face(j, k, facei) = rhoN_.cell(celli);
+                        rhoM_.face(j, k, facei) = rhoM_.cell(celli);
                         
                         //- Temperature fields
-                        Ttra_().boundaryFieldRef()[j][k] = Ttra_()[celli];
-                        Trot_().boundaryFieldRef()[j][k] = Trot_()[celli];
-                        Tvib_().boundaryFieldRef()[j][k] = Tvib_()[celli];
-                        Tov_().boundaryFieldRef()[j][k] = Tov_()[celli];
+                        Ttra_.face(j, k, facei) = Ttra_.cell(celli);
+                        Trot_.face(j, k, facei) = Trot_.cell(celli);
+                        Tvib_.face(j, k, facei) = Tvib_.cell(celli);
+                        Tov_.face(j, k, facei) = Tov_.cell(celli);
                         
                         //- Pressure, Mach and velocity fields
-                        p_().boundaryFieldRef()[j][k] = p_()[celli];
-                        Ma_().boundaryFieldRef()[j][k] = Ma_()[celli];
-                        UMean_().boundaryFieldRef()[j][k] = UMean_()[celli];
+                        p_.face(j, k, facei) = p_.cell(celli);
+                        Ma_.face(j, k, facei) = Ma_.cell(celli);
+                        UMean_.face(j, k, facei) = UMean_.cell(celli);
                         
                         //- Optional fields
                         if (measureMeanFreePath_)
@@ -6010,7 +10408,7 @@ void dsmcVolFields::calculateField()
                           : localFaceI;
                         const label meshFacei = patch.start() + facei;
                         const vector faceForce =
-                            fD_().boundaryField()[patchi][facei]
+                            fD_.readFace(patchi, facei, localFaceI)
                            *mag(mesh_.faceAreas()[meshFacei]);
 
                         const vector faceMoment =
@@ -6235,33 +10633,33 @@ void dsmcVolFields::calculateField()
             }
 
             const bool writeDsmcN =
-                outputFieldEnabled("dsmcN", dsmcN_().name());
+                outputFieldEnabled("dsmcN", dsmcN_.name());
             const bool writeDsmcNMean =
-                outputFieldEnabled("dsmcNMean", dsmcNMean_().name());
+                outputFieldEnabled("dsmcNMean", dsmcNMean_.name());
             const bool writeRhoN =
-                outputFieldEnabled("rhoN", rhoN_().name());
+                outputFieldEnabled("rhoN", rhoN_.name());
             const bool writeRhoM =
-                outputFieldEnabled("rhoM", rhoM_().name());
+                outputFieldEnabled("rhoM", rhoM_.name());
             const bool writeP =
-                outputFieldEnabled("p", p_().name());
+                outputFieldEnabled("p", p_.name());
             const bool writeTtra =
-                outputFieldEnabled("Ttra", Ttra_().name());
+                outputFieldEnabled("Ttra", Ttra_.name());
             const bool writeU =
-                outputFieldEnabled("U", UMean_().name());
+                outputFieldEnabled("U", UMean_.name());
             const bool writeMa =
-                outputFieldEnabled("Ma", Ma_().name());
+                outputFieldEnabled("Ma", Ma_.name());
             const bool writeQ =
-                outputFieldEnabled("wallHeatFlux", q_().name());
+                outputFieldEnabled("wallHeatFlux", q_.name());
             const bool writeFD =
-                outputFieldEnabled("fD", fD_().name());
+                outputFieldEnabled("fD", fD_.name());
             const bool writeTau =
-                outputFieldEnabled("wallShearStress", tau_().name());
+                outputFieldEnabled("wallShearStress", tau_.name());
             const bool writeCp =
                 writeWallPressureCoefficient_
              && outputFieldEnabled
                 (
                     "wallPressureCoefficient",
-                    Cp_->name(),
+                    Cp_.name(),
                     writeWallPressureCoefficient_
                 );
             const bool writeCh =
@@ -6269,35 +10667,35 @@ void dsmcVolFields::calculateField()
              && outputFieldEnabled
                 (
                     "wallHeatFluxCoefficient",
-                    Ch_->name(),
+                    Ch_.name(),
                     writeForceMomentCoefficients_
                 );
             const bool writeTrot =
                 outputFieldEnabled
                 (
                     "Trot",
-                    Trot_().name(),
+                    Trot_.name(),
                     writeRotationalTemperature_
                 );
             const bool writeTvib =
                 outputFieldEnabled
                 (
                     "Tvib",
-                    Tvib_().name(),
+                    Tvib_.name(),
                     writeVibrationalTemperature_
                 );
             const bool writeTelec =
                 outputFieldEnabled
                 (
                     "Telec",
-                    Telec_().name(),
+                    Telec_.name(),
                     writeElectronicTemperature_
                 );
             const bool writeTov =
                 outputFieldEnabled
                 (
                     "Tov",
-                    Tov_().name(),
+                    Tov_.name(),
                     writeRotationalTemperature_
                  || writeVibrationalTemperature_
                  || writeElectronicTemperature_
@@ -6413,23 +10811,23 @@ void dsmcVolFields::calculateField()
                     measureHeatFluxShearStress_
                 );
 
-            setProcessorWriteOpt(dsmcN_(), writeDsmcN);
-            setProcessorWriteOpt(dsmcNMean_(), writeDsmcNMean);
-            setProcessorWriteOpt(rhoN_(), writeRhoN);
-            setProcessorWriteOpt(rhoM_(), writeRhoM);
-            setProcessorWriteOpt(p_(), writeP);
-            setProcessorWriteOpt(Ttra_(), writeTtra);
-            setProcessorWriteOpt(UMean_(), writeU);
-            if (Ma_.valid()) setProcessorWriteOpt(Ma_(), writeMa);
-            if (q_.valid()) setProcessorWriteOpt(q_(), writeQ);
-            if (fD_.valid()) setProcessorWriteOpt(fD_(), writeFD);
-            if (tau_.valid()) setProcessorWriteOpt(tau_(), writeTau);
-            if (Cp_.valid()) setProcessorWriteOpt(Cp_(), writeCp);
-            if (Ch_.valid()) setProcessorWriteOpt(Ch_(), writeCh);
-            if (Trot_.valid()) setProcessorWriteOpt(Trot_(), writeTrot);
-            if (Tvib_.valid()) setProcessorWriteOpt(Tvib_(), writeTvib);
-            if (Telec_.valid()) setProcessorWriteOpt(Telec_(), writeTelec);
-            if (Tov_.valid()) setProcessorWriteOpt(Tov_(), writeTov);
+            dsmcN_.select(writeDsmcN);
+            dsmcNMean_.select(writeDsmcNMean);
+            rhoN_.select(writeRhoN);
+            rhoM_.select(writeRhoM);
+            p_.select(writeP);
+            Ttra_.select(writeTtra);
+            UMean_.select(writeU);
+            Ma_.select(writeMa);
+            q_.select(writeQ);
+            fD_.select(writeFD);
+            tau_.select(writeTau);
+            Cp_.select(writeCp);
+            Ch_.select(writeCh);
+            Trot_.select(writeTrot);
+            Tvib_.select(writeTvib);
+            Telec_.select(writeTelec);
+            Tov_.select(writeTov);
             if (mfp_.valid()) setProcessorWriteOpt(mfp_(), writeMfp);
             if (mfpToDx_.valid()) setProcessorWriteOpt(mfpToDx_(), writeMfpToDx);
             if (meanCollisionTime_.valid()) setProcessorWriteOpt(meanCollisionTime_(), writeMct);
@@ -6491,6 +10889,9 @@ void dsmcVolFields::calculateField()
         }
         }
         
+        // cellwindow: the averaging steps of the owned cells at this output
+        windowReport("output");
+
         //- Reset fields after printing the instantaneous solution ... or
         //  continue sampling
         const bool resetAtOutput = time_.resetFieldsAtOutput();
@@ -6499,6 +10900,17 @@ void dsmcVolFields::calculateField()
         if (resetAtOutput)
         {
             nTimeSteps_ = 0.0;
+            if (cellWindowStart_.size())
+            {
+                cellWindowStart_ = 0.0;
+            }
+            if (windowDiag_)
+            {
+                diagShadow_ = 0.0;
+                diagBase_ = 0.0;
+                diagStepSampled_.clear();
+                diagDropped_ = 0.0;
+            }
 
             // M4: measuredCollisionRate_ is a GeoField (full mesh size);
             // zero it over all cells independently of the cumulative
@@ -6515,31 +10927,49 @@ void dsmcVolFields::calculateField()
             forAll(dsmcNCum_, celli)
             {
                 dsmcNCum_[celli] = 0.0;
-                dsmcMCum_[celli] = 0.0;
-                dsmcLinearKECum_[celli] = 0.0;
-                dsmcMomentumCum_[celli] = vector::zero;
+                if (allocateHeatFluxCumArrays())
+                {
+                    dsmcMCum_[celli] = 0.0;
+                }
+                if (keepDeadCumArrays())
+                {
+                    dsmcLinearKECum_[celli] = 0.0;
+                    dsmcMomentumCum_[celli] = vector::zero;
+                }
                 dsmcErotCum_[celli] = 0.0;
                 dsmcZetaRotCum_[celli] = 0.0;
-                dsmcNElecLvlCum_[celli] = 0.0,
-                dsmcNClassICum_[celli] = 0.0;
-                dsmcNClassIICum_[celli] = 0.0;
-                dsmcNClassIIICum_[celli] = 0.0;
-                collisionSeparation_[celli] = 0.0;
-                dsmcNCollsCum_[celli] = 0.0;
-                dsmcMuuCum_[celli] = 0.0;
-                dsmcMuvCum_[celli] = 0.0;
-                dsmcMuwCum_[celli] = 0.0;
-                dsmcMvvCum_[celli] = 0.0;
-                dsmcMvwCum_[celli] = 0.0;
-                dsmcMwwCum_[celli] = 0.0;
-                dsmcMccCum_[celli] = 0.0;
-                dsmcMccuCum_[celli] = 0.0;
-                dsmcMccvCum_[celli] = 0.0;
-                dsmcMccwCum_[celli] = 0.0;
-                dsmcEuCum_[celli] = 0.0;
-                dsmcEvCum_[celli] = 0.0;
-                dsmcEwCum_[celli] = 0.0;
-                dsmcECum_[celli] = 0.0;
+                if (keepDeadCumArrays())
+                {
+                    dsmcNElecLvlCum_[celli] = 0.0;
+                }
+                if (allocateClassificationCumArrays())
+                {
+                    dsmcNClassICum_[celli] = 0.0;
+                    dsmcNClassIICum_[celli] = 0.0;
+                    dsmcNClassIIICum_[celli] = 0.0;
+                }
+                if (allocateMeanFreePathCumArrays())
+                {
+                    collisionSeparation_[celli] = 0.0;
+                    dsmcNCollsCum_[celli] = 0.0;
+                }
+                if (allocateHeatFluxCumArrays())
+                {
+                    dsmcMuuCum_[celli] = 0.0;
+                    dsmcMuvCum_[celli] = 0.0;
+                    dsmcMuwCum_[celli] = 0.0;
+                    dsmcMvvCum_[celli] = 0.0;
+                    dsmcMvwCum_[celli] = 0.0;
+                    dsmcMwwCum_[celli] = 0.0;
+                    dsmcMccCum_[celli] = 0.0;
+                    dsmcMccuCum_[celli] = 0.0;
+                    dsmcMccvCum_[celli] = 0.0;
+                    dsmcMccwCum_[celli] = 0.0;
+                    dsmcEuCum_[celli] = 0.0;
+                    dsmcEvCum_[celli] = 0.0;
+                    dsmcEwCum_[celli] = 0.0;
+                    dsmcECum_[celli] = 0.0;
+                }
                 zetaVib_[celli] = 0.0;
                 nCum_[celli] = 0.0;
                 mCum_[celli] = 0.0;
@@ -6549,17 +10979,26 @@ void dsmcVolFields::calculateField()
 
             forAll(speciesIds_, i)
             {
-                forAll(speciesTvib_[i], celli)
+                forAll(dsmcNSpeciesCum_[i], celli)
                 {
                     dsmcNSpeciesCum_[i][celli] = 0.0;
                     nSpeciesCum_[i][celli] = 0.0;
-                    dsmcMccSpeciesCum_[i][celli] = 0.0;
-                    speciesMfp_[i][celli] = 0.0;
-                    speciesMcr_[i][celli] = 0.0;
-                    speciesTvib_[i][celli] = 0.0;
-                    dsmcSpeciesEelecCum_[i][celli] = 0.0;
-                    dsmcNGrndElecLvlSpeciesCum_[i][celli] = 0.0;
-                    dsmcN1stElecLvlSpeciesCum_[i][celli] = 0.0;
+                    if (keepDeadCumArrays())
+                    {
+                        dsmcMccSpeciesCum_[i][celli] = 0.0;
+                    }
+                    if (allocateOutputScratchArrays())
+                    {
+                        speciesMfp_[i][celli] = 0.0;
+                        speciesMcr_[i][celli] = 0.0;
+                    }
+                    if (keepDeadCumArrays())
+                    {
+                        speciesTvib_[i][celli] = 0.0;
+                        dsmcSpeciesEelecCum_[i][celli] = 0.0;
+                        dsmcNGrndElecLvlSpeciesCum_[i][celli] = 0.0;
+                        dsmcN1stElecLvlSpeciesCum_[i][celli] = 0.0;
+                    }
                 }
 
                 forAll(dsmcSpeciesEvibModCum_[i], mod)
@@ -6628,50 +11067,77 @@ void dsmcVolFields::calculateField()
                 doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
             restoreField(dsmcNCum_, localDsmcNCum);
             restoreField(nCum_, localNCum);
-            restoreField(dsmcNElecLvlCum_, localDsmcNElecLvlCum);
-            restoreField(dsmcMCum_, localDsmcMCum);
+            if (keepDeadCumArrays())
+            {
+                restoreField(dsmcNElecLvlCum_, localDsmcNElecLvlCum);
+            }
+            if (allocateHeatFluxCumArrays())
+            {
+                restoreField(dsmcMCum_, localDsmcMCum);
+            }
             restoreField(mCum_, localMCum);
-            restoreField(dsmcLinearKECum_, localDsmcLinearKECum);
+            if (keepDeadCumArrays())
+            {
+                restoreField(dsmcLinearKECum_, localDsmcLinearKECum);
+            }
             restoreField(linearKECum_, localLinearKECum);
             restoreField(dsmcErotCum_, localDsmcErotCum);
             restoreField(dsmcZetaRotCum_, localDsmcZetaRotCum);
-            restoreField(dsmcMuuCum_, localDsmcMuuCum);
-            restoreField(dsmcMuvCum_, localDsmcMuvCum);
-            restoreField(dsmcMuwCum_, localDsmcMuwCum);
-            restoreField(dsmcMvvCum_, localDsmcMvvCum);
-            restoreField(dsmcMvwCum_, localDsmcMvwCum);
-            restoreField(dsmcMwwCum_, localDsmcMwwCum);
-            restoreField(dsmcMccCum_, localDsmcMccCum);
-            restoreField(dsmcMccuCum_, localDsmcMccuCum);
-            restoreField(dsmcMccvCum_, localDsmcMccvCum);
-            restoreField(dsmcMccwCum_, localDsmcMccwCum);
-            restoreField(dsmcEuCum_, localDsmcEuCum);
-            restoreField(dsmcEvCum_, localDsmcEvCum);
-            restoreField(dsmcEwCum_, localDsmcEwCum);
-            restoreField(dsmcECum_, localDsmcECum);
+            if (allocateHeatFluxCumArrays())
+            {
+                restoreField(dsmcMuuCum_, localDsmcMuuCum);
+                restoreField(dsmcMuvCum_, localDsmcMuvCum);
+                restoreField(dsmcMuwCum_, localDsmcMuwCum);
+                restoreField(dsmcMvvCum_, localDsmcMvvCum);
+                restoreField(dsmcMvwCum_, localDsmcMvwCum);
+                restoreField(dsmcMwwCum_, localDsmcMwwCum);
+                restoreField(dsmcMccCum_, localDsmcMccCum);
+                restoreField(dsmcMccuCum_, localDsmcMccuCum);
+                restoreField(dsmcMccvCum_, localDsmcMccvCum);
+                restoreField(dsmcMccwCum_, localDsmcMccwCum);
+                restoreField(dsmcEuCum_, localDsmcEuCum);
+                restoreField(dsmcEvCum_, localDsmcEvCum);
+                restoreField(dsmcEwCum_, localDsmcEwCum);
+                restoreField(dsmcECum_, localDsmcECum);
+            }
             restoreField(zetaVib_, localZetaVib);
-            restoreField(dsmcNClassICum_, localDsmcNClassICum);
-            restoreField(dsmcNClassIICum_, localDsmcNClassIICum);
-            restoreField(dsmcNClassIIICum_, localDsmcNClassIIICum);
-            restoreField(collisionSeparation_, localCollisionSeparation);
-            restoreField(dsmcNCollsCum_, localDsmcNCollsCum);
-            restoreField(dsmcMomentumCum_, localDsmcMomentumCum);
+            if (allocateClassificationCumArrays())
+            {
+                restoreField(dsmcNClassICum_, localDsmcNClassICum);
+                restoreField(dsmcNClassIICum_, localDsmcNClassIICum);
+                restoreField(dsmcNClassIIICum_, localDsmcNClassIIICum);
+            }
+            if (allocateMeanFreePathCumArrays())
+            {
+                restoreField(collisionSeparation_, localCollisionSeparation);
+                restoreField(dsmcNCollsCum_, localDsmcNCollsCum);
+            }
+            if (keepDeadCumArrays())
+            {
+                restoreField(dsmcMomentumCum_, localDsmcMomentumCum);
+            }
             restoreField(momentumCum_, localMomentumCum);
 
-            restoreFieldList(dsmcSpeciesEelecCum_, localDsmcSpeciesEelecCum);
+            if (keepDeadCumArrays())
+            {
+                restoreFieldList(dsmcSpeciesEelecCum_, localDsmcSpeciesEelecCum);
+            }
             restoreFieldList(dsmcNSpeciesCum_, localDsmcNSpeciesCum);
             restoreFieldList(nSpeciesCum_, localNSpeciesCum);
-            restoreFieldList(dsmcMccSpeciesCum_, localDsmcMccSpeciesCum);
-            restoreFieldList
-            (
-                dsmcNGrndElecLvlSpeciesCum_,
-                localDsmcNGrndElecLvlSpeciesCum
-            );
-            restoreFieldList
-            (
-                dsmcN1stElecLvlSpeciesCum_,
-                localDsmcN1stElecLvlSpeciesCum
-            );
+            if (keepDeadCumArrays())
+            {
+                restoreFieldList(dsmcMccSpeciesCum_, localDsmcMccSpeciesCum);
+                restoreFieldList
+                (
+                    dsmcNGrndElecLvlSpeciesCum_,
+                    localDsmcNGrndElecLvlSpeciesCum
+                );
+                restoreFieldList
+                (
+                    dsmcN1stElecLvlSpeciesCum_,
+                    localDsmcN1stElecLvlSpeciesCum
+                );
+            }
             restoreFieldListList
             (
                 dsmcSpeciesEvibModCum_,
@@ -6804,7 +11270,7 @@ void dsmcVolFields::resetField()
 {
     // M4: align the cumulative storage with the current owned-cell set
     // before resizing (also invalidates any stale owner version).
-    initOwnedStorage();
+    initOwnedStorage(true, false);
 
     const label nCells =
         ownedStorageActive_
@@ -6812,6 +11278,18 @@ void dsmcVolFields::resetField()
       : mesh_.nCells();
 
     nTimeSteps_ = 0.0;
+    if (cellWindowEnabled_ && ownedStorageActive_)
+    {
+        cellWindowStart_.clear();
+        cellWindowStart_.setSize(nCells, 0.0);
+    }
+    if (windowDiag_ && ownedStorageActive_)
+    {
+        diagShadow_ = 0.0;
+        diagBase_ = 0.0;
+        diagStepSampled_.clear();
+        diagDropped_ = 0.0;
+    }
 
     //- Reset volume information
     dsmcNCum_.clear();
@@ -6847,17 +11325,32 @@ void dsmcVolFields::resetField()
     linearKECum_.clear();
 
     dsmcNCum_.setSize(nCells, 0.0);
-    dsmcMCum_.setSize(nCells, 0.0);
-    dsmcLinearKECum_.setSize(nCells, 0.0);
-    dsmcMomentumCum_.setSize(nCells, vector::zero);
+    if (allocateHeatFluxCumArrays())
+    {
+        dsmcMCum_.setSize(nCells, 0.0);
+    }
+    if (keepDeadCumArrays())
+    {
+        dsmcLinearKECum_.setSize(nCells, 0.0);
+        dsmcMomentumCum_.setSize(nCells, vector::zero);
+    }
     dsmcErotCum_.setSize(nCells, 0.0);
     dsmcZetaRotCum_.setSize(nCells, 0.0);
-    dsmcNElecLvlCum_.setSize(nCells, 0.0);
-    dsmcNClassICum_.setSize(nCells, 0.0);
-    dsmcNClassIICum_.setSize(nCells, 0.0);
-    dsmcNClassIIICum_.setSize(nCells, 0.0);
-    collisionSeparation_.setSize(nCells, 0.0);
-    dsmcNCollsCum_.setSize(nCells, 0.0);
+    if (keepDeadCumArrays())
+    {
+        dsmcNElecLvlCum_.setSize(nCells, 0.0);
+    }
+    if (allocateClassificationCumArrays())
+    {
+        dsmcNClassICum_.setSize(nCells, 0.0);
+        dsmcNClassIICum_.setSize(nCells, 0.0);
+        dsmcNClassIIICum_.setSize(nCells, 0.0);
+    }
+    if (allocateMeanFreePathCumArrays())
+    {
+        collisionSeparation_.setSize(nCells, 0.0);
+        dsmcNCollsCum_.setSize(nCells, 0.0);
+    }
     if (measuredCollisionRate_.empty())
     {
         measuredCollisionRate_.reset
@@ -6878,20 +11371,23 @@ void dsmcVolFields::resetField()
         );
     }
     measuredCollisionRate_() = 0.0;
-    dsmcMuuCum_.setSize(nCells, 0.0);
-    dsmcMuvCum_.setSize(nCells, 0.0);
-    dsmcMuwCum_.setSize(nCells, 0.0);
-    dsmcMvvCum_.setSize(nCells, 0.0);
-    dsmcMvwCum_.setSize(nCells, 0.0);
-    dsmcMwwCum_.setSize(nCells, 0.0);
-    dsmcMccCum_.setSize(nCells, 0.0);
-    dsmcMccuCum_.setSize(nCells, 0.0);
-    dsmcMccvCum_.setSize(nCells, 0.0);
-    dsmcMccwCum_.setSize(nCells, 0.0);
-    dsmcEuCum_.setSize(nCells, 0.0);
-    dsmcEvCum_.setSize(nCells, 0.0);
-    dsmcEwCum_.setSize(nCells, 0.0);
-    dsmcECum_.setSize(nCells, 0.0);
+    if (allocateHeatFluxCumArrays())
+    {
+        dsmcMuuCum_.setSize(nCells, 0.0);
+        dsmcMuvCum_.setSize(nCells, 0.0);
+        dsmcMuwCum_.setSize(nCells, 0.0);
+        dsmcMvvCum_.setSize(nCells, 0.0);
+        dsmcMvwCum_.setSize(nCells, 0.0);
+        dsmcMwwCum_.setSize(nCells, 0.0);
+        dsmcMccCum_.setSize(nCells, 0.0);
+        dsmcMccuCum_.setSize(nCells, 0.0);
+        dsmcMccvCum_.setSize(nCells, 0.0);
+        dsmcMccwCum_.setSize(nCells, 0.0);
+        dsmcEuCum_.setSize(nCells, 0.0);
+        dsmcEvCum_.setSize(nCells, 0.0);
+        dsmcEwCum_.setSize(nCells, 0.0);
+        dsmcECum_.setSize(nCells, 0.0);
+    }
     zetaVib_.setSize(nCells, 0.0);
     nCum_.setSize(nCells, 0.0);
     mCum_.setSize(nCells, 0.0);
@@ -6902,23 +11398,41 @@ void dsmcVolFields::resetField()
     {
         dsmcNSpeciesCum_[i].clear();
         nSpeciesCum_[i].clear();
-        dsmcMccSpeciesCum_[i].clear();
-        speciesMfp_[i].clear();
-        speciesMcr_[i].clear();
-        speciesTvib_[i].clear();
-        dsmcSpeciesEelecCum_[i].clear();
-        dsmcNGrndElecLvlSpeciesCum_[i].clear();
-        dsmcN1stElecLvlSpeciesCum_[i].clear();
+        if (keepDeadCumArrays())
+        {
+            dsmcMccSpeciesCum_[i].clear();
+        }
+        if (allocateOutputScratchArrays())
+        {
+            speciesMfp_[i].clear();
+            speciesMcr_[i].clear();
+        }
+        if (keepDeadCumArrays())
+        {
+            speciesTvib_[i].clear();
+            dsmcSpeciesEelecCum_[i].clear();
+            dsmcNGrndElecLvlSpeciesCum_[i].clear();
+            dsmcN1stElecLvlSpeciesCum_[i].clear();
+        }
 
         dsmcNSpeciesCum_[i].setSize(nCells, 0.0);
         nSpeciesCum_[i].setSize(nCells, 0.0);
-        dsmcMccSpeciesCum_[i].setSize(nCells, 0.0);
-        speciesMfp_[i].setSize(nCells, 0.0);
-        speciesMcr_[i].setSize(nCells, 0.0);
-        speciesTvib_[i].setSize(nCells, 0.0);
-        dsmcSpeciesEelecCum_[i].setSize(nCells, 0.0);
-        dsmcNGrndElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
-        dsmcN1stElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
+        if (keepDeadCumArrays())
+        {
+            dsmcMccSpeciesCum_[i].setSize(nCells, 0.0);
+        }
+        if (allocateOutputScratchArrays())
+        {
+            speciesMfp_[i].setSize(nCells, 0.0);
+            speciesMcr_[i].setSize(nCells, 0.0);
+        }
+        if (keepDeadCumArrays())
+        {
+            speciesTvib_[i].setSize(nCells, 0.0);
+            dsmcSpeciesEelecCum_[i].setSize(nCells, 0.0);
+            dsmcNGrndElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
+            dsmcN1stElecLvlSpeciesCum_[i].setSize(nCells, 0.0);
+        }
         
         forAll(dsmcSpeciesEvibModCum_[i], mod)
         {
@@ -7322,55 +11836,671 @@ void dsmcVolFields::updateProperties(const dictionary& newDict)
         writeWallPressureCoefficient_ = pInf > VSMALL;
     }
 
-    if (writeWallPressureCoefficient_ && !Cp_.valid())
+    if (!lazyOutputFields_)
     {
-        Cp_.reset
-        (
-            new volScalarField
-            (
-                IOobject
-                (
-                    "wallPressureCoefficient_"+ fieldName_,
-                    time_.time().timeName(),
-                    mesh_,
-                    IOobject::NO_READ,
-                    IOobject::NO_WRITE
-                ),
-                mesh_,
-                dimensionedScalar("zero", dimless, 0.0)
-            )
-        );
+        makeCoefficientFields();
     }
-    else if (!writeWallPressureCoefficient_ && Cp_.valid())
+    else
     {
-        Cp_.clear();
-    }
-
-    if (writeForceMomentCoefficients_ && !Ch_.valid())
-    {
-        Ch_.reset
-        (
-            new volScalarField
-            (
-                IOobject
-                (
-                    "wallHeatFluxCoefficient_"+ fieldName_,
-                    time_.time().timeName(),
-                    mesh_,
-                    IOobject::NO_READ,
-                    IOobject::NO_WRITE
-                ),
-                mesh_,
-                dimensionedScalar("zero", dimless, 0.0)
-            )
-        );
-    }
-    else if (!writeForceMomentCoefficients_ && Ch_.valid())
-    {
-        Ch_.clear();
+        // outfields: built at output steps by constructOutputFields(); a
+        // flag turned off while they are alive drops them
+        if (!writeWallPressureCoefficient_)
+        {
+            Cp_.selected = false;
+            Cp_.clear();
+        }
+        if (!writeForceMomentCoefficients_)
+        {
+            Ch_.selected = false;
+            Ch_.clear();
+        }
     }
 }
+
+
+void dsmcVolFields::makeCoefficientFields()
+{
+    if (writeWallPressureCoefficient_)
+        constructSlot(Cp_, "wallPressureCoefficient_" + fieldName_, dimless, true, IOobject::NO_WRITE);
+    else
+        Cp_.clear();
+    if (writeForceMomentCoefficients_)
+        constructSlot(Ch_, "wallHeatFluxCoefficient_" + fieldName_, dimless, true, IOobject::NO_WRITE);
+    else
+        Ch_.clear();
+}
+
+// * * * * * * * * * * * * memory_opt.md 22b.A inventory * * * * * * * * * * //
+
+namespace
+{
+    inline const char* vfInvClass
+    (
+        const std::int64_t n,
+        const label nCells,
+        const label nOwned
+    )
+    {
+        if (n <= 0)
+        {
+            return "empty";
+        }
+        if (nCells > 0 && n % nCells == 0)
+        {
+            return "FULL-mesh size (k x nCells)";
+        }
+        if (nOwned > 0 && n % nOwned == 0)
+        {
+            return "owned-size (k x rank-0 owned cells)";
+        }
+        return "other";
+    }
+
+    inline void vfInvEmit
+    (
+        const char* tag,
+        const char* name,
+        const std::int64_t n,
+        const int elemB,
+        const std::int64_t bytes,
+        std::int64_t& total,
+        const label nCells,
+        const label nOwned
+    )
+    {
+        total += bytes;
+        dsmcMemProfile::inventoryRow
+        (
+            tag, "dsmcVolFields", name, n, elemB, bytes,
+            vfInvClass(n, nCells, nOwned)
+        );
+    }
+
+    template<class T>
+    void rowField
+    (
+        const char* tag, const char* name, const Field<T>& f,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        vfInvEmit
+        (
+            tag, name, f.size(), int(sizeof(T)),
+            std::int64_t(f.size())*std::int64_t(sizeof(T)),
+            total, nCells, nOwned
+        );
+    }
+
+    template<class T>
+    void rowList1
+    (
+        const char* tag, const char* name, const List<Field<T>>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0;
+        forAll(L, i)
+        {
+            n += L[i].size();
+        }
+        vfInvEmit
+        (
+            tag, name, n, int(sizeof(T)),
+            n*std::int64_t(sizeof(T))
+          + std::int64_t(L.size())*std::int64_t(sizeof(Field<T>)),
+            total, nCells, nOwned
+        );
+    }
+
+    // mem22c: rows for the static sample cache adaptor types.  Lazy storage
+    // reports mincore residency (a page mapped to the shared zero page by a
+    // read is counted present although it is not in RSS; see
+    // dsmcLazyZeroArray::residentBytes) next to the mapped size.
+    template<class Type>
+    void rowSampleArr
+    (
+        const char* tag, const char* name, const dsmcSampleArray<Type>& a,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        const std::int64_t n = a.size();
+        const std::int64_t bytes = std::int64_t(a.rssBytes());
+        total += bytes;
+        char note[160];
+        if (a.isLazy())
+        {
+            std::snprintf
+            (
+                note, sizeof(note),
+                "LAZY: smaps Rss bytes (mapped %lld; mincore %lld)",
+                (long long)a.capacityBytes(), (long long)a.mincoreBytes()
+            );
+        }
+        dsmcMemProfile::inventoryRow
+        (
+            tag, "dsmcVolFields", name, n, int(sizeof(Type)), bytes,
+            a.isLazy() ? note : vfInvClass(n, nCells, nOwned)
+        );
+    }
+
+    template<class Type>
+    void rowSample1
+    (
+        const char* tag, const char* name, const dsmcSampleList<Type>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0, bytes = 0, mapped = 0, minc = 0;
+        bool lazy = false;
+        forAll(L, i)
+        {
+            n += L[i].size();
+            lazy = lazy || L[i].isLazy();
+            bytes += std::int64_t(L[i].rssBytes());
+            mapped += std::int64_t(L[i].capacityBytes());
+            minc += std::int64_t(L[i].mincoreBytes());
+        }
+        total += bytes;
+        char note[160];
+        std::snprintf
+        (
+            note, sizeof(note),
+            "LAZY: smaps Rss bytes (mapped %lld; mincore %lld)",
+            (long long)mapped, (long long)minc
+        );
+        dsmcMemProfile::inventoryRow
+        (
+            tag, "dsmcVolFields", name, n, int(sizeof(Type)), bytes,
+            lazy ? note : vfInvClass(n, nCells, nOwned)
+        );
+    }
+
+    template<class Type>
+    void rowSample2
+    (
+        const char* tag, const char* name, const dsmcSampleList2<Type>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0, bytes = 0, mapped = 0, minc = 0;
+        bool lazy = false;
+        forAll(L, i)
+        {
+            forAll(L[i], j)
+            {
+                n += L[i][j].size();
+                lazy = lazy || L[i][j].isLazy();
+                bytes += std::int64_t(L[i][j].rssBytes());
+                mapped += std::int64_t(L[i][j].capacityBytes());
+                minc += std::int64_t(L[i][j].mincoreBytes());
+            }
+        }
+        total += bytes;
+        char note[160];
+        std::snprintf
+        (
+            note, sizeof(note),
+            "LAZY: smaps Rss bytes (mapped %lld; mincore %lld)",
+            (long long)mapped, (long long)minc
+        );
+        dsmcMemProfile::inventoryRow
+        (
+            tag, "dsmcVolFields", name, n, int(sizeof(Type)), bytes,
+            lazy ? note : vfInvClass(n, nCells, nOwned)
+        );
+    }
+
+    template<class T>
+    void rowList2
+    (
+        const char* tag, const char* name, const List<List<Field<T>>>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0, nSub = 0;
+        forAll(L, i)
+        {
+            forAll(L[i], j)
+            {
+                n += L[i][j].size();
+                ++nSub;
+            }
+        }
+        vfInvEmit
+        (
+            tag, name, n, int(sizeof(T)),
+            n*std::int64_t(sizeof(T))
+          + nSub*std::int64_t(sizeof(Field<T>)),
+            total, nCells, nOwned
+        );
+    }
+
+    template<class T>
+    void rowList3
+    (
+        const char* tag, const char* name,
+        const List<List<List<Field<T>>>>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0, nSub = 0;
+        forAll(L, i)
+        {
+            forAll(L[i], j)
+            {
+                forAll(L[i][j], k)
+                {
+                    n += L[i][j][k].size();
+                    ++nSub;
+                }
+            }
+        }
+        vfInvEmit
+        (
+            tag, name, n, int(sizeof(T)),
+            n*std::int64_t(sizeof(T))
+          + nSub*std::int64_t(sizeof(Field<T>)),
+            total, nCells, nOwned
+        );
+    }
+
+    void rowLabel
+    (
+        const char* tag, const char* name, const labelList& f,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        vfInvEmit
+        (
+            tag, name, f.size(), 4, std::int64_t(f.size())*4,
+            total, nCells, nOwned
+        );
+    }
+
+    void rowListLabel
+    (
+        const char* tag, const char* name, const List<labelList>& L,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0;
+        forAll(L, i)
+        {
+            n += L[i].size();
+        }
+        vfInvEmit
+        (
+            tag, name, n, 4,
+            n*4 + std::int64_t(L.size())*std::int64_t(sizeof(labelList)),
+            total, nCells, nOwned
+        );
+    }
+
+    void rowDynLabel
+    (
+        const char* tag, const char* name, const DynamicList<label>& f,
+        std::int64_t& total
+    )
+    {
+        vfInvEmit
+        (
+            tag, name, f.capacity(), 4, std::int64_t(f.capacity())*4,
+            total, 0, 0
+        );
+    }
+
+    template<class GeoField, class T>
+    void rowGeo
+    (
+        const char* tag, const char* name, const autoPtr<GeoField>& p,
+        std::int64_t& total, const label nCells, const label nOwned
+    )
+    {
+        std::int64_t n = 0;
+        if (p.valid())
+        {
+            n = p().primitiveField().size();
+            forAll(p().boundaryField(), pi)
+            {
+                n += p().boundaryField()[pi].size();
+            }
+        }
+        vfInvEmit
+        (
+            tag, name, n, int(sizeof(T)), n*std::int64_t(sizeof(T)),
+            total, nCells, nOwned
+        );
+    }
+
+    void rowSmall
+    (
+        const char* tag, const label nMembers, const std::int64_t bytes,
+        std::int64_t& total
+    )
+    {
+        total += bytes;
+        dsmcMemProfile::inventoryRow
+        (
+            tag, "dsmcVolFields", "scalar/flag/word/dictionary/HashSet members",
+            nMembers, 1, bytes, "sizeof only"
+        );
+    }
+}
+
+
+void dsmcVolFields::memProfileInventory(const char* tag) const
+{
+    if (!dsmcMemProfile::enabled())
+    {
+        return;
+    }
+
+    const label nCells = mesh_.nCells();
+    const label nOwned =
+        cloud_.replicatedMeshActive()
+      ? cloud_.replicatedMesh().myCells().size()
+      : nCells;
+    std::int64_t total = 0;
+    std::int64_t inactiveBytes = 0;
+    std::int64_t& deadBytes = keepDeadCumArrays() ? total : inactiveBytes;
+    std::int64_t& heatBytes = allocateHeatFluxCumArrays() ? total : inactiveBytes;
+    std::int64_t& classBytes = allocateClassificationCumArrays() ? total : inactiveBytes;
+    std::int64_t& mfpBytes = allocateMeanFreePathCumArrays() ? total : inactiveBytes;
+    std::int64_t& scratchBytes = allocateOutputScratchArrays() ? total : inactiveBytes;
+
+    rowLabel(tag, "speciesIds_", speciesIds_, total, nCells, nOwned);
+    rowLabel(tag, "typeIdToSpeciesIndex_", typeIdToSpeciesIndex_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "dsmcN_", dsmcN_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "dsmcNMean_", dsmcNMean_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "rhoN_", rhoN_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "rhoM_", rhoM_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "p_", p_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Ttra_", Ttra_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Trot_", Trot_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Tvib_", Tvib_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Telec_", Telec_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Tov_", Tov_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "q_", q_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "tau_", tau_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Cp_", Cp_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Ch_", Ch_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "mfp_", mfp_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "mfpToDx_", mfpToDx_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "DxToMfp_", DxToMfp_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "meanCollisionRate_", meanCollisionRate_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "measuredCollisionRate_", measuredCollisionRate_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "meanCollisionTime_", meanCollisionTime_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "mctToDt_", mctToDt_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "meanCollisionSeparation_", meanCollisionSeparation_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "SOF_", SOF_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "Ma_", Ma_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "classIDistribution_", classIDistribution_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "classIIDistribution_", classIIDistribution_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "classIIIDistribution_", classIIIDistribution_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "densityError_", densityError_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "velocityError_", velocityError_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "temperatureError_", temperatureError_, total, nCells, nOwned);
+    rowGeo<volScalarField, scalar>(tag, "pressureError_", pressureError_, total, nCells, nOwned);
+    rowGeo<volVectorField, vector>(tag, "UMean_", UMean_, total, nCells, nOwned);
+    rowGeo<volVectorField, vector>(tag, "fD_", fD_, total, nCells, nOwned);
+    rowGeo<volVectorField, vector>(tag, "heatFluxVector_", heatFluxVector_, total, nCells, nOwned);
+    rowGeo<volTensorField, tensor>(tag, "pressureTensor_", pressureTensor_, total, nCells, nOwned);
+    rowGeo<volTensorField, tensor>(tag, "shearStressTensor_", shearStressTensor_, total, nCells, nOwned);
+    rowField(tag, "dsmcNCum_", dsmcNCum_, total, nCells, nOwned);
+    rowField(tag, "nCum_", nCum_, total, nCells, nOwned);
+    rowField(tag, "dsmcNElecLvlCum_", dsmcNElecLvlCum_, deadBytes, nCells, nOwned);
+    rowField(tag, "dsmcMCum_", dsmcMCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "mCum_", mCum_, total, nCells, nOwned);
+    rowField(tag, "dsmcLinearKECum_", dsmcLinearKECum_, deadBytes, nCells, nOwned);
+    rowField(tag, "linearKECum_", linearKECum_, total, nCells, nOwned);
+    rowField(tag, "dsmcErotCum_", dsmcErotCum_, total, nCells, nOwned);
+    rowField(tag, "dsmcZetaRotCum_", dsmcZetaRotCum_, total, nCells, nOwned);
+    rowField(tag, "dsmcMuuCum_", dsmcMuuCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMuvCum_", dsmcMuvCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMuwCum_", dsmcMuwCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMvvCum_", dsmcMvvCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMvwCum_", dsmcMvwCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMwwCum_", dsmcMwwCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMccCum_", dsmcMccCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMccuCum_", dsmcMccuCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMccvCum_", dsmcMccvCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcMccwCum_", dsmcMccwCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcEuCum_", dsmcEuCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcEvCum_", dsmcEvCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcEwCum_", dsmcEwCum_, heatBytes, nCells, nOwned);
+    rowField(tag, "dsmcECum_", dsmcECum_, heatBytes, nCells, nOwned);
+    rowField(tag, "zetaVib_", zetaVib_, total, nCells, nOwned);
+    rowField(tag, "dsmcNClassICum_", dsmcNClassICum_, classBytes, nCells, nOwned);
+    rowField(tag, "dsmcNClassIICum_", dsmcNClassIICum_, classBytes, nCells, nOwned);
+    rowField(tag, "dsmcNClassIIICum_", dsmcNClassIIICum_, classBytes, nCells, nOwned);
+    rowField(tag, "collisionSeparation_", collisionSeparation_, mfpBytes, nCells, nOwned);
+    rowField(tag, "dsmcNCollsCum_", dsmcNCollsCum_, mfpBytes, nCells, nOwned);
+    rowField(tag, "dsmcMomentumCum_", dsmcMomentumCum_, deadBytes, nCells, nOwned);
+    rowField(tag, "momentumCum_", momentumCum_, total, nCells, nOwned);
+    rowListLabel(tag, "boundaryCells_", boundaryCells_, total, nCells, nOwned);
+    rowLabel(tag, "sampledBoundaryPatches_", sampledBoundaryPatches_, total, nCells, nOwned);
+    rowList2(tag, "dsmcSpeciesEvibModCum_", dsmcSpeciesEvibModCum_, total, nCells, nOwned);
+    rowList1(tag, "dsmcSpeciesEelecCum_", dsmcSpeciesEelecCum_, deadBytes, nCells, nOwned);
+    rowList1(tag, "dsmcNSpeciesCum_", dsmcNSpeciesCum_, total, nCells, nOwned);
+    rowList1(tag, "nSpeciesCum_", nSpeciesCum_, total, nCells, nOwned);
+    rowList1(tag, "dsmcMccSpeciesCum_", dsmcMccSpeciesCum_, deadBytes, nCells, nOwned);
+    rowList1(tag, "speciesTvib_", speciesTvib_, deadBytes, nCells, nOwned);
+    rowList1(tag, "dsmcNGrndElecLvlSpeciesCum_", dsmcNGrndElecLvlSpeciesCum_, deadBytes, nCells, nOwned);
+    rowList1(tag, "dsmcN1stElecLvlSpeciesCum_", dsmcN1stElecLvlSpeciesCum_, deadBytes, nCells, nOwned);
+    rowList1(tag, "speciesMfp_", speciesMfp_, scratchBytes, nCells, nOwned);
+    rowList1(tag, "speciesMcr_", speciesMcr_, scratchBytes, nCells, nOwned);
+
+    total += inactiveBytes;
+    if (pruneUnusedCumArrays_)
+    {
+        std::int64_t maxBytes = inactiveBytes;
+        int mpiInit = 0;
+        MPI_Initialized(&mpiInit);
+        if (mpiInit)
+        {
+            MPI_Allreduce(&inactiveBytes, &maxBytes, 1, MPI_INT64_T, MPI_MAX, MPI_COMM_WORLD);
+        }
+        if (dsmcIsPrintingRank())
+        {
+            Info<< "MemInventory " << tag << " | dsmcVolFields [" << fieldName_
+                << "] | inactive cumulative and scratch arrays | rankMaxBytes="
+                << Foam::name(maxBytes) << endl;
+        }
+    }
+
+    rowList1(tag, "rhoNBF_", rhoNBF_, total, nCells, nOwned);
+    rowList1(tag, "rhoMBF_", rhoMBF_, total, nCells, nOwned);
+    rowList1(tag, "linearKEBF_", linearKEBF_, total, nCells, nOwned);
+    rowList1(tag, "ErotBF_", ErotBF_, total, nCells, nOwned);
+    rowList1(tag, "zetaRotBF_", zetaRotBF_, total, nCells, nOwned);
+    rowList1(tag, "qBF_", qBF_, total, nCells, nOwned);
+    rowList1(tag, "zetaVibBF_", zetaVibBF_, total, nCells, nOwned);
+    rowList1(tag, "rhoNIntBF_", rhoNIntBF_, total, nCells, nOwned);
+    rowList1(tag, "rhoNElecBF_", rhoNElecBF_, total, nCells, nOwned);
+    rowList1(tag, "momentumBF_", momentumBF_, total, nCells, nOwned);
+    rowList1(tag, "fDBF_", fDBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesEvibBF_", speciesEvibBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesEelecBF_", speciesEelecBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesRhoNBF_", speciesRhoNBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesMccBF_", speciesMccBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesTvibBF_", speciesTvibBF_, total, nCells, nOwned);
+    rowList2(tag, "speciesZetaVibBF_", speciesZetaVibBF_, total, nCells, nOwned);
+    rowList3(tag, "speciesEvibModBF_", speciesEvibModBF_, total, nCells, nOwned);
+    rowList1(tag, "n_", n_, total, nCells, nOwned);
+    rowList1(tag, "t1_", t1_, total, nCells, nOwned);
+    rowList1(tag, "t2_", t2_, total, nCells, nOwned);
+    rowLabel(tag, "forceMomentWallPatchIds_", forceMomentWallPatchIds_, total, nCells, nOwned);
+    rowLabel(tag, "forceMomentWallPatchIndices_", forceMomentWallPatchIndices_, total, nCells, nOwned);
+    rowListLabel(tag, "ownedBoundaryFaces_", ownedBoundaryFaces_, total, nCells, nOwned);
+    rowField(tag, "cellWindowStart_", cellWindowStart_, total, nCells, nOwned);
+    rowLabel(tag, "ownedCellsLayout_", ownedCellsLayout_, total, nCells, nOwned);
+    rowField(tag, "diagShadow_", diagShadow_, total, nCells, nOwned);
+    rowField(tag, "diagBase_", diagBase_, total, nCells, nOwned);
+    rowField(tag, "diagBefore_", diagBefore_, total, nCells, nOwned);
+    // flags, scalars, words, dictionary, HashSet: sizeof only (heap parts of word/dictionary/HashSet << 1 MiB)
+    rowSmall(tag, 68, std::int64_t(sizeof(propsDict_) + sizeof(sampleInterval_) + sizeof(sampleCounter_) + sizeof(nTimeSteps_) + sizeof(mfpTref_) + sizeof(nMinParcelsTvib_) + sizeof(iMeanMinTvib_) + sizeof(fieldName_) + sizeof(openmpFieldSampling_) + sizeof(openmpFieldSamplingSchedule_) + sizeof(averagingAcrossManyRuns_) + sizeof(measureClassifications_) + sizeof(measureMeanFreePath_) + sizeof(measureErrors_) + sizeof(densityOnly_) + sizeof(measureHeatFluxShearStress_) + sizeof(writeRotationalTemperature_) + sizeof(writeVibrationalTemperature_) + sizeof(writeElectronicTemperature_) + sizeof(restrictOutputFields_) + sizeof(outputFieldNames_) + sizeof(writeForceMoment_) + sizeof(forceMomentReferencePoint_) + sizeof(writeForceMomentCoefficients_) + sizeof(writeWallPressureCoefficient_) + sizeof(forceMomentQInf_) + sizeof(forceMomentPInf_) + sizeof(forceMomentHeatFluxInf_) + sizeof(forceMomentReferenceArea_) + sizeof(forceMomentReferenceLength_) + sizeof(forceMomentDragDirection_) + sizeof(forceMomentLiftDirection_) + sizeof(forceMomentSideDirection_) + sizeof(forceMomentFreestreamSource_) + sizeof(forceMomentReferenceAreaDefinition_) + sizeof(forceMomentReferenceLengthDefinition_) + sizeof(forceMomentReferencePointAutomatic_) + sizeof(forceMomentAutomaticReferencePoint_) + sizeof(forceMomentReferenceGeometryDirection_) + sizeof(forceMomentReferenceGeometryCached_) + sizeof(profileSummaryEnabled_) + sizeof(profileDetailEnabled_) + sizeof(profileSampleAccumWallTime_) + sizeof(profileSharedCacheBuildWallTime_) + sizeof(profileSharedCacheAllocateWallTime_) + sizeof(profileSharedCacheResetWallTime_) + sizeof(profileSharedCacheParcelAccumWallTime_) + sizeof(profileSharedCacheBaseAccumWallTime_) + sizeof(profileSharedCacheVibAccumWallTime_) + sizeof(profileSharedCacheElectronicAccumWallTime_) + sizeof(profileSharedCacheClassAccumWallTime_) + sizeof(profileSharedCacheDetailSampleCells_) + sizeof(profileSharedCacheDetailSampleParcels_) + sizeof(profileFieldCombineWallTime_) + sizeof(profileCellReduceWallTime_) + sizeof(profileBoundaryAccumWallTime_) + sizeof(profileOutputSnapshotWallTime_) + sizeof(profileOutputReduceWallTime_) + sizeof(profileOutputComputeWallTime_) + sizeof(profileFieldWriteWallTime_) + sizeof(profileOutputResetWallTime_) + sizeof(profileOutputRestoreWallTime_) + sizeof(profileOutputTimeWallTime_) + sizeof(profileCalls_) + sizeof(finalProfilePrinted_) + sizeof(ownedBoundaryFacesOwnerVersion_) + sizeof(ownedStorageActive_) + sizeof(ownedStorageOwnerVersion_)), total);
+    // static shared sample cache (file-scope instance, used by calculateField)
+    rowSample1(tag, "sharedSampleCache_.dsmcN", sharedSampleCache_.dsmcN, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcM", sharedSampleCache_.dsmcM, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcLinearKE", sharedSampleCache_.dsmcLinearKE, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMomentum", sharedSampleCache_.dsmcMomentum, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcErot", sharedSampleCache_.dsmcErot, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcZetaRot", sharedSampleCache_.dsmcZetaRot, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcSpeciesEelec", sharedSampleCache_.dsmcSpeciesEelec, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcNElecLvl", sharedSampleCache_.dsmcNElecLvl, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.nGrndElecLvl", sharedSampleCache_.nGrndElecLvl, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.n1stElecLvl", sharedSampleCache_.n1stElecLvl, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMuu", sharedSampleCache_.dsmcMuu, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMuv", sharedSampleCache_.dsmcMuv, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMuw", sharedSampleCache_.dsmcMuw, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMvv", sharedSampleCache_.dsmcMvv, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMvw", sharedSampleCache_.dsmcMvw, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMww", sharedSampleCache_.dsmcMww, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMcc", sharedSampleCache_.dsmcMcc, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMccu", sharedSampleCache_.dsmcMccu, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMccv", sharedSampleCache_.dsmcMccv, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcMccw", sharedSampleCache_.dsmcMccw, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcEu", sharedSampleCache_.dsmcEu, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcEv", sharedSampleCache_.dsmcEv, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcEw", sharedSampleCache_.dsmcEw, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcECum", sharedSampleCache_.dsmcECum, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcNClassI", sharedSampleCache_.dsmcNClassI, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcNClassII", sharedSampleCache_.dsmcNClassII, total, nCells, nOwned);
+    rowSample1(tag, "sharedSampleCache_.dsmcNClassIII", sharedSampleCache_.dsmcNClassIII, total, nCells, nOwned);
+    rowSample2(tag, "sharedSampleCache_.dsmcSpeciesEvibMod", sharedSampleCache_.dsmcSpeciesEvibMod, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcN", sharedSampleCache_.totalDsmcN, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcM", sharedSampleCache_.totalDsmcM, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcLinearKE", sharedSampleCache_.totalDsmcLinearKE, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcMomentum", sharedSampleCache_.totalDsmcMomentum, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcErot", sharedSampleCache_.totalDsmcErot, total, nCells, nOwned);
+    rowSampleArr(tag, "sharedSampleCache_.totalDsmcZetaRot", sharedSampleCache_.totalDsmcZetaRot, total, nCells, nOwned);
+    rowDynLabel(tag, "sharedSampleCache_.touchedCells", sharedSampleCache_.touchedCells, total);
+    rowDynLabel(tag, "sharedSampleCache_.lastWrittenCells", sharedSampleCache_.lastWrittenCells, total);
+    rowDynLabel(tag, "sharedSampleCache_.currentActiveCells", sharedSampleCache_.currentActiveCells, total);
+
+    dsmcMemProfile::inventoryRow
+    (
+        tag, "dsmcVolFields", "TOTAL (sum of all rows above, incl. shared cache)",
+        0, 1, total, "listed members only; compare with the RSS delta of the same checkpoints"
+    );
+}
+
 
 } // End namespace Foam
 
 // ************************************************************************** //
+
+void Foam::dsmcVolFields::vmaMembers(dsmcMemProfile::Members& out) const
+{
+    using dsmcMemProfile::leaf;
+    leaf(out, "vol_owned.dsmcNCum_", dsmcNCum_);
+    leaf(out, "vol_owned.nCum_", nCum_);
+    leaf(out, "vol_owned.dsmcNElecLvlCum_", dsmcNElecLvlCum_);
+    leaf(out, "vol_owned.dsmcMCum_", dsmcMCum_);
+    leaf(out, "vol_owned.mCum_", mCum_);
+    leaf(out, "vol_owned.dsmcLinearKECum_", dsmcLinearKECum_);
+    leaf(out, "vol_owned.linearKECum_", linearKECum_);
+    leaf(out, "vol_owned.dsmcErotCum_", dsmcErotCum_);
+    leaf(out, "vol_owned.dsmcZetaRotCum_", dsmcZetaRotCum_);
+    leaf(out, "vol_owned.dsmcMuuCum_", dsmcMuuCum_);
+    leaf(out, "vol_owned.dsmcMuvCum_", dsmcMuvCum_);
+    leaf(out, "vol_owned.dsmcMuwCum_", dsmcMuwCum_);
+    leaf(out, "vol_owned.dsmcMvvCum_", dsmcMvvCum_);
+    leaf(out, "vol_owned.dsmcMvwCum_", dsmcMvwCum_);
+    leaf(out, "vol_owned.dsmcMwwCum_", dsmcMwwCum_);
+    leaf(out, "vol_owned.dsmcMccCum_", dsmcMccCum_);
+    leaf(out, "vol_owned.dsmcMccuCum_", dsmcMccuCum_);
+    leaf(out, "vol_owned.dsmcMccvCum_", dsmcMccvCum_);
+    leaf(out, "vol_owned.dsmcMccwCum_", dsmcMccwCum_);
+    leaf(out, "vol_owned.dsmcEuCum_", dsmcEuCum_);
+    leaf(out, "vol_owned.dsmcEvCum_", dsmcEvCum_);
+    leaf(out, "vol_owned.dsmcEwCum_", dsmcEwCum_);
+    leaf(out, "vol_owned.dsmcECum_", dsmcECum_);
+    leaf(out, "vol_owned.zetaVib_", zetaVib_);
+    leaf(out, "vol_owned.dsmcNClassICum_", dsmcNClassICum_);
+    leaf(out, "vol_owned.dsmcNClassIICum_", dsmcNClassIICum_);
+    leaf(out, "vol_owned.dsmcNClassIIICum_", dsmcNClassIIICum_);
+    leaf(out, "vol_owned.collisionSeparation_", collisionSeparation_);
+    leaf(out, "vol_owned.dsmcNCollsCum_", dsmcNCollsCum_);
+    leaf(out, "vol_owned.dsmcMomentumCum_", dsmcMomentumCum_);
+    leaf(out, "vol_owned.momentumCum_", momentumCum_);
+    forAll(boundaryCells_, i)
+        leaf(out, "vol_boundary.boundaryCells_" + std::string(".") + std::to_string(i), boundaryCells_[i]);
+    leaf(out, "vol_boundary.sampledBoundaryPatches_", sampledBoundaryPatches_);
+    forAll(dsmcSpeciesEvibModCum_, i)
+        forAll(dsmcSpeciesEvibModCum_[i], j)
+            leaf(out, "vol_owned.dsmcSpeciesEvibModCum_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), dsmcSpeciesEvibModCum_[i][j]);
+    forAll(dsmcSpeciesEelecCum_, i)
+        leaf(out, "vol_owned.dsmcSpeciesEelecCum_" + std::string(".") + std::to_string(i), dsmcSpeciesEelecCum_[i]);
+    forAll(dsmcNSpeciesCum_, i)
+        leaf(out, "vol_owned.dsmcNSpeciesCum_" + std::string(".") + std::to_string(i), dsmcNSpeciesCum_[i]);
+    forAll(nSpeciesCum_, i)
+        leaf(out, "vol_owned.nSpeciesCum_" + std::string(".") + std::to_string(i), nSpeciesCum_[i]);
+    forAll(dsmcMccSpeciesCum_, i)
+        leaf(out, "vol_owned.dsmcMccSpeciesCum_" + std::string(".") + std::to_string(i), dsmcMccSpeciesCum_[i]);
+    forAll(speciesTvib_, i)
+        leaf(out, "vol_owned.speciesTvib_" + std::string(".") + std::to_string(i), speciesTvib_[i]);
+    forAll(dsmcNGrndElecLvlSpeciesCum_, i)
+        leaf(out, "vol_owned.dsmcNGrndElecLvlSpeciesCum_" + std::string(".") + std::to_string(i), dsmcNGrndElecLvlSpeciesCum_[i]);
+    forAll(dsmcN1stElecLvlSpeciesCum_, i)
+        leaf(out, "vol_owned.dsmcN1stElecLvlSpeciesCum_" + std::string(".") + std::to_string(i), dsmcN1stElecLvlSpeciesCum_[i]);
+    forAll(speciesMfp_, i)
+        leaf(out, "vol_owned.speciesMfp_" + std::string(".") + std::to_string(i), speciesMfp_[i]);
+    forAll(speciesMcr_, i)
+        leaf(out, "vol_owned.speciesMcr_" + std::string(".") + std::to_string(i), speciesMcr_[i]);
+    forAll(rhoNBF_, i)
+        leaf(out, "vol_boundary.rhoNBF_" + std::string(".") + std::to_string(i), rhoNBF_[i]);
+    forAll(rhoMBF_, i)
+        leaf(out, "vol_boundary.rhoMBF_" + std::string(".") + std::to_string(i), rhoMBF_[i]);
+    forAll(linearKEBF_, i)
+        leaf(out, "vol_boundary.linearKEBF_" + std::string(".") + std::to_string(i), linearKEBF_[i]);
+    forAll(ErotBF_, i)
+        leaf(out, "vol_boundary.ErotBF_" + std::string(".") + std::to_string(i), ErotBF_[i]);
+    forAll(zetaRotBF_, i)
+        leaf(out, "vol_boundary.zetaRotBF_" + std::string(".") + std::to_string(i), zetaRotBF_[i]);
+    forAll(qBF_, i)
+        leaf(out, "vol_boundary.qBF_" + std::string(".") + std::to_string(i), qBF_[i]);
+    forAll(zetaVibBF_, i)
+        leaf(out, "vol_boundary.zetaVibBF_" + std::string(".") + std::to_string(i), zetaVibBF_[i]);
+    forAll(rhoNIntBF_, i)
+        leaf(out, "vol_boundary.rhoNIntBF_" + std::string(".") + std::to_string(i), rhoNIntBF_[i]);
+    forAll(rhoNElecBF_, i)
+        leaf(out, "vol_boundary.rhoNElecBF_" + std::string(".") + std::to_string(i), rhoNElecBF_[i]);
+    forAll(momentumBF_, i)
+        leaf(out, "vol_boundary.momentumBF_" + std::string(".") + std::to_string(i), momentumBF_[i]);
+    forAll(fDBF_, i)
+        leaf(out, "vol_boundary.fDBF_" + std::string(".") + std::to_string(i), fDBF_[i]);
+    forAll(speciesEvibBF_, i)
+        forAll(speciesEvibBF_[i], j)
+            leaf(out, "vol_boundary.speciesEvibBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesEvibBF_[i][j]);
+    forAll(speciesEelecBF_, i)
+        forAll(speciesEelecBF_[i], j)
+            leaf(out, "vol_boundary.speciesEelecBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesEelecBF_[i][j]);
+    forAll(speciesRhoNBF_, i)
+        forAll(speciesRhoNBF_[i], j)
+            leaf(out, "vol_boundary.speciesRhoNBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesRhoNBF_[i][j]);
+    forAll(speciesMccBF_, i)
+        forAll(speciesMccBF_[i], j)
+            leaf(out, "vol_boundary.speciesMccBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesMccBF_[i][j]);
+    forAll(speciesTvibBF_, i)
+        forAll(speciesTvibBF_[i], j)
+            leaf(out, "vol_boundary.speciesTvibBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesTvibBF_[i][j]);
+    forAll(speciesZetaVibBF_, i)
+        forAll(speciesZetaVibBF_[i], j)
+            leaf(out, "vol_boundary.speciesZetaVibBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j), speciesZetaVibBF_[i][j]);
+    forAll(speciesEvibModBF_, i)
+        forAll(speciesEvibModBF_[i], j)
+            forAll(speciesEvibModBF_[i][j], k)
+                leaf(out, "vol_boundary.speciesEvibModBF_" + std::string(".") + std::to_string(i) + std::string(".") + std::to_string(j) + std::string(".") + std::to_string(k), speciesEvibModBF_[i][j][k]);
+    forAll(n_, i)
+        leaf(out, "vol_boundary.n_" + std::string(".") + std::to_string(i), n_[i]);
+    forAll(t1_, i)
+        leaf(out, "vol_boundary.t1_" + std::string(".") + std::to_string(i), t1_[i]);
+    forAll(t2_, i)
+        leaf(out, "vol_boundary.t2_" + std::string(".") + std::to_string(i), t2_[i]);
+    forAll(ownedBoundaryFaces_, p) leaf(out, "vol_boundary.ownedBoundaryFaces." + std::to_string(p), ownedBoundaryFaces_[p]);
+    leaf(out, "to_owned_cell", toOwnedCell_);
+    leaf(out, "vol_owned.cellWindowStart_", cellWindowStart_);
+    leaf(out, "vol_owned.ownedCellsLayout_", ownedCellsLayout_);
+    leaf(out, "vol_owned.resumeCellSteps_", resumeCellSteps_);
+}

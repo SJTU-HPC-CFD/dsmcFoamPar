@@ -23,6 +23,7 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "InteractionLists.H"
 #include "globalIndexAndTransform.H"
 #include "indexedOctree.H"
@@ -79,7 +80,7 @@ void Foam::InteractionLists<ParticleType>::buildInteractionLists()
     {
         cellBbs[cellI] = treeBoundBox
         (
-            mesh_.cells()[cellI].points
+            cell(cloudCellFaces::faces(mesh_,cellI).labels()).points
             (
                 mesh_.faces(),
                 mesh_.points()

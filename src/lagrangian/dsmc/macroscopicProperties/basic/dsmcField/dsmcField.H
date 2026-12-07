@@ -158,6 +158,22 @@ public:
 
         virtual scalar overallT(const label cellI) = 0;
 
+        //- memory_opt.md 22b.A: per-member memory inventory (collective,
+        //  only called with replicatedMeshMemProfile on); default none
+        virtual void memProfileInventory(const char* tag) const {}
+
+        //- outfields (memory_opt.md 27.4): release the full-mesh output
+        //  GeoFields that were built for this output step.  Called by the
+        //  solver after the output step has been written; default none.
+        virtual void releaseOutputFields() {}
+
+        virtual void ownedOutputNames(DynamicList<word>& names) const {}
+        virtual void writeOwnedOutput
+        (
+            const fvMesh& procMesh, const labelList& cells,
+            const labelList& faces, const labelList& patches, bool checked
+        ) const {}
+
 };
 
 

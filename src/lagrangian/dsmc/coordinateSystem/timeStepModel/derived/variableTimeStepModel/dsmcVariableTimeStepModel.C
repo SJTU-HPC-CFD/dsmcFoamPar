@@ -62,7 +62,7 @@ void dsmcVariableTimeStepModel::findRefCell()
         reduce(minVolume, minOp<scalar>());
     }
 
-    forAll(nParticles_, celli)
+    forAll(nParticlesField_(), celli)
     {
         if (mag(volumeCells[celli] - minVolume) < SMALL)
         {
@@ -80,22 +80,22 @@ void dsmcVariableTimeStepModel::updatenParticles()
     const scalarField& volumeCells = mesh_.V();
     const scalar minVolume = volumeCells[refCell_];
 
-    const scalar nParticleRef = nParticles_[refCell_];
+    const scalar nParticleRef = nParticlesField_()[refCell_];
 
-    forAll(nParticles_, celli)
+    forAll(nParticlesField_(), celli)
     {
-        nParticles_[celli] = nParticleRef*volumeCells[celli]/minVolume;
+        nParticlesField_()[celli] = nParticleRef*volumeCells[celli]/minVolume;
     }
 
-    forAll(nParticles_.boundaryField(), patchi)
+    forAll(nParticlesField_().boundaryField(), patchi)
     {
         fvPatchScalarField& pnParticles =
-            nParticles_.boundaryFieldRef()[patchi];
+            nParticlesField_().boundaryFieldRef()[patchi];
 
         forAll(pnParticles, facei)
         {
             pnParticles[facei] =
-                nParticles_[mesh_.boundaryMesh()[patchi].faceCells()[facei]];
+                nParticlesField_()[mesh_.boundaryMesh()[patchi].faceCells()[facei]];
         }
     }
 }
@@ -104,11 +104,11 @@ void dsmcVariableTimeStepModel::updatenParticles()
 void dsmcVariableTimeStepModel::updateTimeStep()
 {
     const scalar nParticleTimeStepRatio =
-        nParticles_[refCell_]/deltaT_[refCell_];
+        nParticlesField_()[refCell_]/deltaT_[refCell_];
 
     forAll(deltaT_, celli)
     {
-        deltaT_[celli] = nParticles_[celli]/nParticleTimeStepRatio;
+        deltaT_[celli] = nParticlesField_()[celli]/nParticleTimeStepRatio;
     }
 }
 
@@ -148,7 +148,7 @@ dsmcVariableTimeStepModel::dsmcVariableTimeStepModel
         dimensionedScalar("deltaT", dimTime, deltaTValueOrg())
     )
 {
-    nParticles_.writeOpt() = IOobject::AUTO_WRITE;
+    nParticlesField_().writeOpt() = IOobject::AUTO_WRITE;
 }
 
 
@@ -171,7 +171,7 @@ void dsmcVariableTimeStepModel::checkTimeStepModelInputs()
 
     if(nParticlesFromFile)
     {
-        nParticles_.regIOobject::read();
+        nParticlesField_().regIOobject::read();
 
         findRefCell();
     }

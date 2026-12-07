@@ -63,7 +63,7 @@ void Foam::dsmcSpherical::sphericalWeighting()
 
             const scalar rwfFactor = newRadialWeight / oldRadialWeight;
 
-            p.RWF() = newRadialWeight;
+            p.setRWF(newRadialWeight);
 
             if (oldRadialWeight > newRadialWeight)
             {
@@ -92,7 +92,7 @@ void Foam::dsmcSpherical::sphericalWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel()
+                            p.decodedVibLevels()
                         );
 
                         prob -= 1.0;
@@ -126,7 +126,7 @@ void Foam::dsmcSpherical::sphericalWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel(),
+                            p.decodedVibLevels(),
                             wallTemperature,
                             wallVectors
                         );
@@ -156,7 +156,7 @@ void Foam::dsmcSpherical::sphericalWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel()
+                            p.decodedVibLevels()
                         );
                     }
                     else
@@ -188,7 +188,7 @@ void Foam::dsmcSpherical::sphericalWeighting()
                             p.typeId(),
                             p.newParcel(),
                             p.classification(),
-                            p.vibLevel(),
+                            p.decodedVibLevels(),
                             wallTemperature,
                             wallVectors
                         );

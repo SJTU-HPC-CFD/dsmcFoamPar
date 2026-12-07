@@ -214,7 +214,7 @@ void dissociationQK::testDissociation
      or cloud_.constProps(typeIdP).type() == 30
     )
     {
-        const labelList& vibLevelP = p.vibLevel();
+        const auto vibLevelP = p.vibLevel();
 
         forAll(vibLevelP, m)
         {
@@ -342,14 +342,14 @@ void dissociationQK::dissociateParticleByPartner
 
         // Molecule P dissociates
         // The molecule is first transformed into the first product ...
-        p.typeId() = typeId1;
-        p.vibLevel().setSize
+        p.setTypeId(typeId1);
+        p.setVibLevelSize
         (
             cloud_.constProps(typeId1).nVibrationalModes(),
             0
         );
         p.ERot() = 0.0;
-        p.ELevel() = 0;
+        p.setELevel(0);
 
         // ... and a second product is then inserted in the same cell
         const scalar product2_ERot = 0.0;

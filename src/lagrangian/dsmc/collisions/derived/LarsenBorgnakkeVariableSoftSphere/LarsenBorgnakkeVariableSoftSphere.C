@@ -171,7 +171,7 @@ void Foam::LarsenBorgnakkeVariableSoftSphere::redistribute
         1.0/electronicRelaxationCollisionNumber_;
 
     scalar& ERotP = p.ERot();
-    label& ELevelP = p.ELevel();
+    label ELevelP = p.ELevel();
 
     //- Electronic energy mode for P
     if (inverseElectronicCollisionNumber > cloud_.collisionSample01())
@@ -194,6 +194,7 @@ void Foam::LarsenBorgnakkeVariableSoftSphere::redistribute
                     EElistP,
                     gListP
                 );
+        p.setELevel(ELevelP);
 
         //- Relative translational energy after electronic energy exchange
         translationalEnergy = EcP - EElistP[ELevelP];
@@ -219,7 +220,7 @@ void Foam::LarsenBorgnakkeVariableSoftSphere::redistribute
 
             if (iMaxP > 0)
             {
-                p.vibLevel()[i] =
+                p.setVibLevel(i,
                     cloud_.postCollisionVibrationalEnergyLevel
                     (
                         postReaction,
@@ -234,7 +235,7 @@ void Foam::LarsenBorgnakkeVariableSoftSphere::redistribute
                         vibrationalRelaxationCollisionNumber_,
                         invZvFormulation_,
                         p.cell()
-                    );
+                    ));
 
                 translationalEnergy = EcP - cP.eVib_m(i, p.vibLevel()[i]);
             }

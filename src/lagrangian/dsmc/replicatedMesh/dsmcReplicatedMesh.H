@@ -20,12 +20,13 @@ License
 #ifndef dsmcReplicatedMesh_H
 #define dsmcReplicatedMesh_H
 
+#include "dsmcMemProfile.H"
 #include "fvMesh.H"
 #include "labelList.H"
 #include "Pstream.H"
-#include "dsmcLocalMesh.H"
 #include <mpi.h>
 #include <fstream>
+#include <cstdint>
 
 namespace Foam
 {
@@ -48,7 +49,7 @@ public:
 private:
     dsmcCloud& cloud_;
     const fvMesh& mesh_;
-    dsmcLocalMesh localMesh_;
+    labelList cellFaceOffsets_, cellFaceIndices_;
     labelList cellOwner_;
     DynamicList<label> myCells_;
     label localParticleCount_;
@@ -87,8 +88,12 @@ private:
     bool active_;
     label nProcs_;
     label myRank_;
+    void migrateByOwner(bool outputFallback);
     label migrateInterval_;
     label stepCounter_;
+    label outputMoveAuditStep_ = -1;
+    bool outputMoveSkipped_ = false;
+    std::uint64_t outputMoveOrder_ = 0;
     labelList rebalanceSteps_;
     label rebalanceCount_;
     label totalCellsChanged_;
@@ -218,6 +223,11 @@ private:
     List<List<char>> perPeerRecvBuf_;     // per-peer receive buffers
     bool useNoAlltoall_;                  // controlDict flag
     bool useFlatTransfer_;                // flat POD buffer serialization
+    // mem24 S3 option A: bounded-batch DLB migration (see
+    // migrateParticlesBatched); 0 bytes = today's code path
+    label dlbMigBatchBytes_;              // bytes per destination per round
+    label dlbMigBatchRecordsTest_;        // test only: records per destination per round
+    bool dlbMigVerify_;                   // run-time invariants of the batched protocol
     label transferChunkBytes_;            // maximum bytes per MPI transfer chunk
     bool gatherCandidates_;               // gather per-rank collision candidates
     bool overlapSizeExchange_;            // overlap Alltoall sizes with local prep
@@ -324,8 +334,6 @@ public:
     inline label myRank() const { return myRank_; }
     inline label nProcs() const { return nProcs_; }
     inline const labelList& allProcCandidates() const { return allProcCandidates_; }
-    inline const dsmcLocalMesh& localMesh() const { return localMesh_; }
-    inline dsmcLocalMesh& localMesh() { return localMesh_; }
 
     void initialize();
 
@@ -346,6 +354,22 @@ public:
     void distributeInitialParticles();
     // Phase A: particle migration (synchronous)
     void migrateParticlesByCellOwner();
+    void alignProcessorOutputOwners();
+    label outputMoveAuditStep() const { return outputMoveAuditStep_; }
+    bool outputMoveSkipped() const { return outputMoveSkipped_; }
+    std::uint64_t outputMoveOrder() const { return outputMoveOrder_; }
+    static std::uint64_t appendOrigin(std::uint64_t h, label proc, label id)
+    {
+        const std::uint64_t prime = 1099511628211ULL;
+        return ((h ^ std::uint32_t(proc))*prime ^ std::uint32_t(id))*prime;
+    }
+    // mem24 S3 option A: DLB migration in bounded rounds (flat synchronous path)
+private:
+    bool needsExtendedTransfer(bool gathering = false) const;
+    static label writeMigrationFrame(Ostream&, const dsmcParcel&, label ordinal, bool allowFlat);
+    static dsmcParcel* readMigrationFrame(const polyMesh&, Istream&, label, label, label);
+public:
+    void migrateParticlesBatched();
     // Phase A: async migration — begin (serialize + Isend/Irecv, non-blocking)
     void migrateBegin();
     // Phase A: async migration — finish (Waitall + deserialize + append)
@@ -357,14 +381,36 @@ public:
     void updateParticleCounts();
 
     inline bool asyncMigrationPending() const { return asyncMigrationPending_; }
+    inline bool dlbMigVerify() const { return dlbMigVerify_; }
 
     // Phase B: manual cellOwner reassignment (block/reverse-block)
     void reassignCellOwner();
 
+    // memory_opt.md 27.3: owner-only collision state (sigmaTcRMax_ and
+    // collisionSelectionRemainder_ of dsmcCloud) of the cells that changed
+    // owner is sent from the old owner to the new owner.  oldOwnedCells is
+    // myCells_ as it was before the owner map was updated (ascending).
+    // Collective over MPI_COMM_WORLD; call it on every rank, right after
+    // an owner-map change that left myCells_ rebuilt.  Controls (controlDict):
+    //   replicatedMeshCollisionStateMigrate  (default true)  fix on/off
+    //   replicatedMeshCollisionStateAllreduce (default false) debug: full-mesh
+    //                                          MAX allreduce instead of the exchange
+    //   replicatedMeshCollisionStateDiag     (default false) statistics + per-step
+    //                                          global collision counts
+    void migrateCollisionState
+    (
+        const labelList& oldOwnedCells,
+        const char* context
+    );
+
+    // memory_opt.md 27.3: per-step global collision / candidate counts
+    // (only when replicatedMeshCollisionStateDiag is on; collective then)
+    void collisionStateStepDiag();
+
     // Phase C: automatic DLB — called once per step; checks trigger & executes
     void autoRebalance();
     void trendRankKUpdate(const label currentStep);   // §44 Route A
-    void accumulateCellCostCandidates(const labelList& counts, const labelList& touched);   // §45 P0
+    void accumulateCellCostCandidates(const labelList& cells, const labelList& counts);   // §45 P0; cloudarrays 3c: parallel (cell, count) lists
     void dumpCellCostWindow
     (
         const label currentStep,
@@ -536,6 +582,11 @@ public:
     void postParticleCountsGather();
 
     void report() const;
+
+    //- memory_opt.md 22.1: large-array inventory of this class (collective;
+    //  no-op unless replicatedMeshMemProfile is on)
+    void memProfileInventory(const char* tag) const;
+    void vmaMembers(dsmcMemProfile::Members&) const;
 };
 
 } // End namespace Foam

@@ -29,6 +29,7 @@ compared to cell-by-cell and increased resolution compared to zone treatment.
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "densityControlZone.H"
 #include "addToRunTimeSelectionTable.H"
 #include "fvc.H"
@@ -303,8 +304,9 @@ void densityControlZone::controlParcelsAfterCollisions()
             label tetFace = -1;
             label tetPt = -1;
 
-            mesh_.findCellFacePt
+            cloudCellFaces::locate
             (
+                mesh_,
                 position,
                 cell,
                 tetFace,
@@ -397,8 +399,9 @@ void densityControlZone::controlParcelsAfterCollisions()
             label tetFace = -1;
             label tetPt = -1;
 
-            mesh_.findCellFacePt
+            cloudCellFaces::locate
             (
+                mesh_,
                 position,
                 cell,
                 tetFace,

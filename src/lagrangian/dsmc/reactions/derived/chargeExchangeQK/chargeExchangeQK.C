@@ -375,10 +375,10 @@ void chargeExchangeQK::chargeExchange
         UQ = Ucm - postCollisionRelU*mPChEx/(mPChEx + mQChEx);
 
         //- p is originally the neutral particle and becomes the ionised particle
-        p.typeId() = typeIdIonised;
+        p.setTypeId(typeIdIonised);
         p.U() = UP;
         p.ERot() = 0.0;
-        p.vibLevel().setSize
+        p.setVibLevelSize
         (
             cloud_.constProps
             (
@@ -386,13 +386,13 @@ void chargeExchangeQK::chargeExchange
             ).nVibrationalModes(),
             0
         );
-        p.ELevel() = 0;
+        p.setELevel(0);
 
         //- q is originally the ionised particle and becomes the neutral particle
-        q.typeId() = typeIdNeutral;
+        q.setTypeId(typeIdNeutral);
         q.U() = UQ;
         q.ERot() = 0.0;
-        q.vibLevel().setSize
+        q.setVibLevelSize
         (
             cloud_.constProps
             (
@@ -400,7 +400,7 @@ void chargeExchangeQK::chargeExchange
             ).nVibrationalModes(),
             0
         );
-        q.ELevel() = 0;
+        q.setELevel(0);
     }
 }
 

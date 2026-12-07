@@ -593,10 +593,10 @@ void associativeIonisationQK::forwardAssociativeIonisation
         UQ = Ucm - (postCollisionRelU*mProd1/(mProd1 + mProd2));
 
         //- p is originally a neutral atom and becomes an ionised molecule
-        p.typeId() = productIdsAssociativeIonisation_[0];
+        p.setTypeId(productIdsAssociativeIonisation_[0]);
         p.U() = UP;
         p.ERot() = 0.0;
-        p.vibLevel().setSize
+        p.setVibLevelSize
         (
             cloud_.constProps
             (
@@ -604,14 +604,14 @@ void associativeIonisationQK::forwardAssociativeIonisation
             ).nVibrationalModes(),
             0
         );
-        p.ELevel() = 0;
+        p.setELevel(0);
 
         //- q is originally a neutral atom and becomes an electron
-        q.typeId() = productIdsAssociativeIonisation_[1];
+        q.setTypeId(productIdsAssociativeIonisation_[1]);
         q.U() = UQ;
         q.ERot() = 0.0;
-        q.vibLevel().setSize(0);
-        q.ELevel() = 0;
+        q.setVibLevelSize(0);
+        q.setELevel(0);
     }
 }
 
@@ -697,18 +697,18 @@ void associativeIonisationQK::reverseAssociativeIonisation
         UQ = Ucm - (postCollisionRelU*mProd1/(mProd1 + mProd2));
 
         //- p becomes a neutral atom
-        p.typeId() = productIdsAssociativeIonisation_[0];
+        p.setTypeId(productIdsAssociativeIonisation_[0]);
         p.U() = UP;
         p.ERot() = 0.0;
-        p.vibLevel().setSize(0);
-        p.ELevel() = 0;
+        p.setVibLevelSize(0);
+        p.setELevel(0);
 
         //- q becomes a neutral atom
-        q.typeId() = productIdsAssociativeIonisation_[1];
+        q.setTypeId(productIdsAssociativeIonisation_[1]);
         q.U() = UQ;
         q.ERot() = 0.0;
-        q.vibLevel().setSize(0);
-        q.ELevel() = 0;
+        q.setVibLevelSize(0);
+        q.setELevel(0);
     }
 }
 

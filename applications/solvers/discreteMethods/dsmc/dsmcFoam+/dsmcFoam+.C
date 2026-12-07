@@ -31,9 +31,11 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "fvCFD.H"
 #include "dsmcCloud.H"
 #include <chrono>
+#include <cstdio>
 
 namespace
 {
@@ -119,13 +121,31 @@ bool run
 {
     #include "createTime.H"
 
+    // memory_opt.md 22.1: replicatedMeshMemProfile (default off; every
+    // mark below is then an inline test of one bool)
+    dsmcMemProfile::configure(runTime.controlDict());
+    dsmcMemProfile::mark("main: after createTime (process baseline)");
+
     const bool activateAMR = args.optionFound("AMR");
 
     #include "createDynamicFvMesh.H"
 
+    cloudCellFaces::startAudit(mesh);
+    dsmcMemProfile::mark("main: after createDynamicFvMesh (mesh constructed)");
+
     Info<< nl << "Constructing dsmcCloud " << endl;
 
     dsmcCloud dsmc(runTime, "dsmc", mesh);
+
+    if (activateAMR && dsmc.replicatedMeshActive())
+    {
+        FatalErrorInFunction
+            << "replicatedMesh does not support -AMR dynamic topology changes. "
+            << "Use a static mesh or standard decomposed -parallel."
+            << exit(FatalError);
+    }
+
+    dsmcMemProfile::mark("main: after dsmcCloud construction", dsmc.size());
 
     Info<< "\nStarting time loop\n" << endl;
 
@@ -247,9 +267,12 @@ bool run
                     (
                         dsmcReplicatedMesh::migrationProfileOutput
                     );
+                    const bool profile = runTime.controlDict().lookupOrDefault<bool>
+                        ("replicatedMeshProcessorWriteProfile",false);
+                    if (profile) dsmc.processorWriteProfile("before_owner_align");
                     const steadyWallClock::time_point tOwnerAlign0 =
                         steadyWallClock::now();
-                    dsmc.replicatedMeshRef().migrateParticlesByCellOwner();
+                    dsmc.replicatedMeshRef().alignProcessorOutputOwners();
                     dsmc.replicatedMeshRef().updateParticleCounts();
                     dsmc.replicatedMeshRef().setMigrationProfileContext
                     (
@@ -258,9 +281,11 @@ bool run
                     gatherWall = wallElapsed(tOwnerAlign0);
                     outputOwnerAlignWall += gatherWall;
 
-                    const steadyWallClock::time_point tWrite0 =
-                        steadyWallClock::now();
+                    if (profile) dsmc.processorWriteProfile("after_owner_align");
+                    const steadyWallClock::time_point tWrite0 = steadyWallClock::now();
                     dsmc.replicatedMeshRef().writeProcessorOutput();
+                    if (profile) dsmc.processorWriteProfile("writer_return");
+                    cloudCellFaces::audit(mesh,"write");
                     writeWall = wallElapsed(tWrite0);
                     outputWriteWall += writeWall;
                 }
@@ -354,6 +379,38 @@ bool run
             }
         }
 
+        // outfields (memory_opt.md 27.4): the output step is written; drop
+        // the full-mesh output fields built for it (no-op unless a field
+        // model built some, i.e. between output steps nothing is resident)
+        {
+            List<autoPtr<dsmcField>>& fieldModels = dsmc.fields().fields();
+            forAll(fieldModels, fieldModelI)
+            {
+                if (fieldModels[fieldModelI].valid())
+                {
+                    fieldModels[fieldModelI]->releaseOutputFields();
+                }
+            }
+        }
+
+        if (runTime.outputTime() && dsmc.replicatedMeshActive()
+            && dsmc.replicatedMeshRef().processorWriteEnabled())
+        {
+            const auto& dict = runTime.controlDict();
+            const bool profile = dict.lookupOrDefault<bool>("replicatedMeshProcessorWriteProfile",false);
+            if (profile) dsmc.processorWriteProfile("after_output_release");
+            if (dict.lookupOrDefault<bool>("replicatedMeshProcessorReleaseMoveOrdered",false))
+                dsmc.processorReleaseMoveOrdered();
+            if (dict.lookupOrDefault<bool>("replicatedMeshProcessorTrim",false))
+            {
+                dsmc.processorPostWriteTrim();
+                if (profile) dsmc.processorWriteProfile("after_trim");
+            }
+        }
+
+        if (dsmcMemProfile::observeVma && runTime.outputTime())
+            dsmc.profileAfterOutputRelease();
+
         const steadyWallClock::time_point iterationAccountingWallStart =
             steadyWallClock::now();
         previousIterationTime =
@@ -382,6 +439,7 @@ bool run
         }
 
         currentIterationTime = runTime.elapsedCpuTime();
+        if (noIteration==1) cloudCellFaces::audit(mesh,"step1");
         noIteration += 1;
 
         const steadyWallClock::time_point loadBalanceCheckWallStart =
@@ -397,6 +455,9 @@ bool run
         // mesh wall trigger metric (§5.6 of worklog dlb_further_opt.md).
         dsmc.setLastStepWallTime(wallElapsed(loopWallStart));
     }
+
+    dsmcMemProfile::mark("main: after time loop", dsmc.size());
+    dsmc.memProfileArena("end of run");
 
     Info<< "End stage " << noRestart << "\n" << endl;
 
@@ -565,6 +626,13 @@ bool run
         dsmc.printProfileSummary();
     }
 
+    if (runTime.controlDict().lookupOrDefault<bool>("dsmcConstantNParticlesScalar",false))
+    {
+        const auto& weights = dsmc.coordSystem().dtModel();
+        std::fprintf(stdout,"sec34_p3_4d1: stage=end materialized=%d\n",
+            weights.existingNParticles() ? 1 : 0);
+    }
+    cloudCellFaces::audit(mesh,"end");
     if (dsmc.dynamicLoadBalancing().performBalance())
     {
         dsmc.loadBalance(noRefinement);

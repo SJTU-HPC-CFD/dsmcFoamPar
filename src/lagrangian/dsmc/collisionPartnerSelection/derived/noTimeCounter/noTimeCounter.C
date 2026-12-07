@@ -133,8 +133,10 @@ noTimeCounter::noTimeCounter
     threadTypeIds_(),
     threadCharges_(),
     threadCandidateCells_(),
+    threadCandidateNs_(),
     collisionThreadFastRng_(),
     candidateCellsToClear_(),
+    candidateCountsToClear_(),
     profileLocalCollisions_(0),
     profileLocalCollisionCandidates_(0),
     profileCollisionLocalLoopWall_(0.0),
@@ -156,23 +158,29 @@ void noTimeCounter::clearCandidateCounts
     const label nCells
 )
 {
-    if (nCandidatesPerCell.size() != nCells)
+    // cloudarrays 3c: the per-cell array exists only with
+    // cloudOwnedCollisionArrays false (legacy, written but never read)
+    if (!cloud_.ownedCollisionArrays())
     {
-        nCandidatesPerCell.setSize(nCells, 0);
-        candidateCellsToClear_.clear();
-        return;
-    }
-
-    forAll(candidateCellsToClear_, i)
-    {
-        const label cellI = candidateCellsToClear_[i];
-        if (cellI >= 0 && cellI < nCells)
+        if (nCandidatesPerCell.size() != nCells)
         {
-            nCandidatesPerCell[cellI] = 0;
+            nCandidatesPerCell.setSize(nCells, 0);
+        }
+        else
+        {
+            forAll(candidateCellsToClear_, i)
+            {
+                const label cellI = candidateCellsToClear_[i];
+                if (cellI >= 0 && cellI < nCells)
+                {
+                    nCandidatesPerCell[cellI] = 0;
+                }
+            }
         }
     }
 
     candidateCellsToClear_.clear();
+    candidateCountsToClear_.clear();
 }
 
 
@@ -445,8 +453,9 @@ void noTimeCounter::collide()
     if (!cloud_.binaryCollision().active())
     {
         labelList& nCandidatesPerCell = cloud_.nCandidatesPerCell();
-        cloud_.accumulateCellCostCandidates(nCandidatesPerCell, candidateCellsToClear_);
+        cloud_.accumulateCellCostCandidates(candidateCellsToClear_, candidateCountsToClear_);
         clearCandidateCounts(nCandidatesPerCell, cloud_.mesh().nCells());
+        cloud_.setLastCandidateTotal(0);
         if (subphaseTimers)
         {
             profileCollisionPreOutputWall_ +=
@@ -475,9 +484,6 @@ void noTimeCounter::collide()
         List<autoPtr<dsmcReaction>>& reactionModels = reactions.reactions();
         const List<List<label>>& pairModelAddressing =
             reactions.pairModelAddressing();
-        const volScalarField& nParticles = cloud_.nParticles();
-        scalarField& collisionSelectionRemainder =
-            cloud_.collisionSelectionRemainder();
         volScalarField& sigmaTcRMaxField = cloud_.sigmaTcRMax();
         const label nCells = mesh.nCells();
         const bool replicatedCollisionUseActiveCells =
@@ -494,7 +500,8 @@ void noTimeCounter::collide()
         const label nCollisionCells = collisionCells.size();
 
         labelList& nCandidatesPerCell = cloud_.nCandidatesPerCell();
-        cloud_.accumulateCellCostCandidates(nCandidatesPerCell, candidateCellsToClear_);
+        const bool legacyNCandidates = !cloud_.ownedCollisionArrays();
+        cloud_.accumulateCellCostCandidates(candidateCellsToClear_, candidateCountsToClear_);
         clearCandidateCounts(nCandidatesPerCell, nCells);
 
         if
@@ -505,6 +512,7 @@ void noTimeCounter::collide()
          || threadTypeIds_.size() != statsThreads
          || threadCharges_.size() != statsThreads
          || threadCandidateCells_.size() != statsThreads
+         || threadCandidateNs_.size() != statsThreads
         )
         {
             threadWhichSubCell_.setSize(statsThreads);
@@ -513,6 +521,7 @@ void noTimeCounter::collide()
             threadTypeIds_.setSize(statsThreads);
             threadCharges_.setSize(statsThreads);
             threadCandidateCells_.setSize(statsThreads);
+            threadCandidateNs_.setSize(statsThreads);
         }
 
         for (label threadI = 0; threadI < statsThreads; ++threadI)
@@ -522,6 +531,7 @@ void noTimeCounter::collide()
                 threadSubCells_[threadI].setSize(8);
             }
             threadCandidateCells_[threadI].clear();
+            threadCandidateNs_[threadI].clear();
         }
 
         ensureCollisionThreadFastRngs(statsThreads);
@@ -580,18 +590,21 @@ void noTimeCounter::collide()
                 return 0;
             }
 
+            scalar& remainder = cloud_.collisionRemainder(cellI);
             const scalar selectedPairs =
-                collisionSelectionRemainder[cellI]
+                remainder
               + 0.5*nC*(nC - 1)
-               *nParticles[cellI]
+               *cloud_.nParticles(cellI)
                *sigmaTcRMaxField[cellI]
                *cloud_.deltaTValue(cellI)
                /cellVolumes[cellI];
 
             const label nCandidates(selectedPairs);
-            collisionSelectionRemainder[cellI] =
-                selectedPairs - nCandidates;
-            nCandidatesPerCell[cellI] = nCandidates;
+            remainder = selectedPairs - nCandidates;
+            if (legacyNCandidates)
+            {
+                nCandidatesPerCell[cellI] = nCandidates;
+            }
 
             if (nCandidates <= 0)
             {
@@ -604,12 +617,14 @@ void noTimeCounter::collide()
             DynamicList<label>& typeIds = threadTypeIds_[threadI];
             DynamicList<label>& charges = threadCharges_[threadI];
             DynamicList<label>& candidateCells = threadCandidateCells_[threadI];
+            DynamicList<label>& candidateNs = threadCandidateNs_[threadI];
 
             whichSubCell.setSize(nC);
             parcelPtrs.setSize(nC);
             typeIds.setSize(nC);
             charges.setSize(nC);
             candidateCells.append(cellI);
+            candidateNs.append(nCandidates);
 
             label subCellCounts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             label subCellOffsets[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -765,7 +780,6 @@ void noTimeCounter::collide()
                 {
                     const label cellI = collisionCells[idx];
                     localCollisions += processCell(cellI, threadI);
-                    localCandidates += nCandidatesPerCell[cellI];
                 }
             }
             else if (cloud_.openmpCollisionSchedule() == "guided")
@@ -775,7 +789,6 @@ void noTimeCounter::collide()
                 {
                     const label cellI = collisionCells[idx];
                     localCollisions += processCell(cellI, threadI);
-                    localCandidates += nCandidatesPerCell[cellI];
                 }
             }
             else
@@ -785,7 +798,16 @@ void noTimeCounter::collide()
                 {
                     const label cellI = collisionCells[idx];
                     localCollisions += processCell(cellI, threadI);
-                    localCandidates += nCandidatesPerCell[cellI];
+                }
+            }
+
+            // cloudarrays 3c: this thread's candidates (was: the sum of the
+            // per-cell array entries of the cells it processed)
+            {
+                const DynamicList<label>& ns = threadCandidateNs_[threadI];
+                forAll(ns, i)
+                {
+                    localCandidates += ns[i];
                 }
             }
 
@@ -799,13 +821,18 @@ void noTimeCounter::collide()
             const DynamicList<label>& candidateCells =
                 threadCandidateCells_[threadI];
 
+            const DynamicList<label>& candidateNs =
+                threadCandidateNs_[threadI];
+
             forAll(candidateCells, i)
             {
                 candidateCellsToClear_.append(candidateCells[i]);
+                candidateCountsToClear_.append(candidateNs[i]);
             }
         }
 
         label collisionCandidates = sum(threadCandidateCounts);
+        cloud_.setLastCandidateTotal(collisionCandidates);
         label collisions = sum(threadAcceptedCounts);
         const label localCollisionCandidates = collisionCandidates;
         const label localCollisions = collisions;
@@ -962,9 +989,6 @@ void noTimeCounter::collide()
     List<autoPtr<dsmcReaction>>& reactionModels = reactions.reactions();
     const List<List<label>>& pairModelAddressing =
         reactions.pairModelAddressing();
-    const volScalarField& nParticles = cloud_.nParticles();
-    scalarField& collisionSelectionRemainder =
-        cloud_.collisionSelectionRemainder();
     volScalarField& sigmaTcRMaxField = cloud_.sigmaTcRMax();
 
     const bool replicatedCollisionUseActiveCells =
@@ -980,7 +1004,8 @@ void noTimeCounter::collide()
       : cloud_.occupancyOwnedCollisionCells();
 
     labelList& nCandidatesPerCell = cloud_.nCandidatesPerCell();
-    cloud_.accumulateCellCostCandidates(nCandidatesPerCell, candidateCellsToClear_);
+    const bool legacyNCandidates = !cloud_.ownedCollisionArrays();
+    cloud_.accumulateCellCostCandidates(candidateCellsToClear_, candidateCountsToClear_);
     clearCandidateCounts(nCandidatesPerCell, nCells);
 
     if (threadWhichSubCell_.size() < 1)
@@ -1063,17 +1088,20 @@ void noTimeCounter::collide()
 
         const scalar sigmaTcRMax = sigmaTcRMaxField[cellI];
 
+        scalar& remainder = cloud_.collisionRemainder(cellI);
         const scalar selectedPairs =
-            collisionSelectionRemainder[cellI]
-            + 0.5*nC*(nC - 1)*nParticles[cellI]*sigmaTcRMax*deltaT
+            remainder
+            + 0.5*nC*(nC - 1)*cloud_.nParticles(cellI)*sigmaTcRMax*deltaT
             /cellVolume;
 
         const label nCandidates(selectedPairs);
 
-        collisionSelectionRemainder[cellI] =
-            selectedPairs - nCandidates;
+        remainder = selectedPairs - nCandidates;
 
-        nCandidatesPerCell[cellI] = nCandidates;
+        if (legacyNCandidates)
+        {
+            nCandidatesPerCell[cellI] = nCandidates;
+        }
 
         if (nCandidates <= 0)
         {
@@ -1081,6 +1109,7 @@ void noTimeCounter::collide()
         }
 
         candidateCellsToClear_.append(cellI);
+        candidateCountsToClear_.append(nCandidates);
         collisionCandidates += nCandidates;
 
         DynamicList<label>& whichSubCell = threadWhichSubCell_[0];
@@ -1232,6 +1261,7 @@ void noTimeCounter::collide()
     }
 
     cloud_.clearCollisionRngContext();
+    cloud_.setLastCandidateTotal(collisionCandidates);
 
     const label localCollisionCandidates = collisionCandidates;
     const label localCollisions = collisions;

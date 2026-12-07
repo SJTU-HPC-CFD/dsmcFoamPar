@@ -131,9 +131,24 @@ inline Foam::volScalarField& Foam::dsmcCloud::sigmaTcRMax()
 }
 
 
-inline Foam::scalarField& Foam::dsmcCloud::collisionSelectionRemainder()
+inline Foam::scalar& Foam::dsmcCloud::collisionRemainder(const label cellI)
 {
-    return collisionSelectionRemainder_;
+    if (!collisionRemainderOwned_)
+    {
+        return collisionSelectionRemainder_[cellI];
+    }
+
+    const label i = ownedCellIndex_.index(cellI);
+
+    if (i < 0)
+    {
+        FatalErrorInFunction
+            << "collision remainder requested for cell " << cellI
+            << " which this rank does not own (cloudOwnedCollisionArrays)"
+            << exit(FatalError);
+    }
+
+    return collisionSelectionRemainder_[i];
 }
 
 

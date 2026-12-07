@@ -23,11 +23,18 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
+#include "dsmcMeshPageShare.H"
 #include "dsmcCloud.H"
 #include "constants.H"
 #include "zeroGradientFvPatchFields.H"
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <queue>
@@ -47,6 +54,14 @@ namespace
 {
     typedef std::chrono::steady_clock steadyWallClock;
 
+    // memory_opt.md section 19: OpenFOAM v1706 Ostream::operator<<(int64_t)
+    // truncates to the 32-bit label (int64IO.C: os.write(label(i))); print
+    // 64-bit counts through a word instead.
+    inline Foam::word int64Word(const int64_t v)
+    {
+        return Foam::word(std::to_string(v), false);
+    }
+
     thread_local Foam::dsmcFastRng* collisionRngContext = nullptr;
 
     // buildCellOccupancy subphase wall accumulators (§6.4 diagnostics,
@@ -58,6 +73,320 @@ namespace
     Foam::scalar buildOccFillWall = 0.0;
     Foam::label buildOccOrderedHits = 0;
     Foam::label buildOccFallbacks = 0;
+
+    // memory_opt.md 22.2 diagnostics (per rank, reduced in the profile
+    // summary): per-thread count arrays dropped wholesale (madvise) in
+    // fallback builds / after an owner change, builds that saw an owner
+    // change, and the occupancyThreadCountsValidate check statistics.
+    long long buildOccFullZeroCalls = 0;
+    long long buildOccOwnerResets = 0;
+    long long buildOccValidateBuilds = 0;
+    long long buildOccValidateViolations = 0;
+    // cloudarrays 3d: threaded builds in owned-indexed mode, and the parcels
+    // that were found in a cell this rank does not own (expected: none)
+    long long buildOccOwnedBuilds = 0;
+    long long buildOccForeignParcels = 0;
+
+    // memory_opt.md 22b.C: dsmcParcel arena statistics / trim after a DLB
+    // repartition (switches dsmcParcelArenaStats, dsmcParcelArenaTrimAfterRebalance,
+    // dsmcParcelArenaTrimRetainFraction; all default off/0.05).
+    bool arenaStatsOn = false;
+    bool arenaTrimEnabled = false;
+    double arenaTrimRetain = 0.05;
+    long long arenaTrimCalls = 0;
+    long long arenaTrimmedBlocksTotal = 0;
+    double arenaTrimWallTotal = 0.0;
+    Foam::label arenaEventStep = -1;       // time index of the last executed DLB
+    long long arenaEventBase = 0;          // arena block count at that point
+    long long arenaPostEvent[22];          // block allocations since the event, per step
+    int arenaPostEventN = 0;
+    long long arenaLastStats[8] = {0,0,0,0,0,0,0,0}; // blocks, fullyFree, freeBefore, freeAfter, trimmed, mmapBlocks, inUse, (unused)
+    double arenaLastWall = 0.0;
+
+    // memory_opt.md 22.3 F: compaction of the arena after a DLB
+    // (dsmcParcelArenaCompactAfterRebalance, dsmcParcelArenaCompactVerify;
+    // default off).  One record per executed compaction, filled by
+    // compactParcelArena and completed/printed by the DLB hook.
+    bool arenaCompactEnabled = false;
+    bool arenaCompactVerify = false;
+    struct dsmcCompactRep
+    {
+        bool ran = false;
+        const char* skip = "";
+        long long blocksBefore = 0, mmapBlocks = 0, freeBefore = 0, inUse = 0;
+        long long retain = 0, canRemove = 0, evacBlocks = 0, evacFullyFree = 0;
+        long long expected = 0, found = 0, moved = 0, holdersRemapped = 0;
+        long long vmaBefore = 0;
+        long long rssBeforeKiB = 0, rssAfterCompactKiB = 0, hwmKiB = 0;
+        double tPlan = 0, tCollect = 0, tCommit = 0, tCopy = 0, tReplace = 0;
+        double tRemap = 0, tRelease = 0, tVerify = 0, tTotal = 0;
+        int verifyDone = 0, verifyListOk = 1, verifyHoldersOk = 1;
+        // mem22v: coverage of the stuck_ / materialised-cellOccupancy_ /
+        // async-pending branches
+        long long movedStuck = 0;            // moved parcels that carry stuck_
+        long long stuckInCloud0 = -1, stuckInCloud1 = -1;   // verify only
+        long long stuckArenaBefore = -1, stuckArenaAfter = -1;
+        int cellMat = 0;                     // cellOccupancy_ was materialised
+        long long cellChecked = 0, cellBad = 0;   // verify only
+        int testForced = 0;                  // skip forced by the test switch
+        // mem22o
+        double tFinish = 0;                  // free-list rebuild + unmap
+        int fastPath = 0;                    // plan from the parcel pointers
+        long long vmaLimit = 0, vmaEst = 0, vmaDropped = 0, vmaDroppedSeg = 0;
+        long long freeAfter = 0;
+    };
+    // statistics of the in-place return done by arenaCompactFinish (the
+    // ordinary arenaTrim is then not called)
+    Foam::dsmcArenaStats arenaCompactFinishStats;
+    bool arenaCompactFinishValid = false;
+    long long procMaxMapCount()
+    {
+        long long v = 65530;
+        if (std::FILE* f = std::fopen("/proc/sys/vm/max_map_count", "r"))
+        {
+            long long x = 0;
+            if (std::fscanf(f, "%lld", &x) == 1 && x > 0)
+            {
+                v = x;
+            }
+            std::fclose(f);
+        }
+        return v;
+    }
+    // dsmcParcelArenaCompactTestAsyncPending: number of initial compaction
+    // calls that behave as if an async migration were pending (test only)
+    int arenaCompactTestAsyncRemaining = 0;
+    dsmcCompactRep arenaCompactRep;
+    long long arenaCompactCalls = 0;
+    long long arenaCompactMovedTotal = 0;
+    long long arenaCompactVerifyFails = 0;
+    double arenaCompactWallTotal = 0.0;
+
+    // batchcompact 27.7: compaction between the rounds of the batched DLB
+    // migration (dsmcParcelArenaCompactBetweenBatches; default off)
+    bool arenaBatchOn = false;
+    double arenaBatchMinFreeFraction = 0.125;   // free slots / arena slots
+    long long arenaBatchMinFreeSlots = 0;       // absolute floor (MiB -> slots)
+    long long arenaBatchMaxMoveParcels = 0;     // parcels held by the blocks emptied by one event
+
+    // /proc readers for the compaction record (serial point, rare)
+    long long procRssKiB()
+    {
+        long long rssPages = 0;
+        if (std::FILE* f = std::fopen("/proc/self/statm", "r"))
+        {
+            long long a = 0, b = 0;
+            if (std::fscanf(f, "%lld %lld", &a, &b) == 2)
+            {
+                rssPages = b;
+            }
+            std::fclose(f);
+        }
+        return rssPages*4;
+    }
+
+    long long procHwmKiB()
+    {
+        long long v = 0;
+        if (std::FILE* f = std::fopen("/proc/self/status", "r"))
+        {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f))
+            {
+                if (std::strncmp(line, "VmHWM:", 6) == 0)
+                {
+                    v = std::atoll(line + 6);
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+        return v;
+    }
+
+    long long procVmaCount()
+    {
+        long long n = 0;
+        if (std::FILE* f = std::fopen("/proc/self/maps", "r"))
+        {
+            char line[1024];
+            while (std::fgets(line, sizeof(line), f))
+            {
+                ++n;
+            }
+            std::fclose(f);
+        }
+        return n;
+    }
+
+    // One line per rank and executed compaction on stderr (per-rank Info
+    // does not reach the job stdout in replicated-mesh mode).  Called from
+    // the DLB hook after the ordinary trim ran.
+    void arenaCompactReportEvent
+    (
+        const Foam::dsmcArenaStats& trim,
+        const int step,
+        const int rank,
+        const dsmcCompactRep& r,
+        const long long rssAfterTrimKiB,
+        const long long vmaAfter
+    )
+    {
+        std::fprintf
+        (
+            stderr,
+            "ARENA-COMPACT rank=%d step=%d ran=%d skip=%s"
+            " blocksBefore=%lld mmapBlocks=%lld freeBefore=%lld inUse=%lld"
+            " retain=%lld canRemove=%lld evacBlocks=%lld evacFullyFree=%lld"
+            " expectedParcels=%lld foundParcels=%lld moved=%lld"
+            " blocksAfter=%lld freeAfter=%lld trimmedBlocks=%lld"
+            " bytesReturned=%lld vmaBefore=%lld vmaAfter=%lld"
+            " tPlan=%.4f tCollect=%.4f tCommit=%.4f tCopy=%.4f tReplace=%.4f"
+            " tRemap=%.4f tRelease=%.4f tVerify=%.4f tCompact=%.4f tTrim=%.4f"
+            " rssBeforeKiB=%lld rssAfterCompactKiB=%lld rssAfterTrimKiB=%lld"
+            " vmHwmKiB=%lld holdersRemapped=%lld"
+            " verify=%d listOk=%d holdersOk=%d"
+            " movedStuck=%lld stuckInCloud0=%lld stuckInCloud1=%lld"
+            " stuckArenaBefore=%lld stuckArenaAfter=%lld"
+            " cellMat=%d cellChecked=%lld cellBad=%lld testForced=%d"
+            " tFinish=%.4f fastPath=%d vmaLimit=%lld vmaEst=%lld"
+            " vmaDropped=%lld vmaDroppedSeg=%lld freeAfterFinish=%lld\n",
+            rank, step, r.ran ? 1 : 0, r.skip,
+            r.blocksBefore, r.mmapBlocks, r.freeBefore, r.inUse,
+            r.retain, r.canRemove, r.evacBlocks, r.evacFullyFree,
+            r.expected, r.found, r.moved,
+            trim.blocks - trim.trimmedBlocks, trim.freeSlotsAfter,
+            trim.trimmedBlocks,
+            trim.trimmedBlocks*Foam::dsmcParcel::arenaBlockBytes(),
+            r.vmaBefore, vmaAfter,
+            r.tPlan, r.tCollect, r.tCommit, r.tCopy, r.tReplace,
+            r.tRemap, r.tRelease, r.tVerify, r.tTotal, trim.wall,
+            r.rssBeforeKiB, r.rssAfterCompactKiB, rssAfterTrimKiB,
+            r.hwmKiB, r.holdersRemapped,
+            r.verifyDone, r.verifyListOk, r.verifyHoldersOk,
+            r.movedStuck, r.stuckInCloud0, r.stuckInCloud1,
+            r.stuckArenaBefore, r.stuckArenaAfter,
+            r.cellMat, r.cellChecked, r.cellBad, r.testForced,
+            r.tFinish, r.fastPath, r.vmaLimit, r.vmaEst, r.vmaDropped,
+            r.vmaDroppedSeg, r.freeAfter
+        );
+        std::fflush(stderr);
+    }
+
+    // FNV-1a over the bytes of a value
+    inline std::uint64_t fnvMix(std::uint64_t h, const void* d, std::size_t n)
+    {
+        const unsigned char* c = static_cast<const unsigned char*>(d);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            h ^= c[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    // Hash of every field the compaction has to preserve
+    std::uint64_t parcelHash(const Foam::dsmcParcel& p)
+    {
+        std::uint64_t h = 1469598103934665603ULL;
+        const Foam::label ti = p.typeId();
+        const Foam::vector U = p.U();
+        const Foam::vector pos = p.position();
+        const Foam::scalar rwf = p.RWF();
+        const Foam::scalar er = p.ERot();
+        const Foam::label el = p.ELevel();
+        const Foam::label np = p.newParcel();
+        const Foam::label cl = p.classification();
+        const Foam::label cell = p.cell();
+        const Foam::label face = p.face();
+        const Foam::label tf = p.tetFace();
+        const Foam::label tp = p.tetPt();
+        const Foam::scalar sf = p.stepFraction();
+        const Foam::label op = p.origProc();
+        const Foam::label oi = p.origId();
+        h = fnvMix(h, &ti, sizeof(ti));
+        h = fnvMix(h, &U, sizeof(U));
+        h = fnvMix(h, &pos, sizeof(pos));
+        h = fnvMix(h, &rwf, sizeof(rwf));
+        h = fnvMix(h, &er, sizeof(er));
+        h = fnvMix(h, &el, sizeof(el));
+        h = fnvMix(h, &np, sizeof(np));
+        h = fnvMix(h, &cl, sizeof(cl));
+        h = fnvMix(h, &cell, sizeof(cell));
+        h = fnvMix(h, &face, sizeof(face));
+        h = fnvMix(h, &tf, sizeof(tf));
+        h = fnvMix(h, &tp, sizeof(tp));
+        h = fnvMix(h, &sf, sizeof(sf));
+        h = fnvMix(h, &op, sizeof(op));
+        h = fnvMix(h, &oi, sizeof(oi));
+        const auto vl = p.vibLevel();
+        const Foam::label nvl = vl.size();
+        h = fnvMix(h, &nvl, sizeof(nvl));
+        if (nvl)
+        {
+            forAll(vl, i)
+            {
+                const Foam::label level = vl[i];
+                h = fnvMix(h, &level, sizeof(level));
+            }
+        }
+        const bool stuck = p.isStuck();
+        h = fnvMix(h, &stuck, sizeof(stuck));
+        if (stuck)
+        {
+            const Foam::scalarField& wt = p.stuck().wallTemperature();
+            const Foam::vectorField& wv = p.stuck().wallVectors();
+            const Foam::label nwt = wt.size();
+            const Foam::label nwv = wv.size();
+            h = fnvMix(h, &nwt, sizeof(nwt));
+            h = fnvMix(h, &nwv, sizeof(nwv));
+            if (nwt) h = fnvMix(h, wt.cdata(), sizeof(Foam::scalar)*std::size_t(nwt));
+            if (nwv) h = fnvMix(h, wv.cdata(), sizeof(Foam::vector)*std::size_t(nwv));
+        }
+        const bool tr = p.isTracked();
+        h = fnvMix(h, &tr, sizeof(tr));
+        // A1: tracked_ is a pointer that the compaction deep-copies; hash
+        // the tracer state itself as well (a tracked parcel only), so a
+        // shallow or lost copy cannot pass the verification
+        const bool hasTracer = p.hasTracked();
+        h = fnvMix(h, &hasTracer, sizeof(hasTracer));
+        if (hasTracer)
+        {
+            const Foam::dsmcParcel::TrackedParcel& tp = p.tracked();
+            const Foam::label tpi = tp.inPatchId();
+            const bool tsp = tp.storePositions();
+            const Foam::scalar tt0 = tp.initialTime();
+            const Foam::vector tip = tp.initialPosition();
+            const Foam::vector tcp = tp.currentPosition();
+            const Foam::vector tdt = tp.distanceTravelledVector();
+            const Foam::vector tmsd = tp.meanSquaredDisplacementVector();
+            h = fnvMix(h, &tpi, sizeof(tpi));
+            h = fnvMix(h, &tsp, sizeof(tsp));
+            h = fnvMix(h, &tt0, sizeof(tt0));
+            h = fnvMix(h, &tip, sizeof(tip));
+            h = fnvMix(h, &tcp, sizeof(tcp));
+            h = fnvMix(h, &tdt, sizeof(tdt));
+            h = fnvMix(h, &tmsd, sizeof(tmsd));
+        }
+        return h;
+    }
+
+    // Order-sensitive hash of the parcels addressed by an array of pointers
+    std::uint64_t pointerSeqHash(Foam::dsmcParcel* const* data, const Foam::label n)
+    {
+        std::vector<std::uint64_t> eh(std::size_t(n > 0 ? n : 0));
+        #pragma omp parallel for schedule(static)
+        for (Foam::label i = 0; i < n; ++i)
+        {
+            eh[std::size_t(i)] = data[i] ? parcelHash(*data[i]) : 0ULL;
+        }
+        std::uint64_t h = 1469598103934665603ULL;
+        for (std::size_t i = 0; i < eh.size(); ++i)
+        {
+            h = fnvMix(h, &eh[i], sizeof(std::uint64_t));
+        }
+        return h;
+    }
 
     // Overflow-safe cumulative move-detail counters (worklog §11).  The
     // per-step trackingData label counters cannot overflow within one step,
@@ -560,17 +889,38 @@ void Foam::dsmcCloud::printInitialiseTimeStepCalculation
 }
 
 
+void Foam::dsmcCloud::appendAppendedToOccupancyForMove()
+{
+    occupancyOrderedParcels_.append(moveAppendedParcels_);
+    moveAppendedParcels_.clear();
+    occupancyOrderedParcelsValid_ = false;
+}
+
+
+void Foam::dsmcCloud::releaseMoveOrderedParcelsKeepOccupancy()
+{
+    moveOrderedParcels_.clear();
+    moveOrderedThreadOffsets_.clear();
+    moveAppendedParcels_.clear();
+    moveOrderedParcelsValid_ = false;
+}
+
+
 void Foam::dsmcCloud::buildCellOccupancy()
 {
     const steadyWallClock::time_point wallStart = steadyWallClock::now();
     const scalar cpu0 = profileSummary_ ? mesh_.time().elapsedCpuTime() : 0.0;
     const label nCells = mesh_.nCells();
 
-    if (cellOccupancy_.size() != nCells)
-    {
-        cellOccupancy_.setSize(nCells);
-    }
+    // mem24 S2b: the legacy per-cell table cellOccupancy_ is sized only on
+    // the serial path below (and by materializeCellOccupancy()); the flat
+    // OpenMP path returns before it and never touches the table.
 
+    const bool reuseOccupancy =
+        unifyMoveOccupancyView_ && !moveOrderedParcelsValid_
+     && occupancyParcelsComplete_
+     && occupancyOrderedParcels_.size() + moveAppendedParcels_.size() == this->size();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 
@@ -634,15 +984,21 @@ void Foam::dsmcCloud::buildCellOccupancy()
         }
         else
         {
-            gatheredParcels.setSize(nParcels);
-            label parcelI = 0;
-
-            forAllIter(dsmcCloud, *this, iter)
+            if (reuseOccupancy)
             {
-                gatheredParcels[parcelI++] = &iter();
+                appendAppendedToOccupancyForMove();
+                gatheredParcels.transfer(occupancyOrderedParcels_);
             }
-
-            gatheredParcels.setSize(parcelI);
+            else
+            {
+                gatheredParcels.setSize(nParcels);
+                label parcelI = 0;
+                forAllIter(dsmcCloud, *this, iter)
+                {
+                    gatheredParcels[parcelI++] = &iter();
+                }
+                gatheredParcels.setSize(parcelI);
+            }
             generatedThreadOffsets.setSize(ompNumThreads_ + 1, 0);
 
                 for (label threadI = 0; threadI < ompNumThreads_; ++threadI)
@@ -666,7 +1022,7 @@ void Foam::dsmcCloud::buildCellOccupancy()
         const labelList& parcelThreadOffsets = *parcelThreadOffsetsPtr;
         const bool useAppendedParcels = appendedParcelsPtr != nullptr;
 
-        if (useMoveOrderedParcels)
+        if (useMoveOrderedParcels || reuseOccupancy)
         {
             ++buildOccOrderedHits;
         }
@@ -678,9 +1034,9 @@ void Foam::dsmcCloud::buildCellOccupancy()
         // ---- subphase: per-thread count reset ----
         const auto tBuildOccReset0 = steadyWallClock::now();
 
-        if (occupancyThreadCellCounts_.size() != ompNumThreads_)
+        if (occupancyThreadCellCounts_.size() != size_t(ompNumThreads_))
         {
-            occupancyThreadCellCounts_.setSize(ompNumThreads_);
+            occupancyThreadCellCounts_.resize(size_t(ompNumThreads_));
         }
 
         if (occupancyThreadActiveCells_.size() != ompNumThreads_)
@@ -688,40 +1044,135 @@ void Foam::dsmcCloud::buildCellOccupancy()
             occupancyThreadActiveCells_.setSize(ompNumThreads_);
         }
 
+        // memory_opt.md 22.2: the per-thread count arrays are mmap'd
+        // lazy-zero buffers (dsmcLazyZeroLabelArray).  A new/resized array
+        // is all zero without being written.  An array is dropped
+        // wholesale (zeroAll = madvise(MADV_DONTNEED), contents become zero)
+        // when the previous build was a fallback, or after a DLB/manual
+        // owner change so that pages of cells this rank no longer owns do
+        // not stay resident.  Owner version = rebalanceCount +
+        // autoRebalanceCount (the same value dsmcVolFields and the
+        // processor writer use).
+        const label ownerVersion =
+            replicatedMeshActive()
+          ? replicatedMesh_->rebalanceCount()
+          + replicatedMesh_->autoRebalanceCount()
+          : label(0);
+
+        // cloudarrays 3d: owned-indexed count arrays (see the member docs).
+        // The mode needs the replicated mesh to be active (final owned set)
+        // and an index of that set; a change of mode or of the owned set
+        // (generation) makes the arrays meaningless: drop them all.
+        const bool ownedMode =
+            ownedOccupancyCounts_
+         && nCells >= ownedOccupancyMinCells_
+         && replicatedMeshActive()
+         && occupancyOwnedIndex_.valid()
+         && occupancyOwnedIndex_.nOwned() == replicatedMesh_->myCells().size();
+        const label countsLen = ownedMode ? occupancyOwnedIndex_.nOwned() : nCells;
+        const label* const myCellsPtr =
+            ownedMode ? replicatedMesh_->myCells().cdata() : nullptr;
+        const dsmcOwnedCellIndex& ownedIdx = occupancyOwnedIndex_;
+        const bool modeChanged =
+            occupancyCountsGeneration_ >= 0 && ownedMode != occupancyCountsOwnedMode_;
+        const bool ownerChanged =
+            modeChanged
+         || (
+                ownedMode
+              ? (
+                    occupancyCountsGeneration_ >= 0
+                 && occupancyCountsGeneration_ != occupancyOwnedGeneration_
+                )
+              : (
+                    occupancyCountsOwnerVersion_ >= 0
+                 && ownerVersion != occupancyCountsOwnerVersion_
+                )
+            );
+        if (occupancyCountsGeneration_ < 0 || modeChanged)
+        {
+            Info<< "Replicated mesh: owned occupancy counts "
+                << (ownedMode ? "ON" : "OFF")
+                << " (per-thread count arrays of " << countsLen << " entries"
+                << (ownedMode ? ", owned cells" : ", all cells")
+                << ", switch cloudOwnedOccupancyCounts "
+                << ownedOccupancyCounts_ << ", needs nCells >= "
+                << ownedOccupancyMinCells_ << " (cloudOwnedOccupancyMinCells), nCells "
+                << nCells << ", replicated mesh active "
+                << replicatedMeshActive() << ")" << endl;
+        }
+        if (modeChanged)
+        {
+            // different index meaning and length: start from fresh arrays
+            forAll(occupancyThreadCellCounts_, t)
+            {
+                occupancyThreadCellCounts_[t].reset();
+            }
+        }
+        if (occupancyThreadForeignCells_.size() != ompNumThreads_)
+        {
+            occupancyThreadForeignCells_.setSize(ompNumThreads_);
+        }
+        const bool validateCounts = occupancyCountsValidate_;
+        long long validateViolations = 0;
+        long long fullZeroCalls = 0;
+
         // Per-thread reset is thread-disjoint: each thread clears only its
         // own lists (§8.5).
-        #pragma omp parallel for num_threads(ompNumThreads_) schedule(static)
+        #pragma omp parallel for num_threads(ompNumThreads_) schedule(static) \
+            reduction(+:validateViolations, fullZeroCalls)
         for (label threadI = 0; threadI < ompNumThreads_; ++threadI)
         {
-            labelList& localCounts = occupancyThreadCellCounts_[threadI];
+            std::unique_ptr<dsmcLazyZeroLabelArray>& countsPtr =
+                occupancyThreadCellCounts_[threadI];
             DynamicList<label>& localActiveCells =
                 occupancyThreadActiveCells_[threadI];
 
-            if (localCounts.size() != nCells)
+            if (!countsPtr)
             {
-                localCounts.setSize(nCells, 0);
+                countsPtr.reset(new dsmcLazyZeroLabelArray(countsLen));
             }
-            else if (!useMoveOrderedParcels)
+            else if (countsPtr->size() != countsLen)
             {
-                forAll(localCounts, cellI)
-                {
-                    localCounts[cellI] = 0;
-                }
+                countsPtr->resize(countsLen);
+            }
+            else if (!useMoveOrderedParcels || ownerChanged)
+            {
+                countsPtr->zeroAll();
+                ++fullZeroCalls;
             }
             else
             {
+                dsmcLazyZeroLabelArray& localCounts = *countsPtr;
+
                 forAll(localActiveCells, activeI)
                 {
                     localCounts[localActiveCells[activeI]] = 0;
                 }
             }
 
+            if (validateCounts)
+            {
+                // occupancyThreadCountsValidate: after the reset every
+                // element must be zero (reads every page)
+                const dsmcLazyZeroLabelArray& chk = *countsPtr;
+                long long bad = 0;
+                for (label cellI = 0; cellI < countsLen; ++cellI)
+                {
+                    if (chk[cellI] != 0)
+                    {
+                        ++bad;
+                    }
+                }
+                validateViolations += bad;
+            }
+
             localActiveCells.clear();
+            occupancyThreadForeignCells_[threadI].clear();
             localActiveCells.setCapacity
             (
                 min
                 (
-                    nCells,
+                    countsLen,
                     (parcelThreadOffsets[threadI + 1]
                    - parcelThreadOffsets[threadI])
                   + (useAppendedParcels
@@ -732,6 +1183,38 @@ void Foam::dsmcCloud::buildCellOccupancy()
             );
         }
 
+        occupancyCountsOwnerVersion_ = ownerVersion;
+        if (ownedMode)
+        {
+            ++buildOccOwnedBuilds;
+        }
+        occupancyCountsGeneration_ = occupancyOwnedGeneration_;
+        occupancyCountsOwnedMode_ = ownedMode;
+        buildOccFullZeroCalls += fullZeroCalls;
+        if (ownerChanged)
+        {
+            ++buildOccOwnerResets;
+        }
+        if (validateCounts)
+        {
+            ++buildOccValidateBuilds;
+            buildOccValidateViolations += validateViolations;
+            if (validateViolations > 0)
+            {
+                std::fprintf
+                (
+                    stderr,
+                    "occupancyThreadCountsValidate: VIOLATION on rank %d: "
+                    "%lld non-zero entries after the reset phase "
+                    "(build %lld, ownerChanged=%d, orderedParcels=%d)\n",
+                    dsmcMemProfile::rank(), validateViolations,
+                    buildOccValidateBuilds, int(ownerChanged),
+                    int(useMoveOrderedParcels)
+                );
+                std::fflush(stderr);
+            }
+        }
+
         buildOccResetWall += elapsedWallSeconds(tBuildOccReset0);
 
         // ---- subphase: parallel counting ----
@@ -740,44 +1223,24 @@ void Foam::dsmcCloud::buildCellOccupancy()
         #pragma omp parallel num_threads(ompNumThreads_)
         {
             const label threadI = omp_get_thread_num();
-            labelList& localCounts = occupancyThreadCellCounts_[threadI];
+            dsmcLazyZeroLabelArray& localCounts =
+                *occupancyThreadCellCounts_[threadI];
             DynamicList<label>& localActiveCells =
                 occupancyThreadActiveCells_[threadI];
+            DynamicList<label>& foreignCells =
+                occupancyThreadForeignCells_[threadI];
 
-            for
-            (
-                label i = parcelThreadOffsets[threadI];
-                i < parcelThreadOffsets[threadI + 1];
-                ++i
-            )
+            if (!ownedMode)
             {
-                const label cellI = parcels[i]->cell();
-
-                if (cellI >= 0 && cellI < nCells)
-                {
-                    label& count = localCounts[cellI];
-
-                    if (count == 0)
-                    {
-                        localActiveCells.append(cellI);
-                    }
-
-                    ++count;
-                }
-            }
-
-            if (useAppendedParcels)
-            {
-                const DynamicList<dsmcParcel*>& appended = *appendedParcelsPtr;
-
+                // legacy: count in the cell's own slot (global cell index)
                 for
                 (
-                    label i = appendedThreadOffsets[threadI];
-                    i < appendedThreadOffsets[threadI + 1];
+                    label i = parcelThreadOffsets[threadI];
+                    i < parcelThreadOffsets[threadI + 1];
                     ++i
                 )
                 {
-                    const label cellI = appended[i]->cell();
+                    const label cellI = parcels[i]->cell();
 
                     if (cellI >= 0 && cellI < nCells)
                     {
@@ -790,6 +1253,118 @@ void Foam::dsmcCloud::buildCellOccupancy()
 
                         ++count;
                     }
+                }
+
+                if (useAppendedParcels)
+                {
+                    const DynamicList<dsmcParcel*>& appended =
+                        *appendedParcelsPtr;
+
+                    for
+                    (
+                        label i = appendedThreadOffsets[threadI];
+                        i < appendedThreadOffsets[threadI + 1];
+                        ++i
+                    )
+                    {
+                        const label cellI = appended[i]->cell();
+
+                        if (cellI >= 0 && cellI < nCells)
+                        {
+                            label& count = localCounts[cellI];
+
+                            if (count == 0)
+                            {
+                                localActiveCells.append(cellI);
+                            }
+
+                            ++count;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // cloudarrays 3d: the slot is the cell's position among the
+                // owned cells; a parcel in a cell this rank does not own goes
+                // to the foreign list (counted through totalCounts below).
+                // The lookup is remembered while the cell does not change
+                // (consecutive parcels of a thread are mostly NOT in the
+                // same cell: cloud list order), and prefetched ahead (below).
+                label lastCell = -1;
+                label lastSlot = -2;    // -2: cell out of range, -1: not owned
+
+                // Software pipeline: the parcels of a thread are in no cell
+                // order (cloud list order), so each parcel costs a miss on
+                // the parcel, one on the owned-cell record and one on the
+                // count slot.  Prefetch the parcel 24 ahead, the record of
+                // the parcel 12 ahead and the slot of the parcel 6 ahead.
+                auto countRange =
+                [&](dsmcParcel* const* P, const label b, const label e)
+                {
+                    for (label i = b; i < e; ++i)
+                    {
+                        if (i + 24 < e)
+                        {
+                            __builtin_prefetch(P[i + 24], 0, 1);
+                        }
+                        if (i + 12 < e)
+                        {
+                            ownedIdx.prefetch(P[i + 12]->cell());
+                        }
+                        if (i + 6 < e)
+                        {
+                            const label s6 = ownedIdx.index(P[i + 6]->cell());
+                            if (s6 >= 0)
+                            {
+                                __builtin_prefetch(&localCounts[s6], 1, 1);
+                            }
+                        }
+
+                        const label cellI = P[i]->cell();
+
+                        if (cellI != lastCell)
+                        {
+                            lastCell = cellI;
+                            lastSlot =
+                                (cellI >= 0 && cellI < nCells)
+                              ? ownedIdx.index(cellI)
+                              : label(-2);
+                        }
+
+                        if (lastSlot >= 0)
+                        {
+                            label& count = localCounts[lastSlot];
+
+                            if (count == 0)
+                            {
+                                localActiveCells.append(lastSlot);
+                            }
+
+                            ++count;
+                        }
+                        else if (lastSlot == -1)
+                        {
+                            foreignCells.append(cellI);
+                        }
+                    }
+                };
+
+                countRange
+                (
+                    parcels.cdata(),
+                    parcelThreadOffsets[threadI],
+                    parcelThreadOffsets[threadI + 1]
+                );
+
+                if (useAppendedParcels)
+                {
+                    countRange
+                    (
+                        appendedParcelsPtr->cdata(),
+                        appendedThreadOffsets[threadI],
+                        appendedThreadOffsets[threadI + 1]
+                    );
                 }
             }
         }
@@ -824,15 +1399,42 @@ void Foam::dsmcCloud::buildCellOccupancy()
             #pragma omp for schedule(static)
             for (label threadI = 0; threadI < ompNumThreads_; ++threadI)
             {
-                const labelList& localCounts = occupancyThreadCellCounts_[threadI];
+                const dsmcLazyZeroLabelArray& localCounts =
+                    *occupancyThreadCellCounts_[threadI];
                 const DynamicList<label>& activeCells =
                     occupancyThreadActiveCells_[threadI];
 
-                forAll(activeCells, activeI)
+                if (!ownedMode)
                 {
-                    const label cellI = activeCells[activeI];
-                    #pragma omp atomic
-                    totalCounts[cellI] += localCounts[cellI];
+                    forAll(activeCells, activeI)
+                    {
+                        const label cellI = activeCells[activeI];
+                        #pragma omp atomic
+                        totalCounts[cellI] += localCounts[cellI];
+                    }
+                }
+                else
+                {
+                    forAll(activeCells, activeI)
+                    {
+                        const label slotI = activeCells[activeI];
+                        #pragma omp atomic
+                        totalCounts[myCellsPtr[slotI]] += localCounts[slotI];
+                    }
+
+                    // parcels in cells this rank does not own
+                    const DynamicList<label>& foreign =
+                        occupancyThreadForeignCells_[threadI];
+                    forAll(foreign, fI)
+                    {
+                        #pragma omp atomic
+                        totalCounts[foreign[fI]] += 1;
+                    }
+                    if (foreign.size())
+                    {
+                        #pragma omp atomic
+                        buildOccForeignParcels += foreign.size();
+                    }
                 }
             }
         }
@@ -952,53 +1554,50 @@ void Foam::dsmcCloud::buildCellOccupancy()
 
         for (label threadI = 0; threadI < ompNumThreads_; ++threadI)
         {
-            labelList& localCounts = occupancyThreadCellCounts_[threadI];
+            dsmcLazyZeroLabelArray& localCounts =
+                *occupancyThreadCellCounts_[threadI];
             const DynamicList<label>& activeCells =
                 occupancyThreadActiveCells_[threadI];
 
-            forAll(activeCells, activeI)
+            if (!ownedMode)
             {
-                const label cellI = activeCells[activeI];
-                const label count = localCounts[cellI];
-                localCounts[cellI] = nextCellOffsets[cellI];
-                nextCellOffsets[cellI] += count;
+                forAll(activeCells, activeI)
+                {
+                    const label cellI = activeCells[activeI];
+                    const label count = localCounts[cellI];
+                    localCounts[cellI] = nextCellOffsets[cellI];
+                    nextCellOffsets[cellI] += count;
+                }
+            }
+            else
+            {
+                forAll(activeCells, activeI)
+                {
+                    const label slotI = activeCells[activeI];
+                    const label cellI = myCellsPtr[slotI];
+                    const label count = localCounts[slotI];
+                    localCounts[slotI] = nextCellOffsets[cellI];
+                    nextCellOffsets[cellI] += count;
+                }
             }
         }
 
         #pragma omp parallel num_threads(ompNumThreads_)
         {
             const label threadI = omp_get_thread_num();
-            labelList& localOffsets = occupancyThreadCellCounts_[threadI];
+            dsmcLazyZeroLabelArray& localOffsets =
+                *occupancyThreadCellCounts_[threadI];
 
-            for
-            (
-                label i = parcelThreadOffsets[threadI];
-                i < parcelThreadOffsets[threadI + 1];
-                ++i
-            )
+            if (!ownedMode)
             {
-                dsmcParcel* pPtr = parcels[i];
-                const label cellI = pPtr->cell();
-
-                if (cellI >= 0 && cellI < nCells)
-                {
-                    const label slot = localOffsets[cellI]++;
-                    occupancyOrderedParcels_[slot] = pPtr;
-                }
-            }
-
-            if (useAppendedParcels)
-            {
-                const DynamicList<dsmcParcel*>& appended = *appendedParcelsPtr;
-
                 for
                 (
-                    label i = appendedThreadOffsets[threadI];
-                    i < appendedThreadOffsets[threadI + 1];
+                    label i = parcelThreadOffsets[threadI];
+                    i < parcelThreadOffsets[threadI + 1];
                     ++i
                 )
                 {
-                    dsmcParcel* pPtr = appended[i];
+                    dsmcParcel* pPtr = parcels[i];
                     const label cellI = pPtr->cell();
 
                     if (cellI >= 0 && cellI < nCells)
@@ -1007,13 +1606,133 @@ void Foam::dsmcCloud::buildCellOccupancy()
                         occupancyOrderedParcels_[slot] = pPtr;
                     }
                 }
+
+                if (useAppendedParcels)
+                {
+                    const DynamicList<dsmcParcel*>& appended =
+                        *appendedParcelsPtr;
+
+                    for
+                    (
+                        label i = appendedThreadOffsets[threadI];
+                        i < appendedThreadOffsets[threadI + 1];
+                        ++i
+                    )
+                    {
+                        dsmcParcel* pPtr = appended[i];
+                        const label cellI = pPtr->cell();
+
+                        if (cellI >= 0 && cellI < nCells)
+                        {
+                            const label slot = localOffsets[cellI]++;
+                            occupancyOrderedParcels_[slot] = pPtr;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                label lastCell = -1;
+                label lastSlot = -2;    // -2: cell out of range, -1: not owned
+
+                auto placeRange =
+                [&](dsmcParcel* const* P, const label b, const label e)
+                {
+                    for (label i = b; i < e; ++i)
+                    {
+                        if (i + 24 < e)
+                        {
+                            __builtin_prefetch(P[i + 24], 0, 1);
+                        }
+                        if (i + 12 < e)
+                        {
+                            ownedIdx.prefetch(P[i + 12]->cell());
+                        }
+                        if (i + 6 < e)
+                        {
+                            const label s6 = ownedIdx.index(P[i + 6]->cell());
+                            if (s6 >= 0)
+                            {
+                                __builtin_prefetch(&localOffsets[s6], 1, 1);
+                            }
+                        }
+
+                        dsmcParcel* pPtr = P[i];
+                        const label cellI = pPtr->cell();
+
+                        if (cellI != lastCell)
+                        {
+                            lastCell = cellI;
+                            lastSlot =
+                                (cellI >= 0 && cellI < nCells)
+                              ? ownedIdx.index(cellI)
+                              : label(-2);
+                        }
+
+                        if (lastSlot >= 0)
+                        {
+                            const label slot = localOffsets[lastSlot]++;
+                            occupancyOrderedParcels_[slot] = pPtr;
+                        }
+                        else if (lastSlot == -1)
+                        {
+                            // foreign cell: no thread owns a range of it;
+                            // take the next free slot of its (reserved)
+                            // range
+                            label slot;
+                            #pragma omp atomic capture
+                            slot = nextCellOffsets[cellI]++;
+                            occupancyOrderedParcels_[slot] = pPtr;
+                        }
+                    }
+                };
+
+                placeRange
+                (
+                    parcels.cdata(),
+                    parcelThreadOffsets[threadI],
+                    parcelThreadOffsets[threadI + 1]
+                );
+
+                if (useAppendedParcels)
+                {
+                    placeRange
+                    (
+                        appendedParcelsPtr->cdata(),
+                        appendedThreadOffsets[threadI],
+                        appendedThreadOffsets[threadI + 1]
+                    );
+                }
             }
         }
 
         occupancyOrderedParcelsValid_ = true;
         cellOccupancyMaterialized_ = false;
+        if (unifyMoveOccupancyView_)
+        {
+            releaseMoveOrderedParcelsKeepOccupancy();
+            ++unifyMoveReleases_;
+        }
+        occupancyParcelsComplete_ =
+            moveAppendedParcels_.empty() && occupancyOrderedParcels_.size() == this->size();
 
         buildOccFillWall += elapsedWallSeconds(tBuildOccFill0);
+
+        if (ownedMode && occupancyOwnedVerify_)
+        {
+            // cloudOwnedOccupancyVerify: every build, recount the parcels and
+            // check the offsets and the placement (serial; diagnostic)
+            verifyFlatOccupancy("cloudOwnedOccupancyVerify (owned-indexed counts)");
+            // (verifyFlatOccupancy is silent when the view is correct; any
+            // error aborts)
+            static label nOwnedVerified = 0;
+            ++nOwnedVerified;
+            if (nOwnedVerified == 1 || nOwnedVerified % 100 == 0)
+            {
+                Info<< "cloudOwnedOccupancyVerify: " << nOwnedVerified
+                    << " owned-indexed occupancy builds verified" << endl;
+            }
+        }
 
         if (profileSummary_ && profileTimingActive_)
         {
@@ -1025,6 +1744,50 @@ void Foam::dsmcCloud::buildCellOccupancy()
         return;
     }
     #endif
+
+    // mem24 S2c: empty cloud on the OpenMP configuration.  The flat path
+    // above takes every non-empty cloud (nParcels == this->size()), so only
+    // an empty cloud reaches this point; its flat view is trivially empty and
+    // needs no legacy table.  This is the first build of a restart: the
+    // processor checkpoint adds its parcels only afterwards (in
+    // dsmcReplicatedMesh::initialize()), and with nParcels == 0 the serial
+    // branch below used to size cellOccupancy_ to nCells (24 B per cell) and
+    // keep it for the whole run, because no later flat build releases it.
+    // An empty rank during a run (nParcels == 0) takes the same branch.
+    if (openmpEnabled_ && ompNumThreads_ > 1 && nParcels == 0)
+    {
+        occupancyCellOffsets_.setSize(nCells + 1);
+        occupancyCellOffsets_ = label(0);
+        occupancyActiveCells_.setSize(0);
+        occupancyCollisionCells_.setSize(0);
+        occupancyOwnedCollisionCells_.setSize(0);
+        occupancyOrderedParcels_.resize(0);
+
+        occupancyOrderedParcelsValid_ = true;
+        cellOccupancyMaterialized_ = false;
+        if (unifyMoveOccupancyView_)
+        {
+            releaseMoveOrderedParcelsKeepOccupancy();
+            ++unifyMoveReleases_;
+        }
+        occupancyParcelsComplete_ =
+            moveAppendedParcels_.empty() && occupancyOrderedParcels_.size() == this->size();
+
+        if (profileSummary_ && profileTimingActive_)
+        {
+            profileBuildCellOccupancyWall_ += elapsedWallSeconds(wallStart);
+            profileBuildCellOccupancyCpu_ +=
+                mesh_.time().elapsedCpuTime() - cpu0;
+        }
+
+        return;
+    }
+
+    // mem24 S2b: serial path -- the legacy table is built here, so size it now
+    if (cellOccupancy_.size() != nCells)
+    {
+        cellOccupancy_.setSize(nCells);
+    }
 
     forAll(cellOccupancy_, celli)
     {
@@ -1620,6 +2383,13 @@ bool Foam::dsmcCloud::appendReceivedToOccupancy
     {
         dsmcOverlapOccCurrent_ = true;
         occupancyOrderedParcelsValid_ = true;
+        if (unifyMoveOccupancyView_ && !moveOrderedParcelsValid_ && ompNumThreads_ > 1)
+        {
+            moveAppendedParcels_.clear();
+        }
+        occupancyParcelsComplete_ =
+            openmpEnabled_ && ompNumThreads_ > 1 && moveAppendedParcels_.empty()
+         && occupancyOrderedParcels_.size() == this->size();
         return ok;
     };
 
@@ -2033,6 +2803,7 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
     const scalar cpu0 = profileSummary_ ? mesh_.time().elapsedCpuTime() : 0.0;
     const label nCells = mesh_.nCells();
     const label appSize0 = moveAppendedParcels_.size();
+    label expectedAppendedSize = appSize0;
     const label nNew = appSize0 - mark;
     dsmcRxn_.nCalls += 1.0;
 
@@ -2046,7 +2817,7 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
     const bool guard =
         structural
      && preValid
-     && moveOrderedParcelsValid_
+     && (moveOrderedParcelsValid_ || (unifyMoveOccupancyView_ && occupancyParcelsComplete_))
      && mark >= 0
      && nNew >= 0
      && this->size() == preSize + nNew
@@ -2056,9 +2827,19 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
     const char* outcome = "fallback-guard";
     bool current = false;
 
+    auto rebuild = [&]()
+    {
+        const auto releasesBefore = unifyMoveReleases_;
+        buildCellOccupancy();
+        if (unifyMoveReleases_ != releasesBefore)
+        {
+            expectedAppendedSize = 0;
+        }
+    };
+
     if (!guard)
     {
-        buildCellOccupancy();
+        rebuild();
         dsmcRxn_.nFbGuard += 1.0;
     }
     else if (nNew == 0)
@@ -2073,7 +2854,7 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
         }
         else
         {
-            buildCellOccupancy();
+            rebuild();
             dsmcRxn_.nFbGuard += 1.0;
         }
     }
@@ -2084,10 +2865,17 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
 
         if (appendParcelsToOccupancy(newParcels, true))
         {
-            // Full-rebuild exit state of the OMP path: valid=true,
-            // materialized=false (addParticle already cleared the latter).
-            // dsmcOverlapOccCurrent_ is deliberately NOT touched and
-            // moveAppendedParcels_ is NOT cleared (Cloud::move reuses it).
+            if (unifyMoveOccupancyView_ && !moveOrderedParcelsValid_)
+            {
+                // The appended suffix is now in the flat occupancy view.
+                moveAppendedParcels_.setSize(mark);
+                expectedAppendedSize = mark;
+                occupancyParcelsComplete_ = true;
+            }
+            else
+            {
+                occupancyParcelsComplete_ = false;
+            }
             occupancyOrderedParcelsValid_ = true;
 
             const double wall =
@@ -2131,7 +2919,7 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
         }
         else
         {
-            buildCellOccupancy();
+            rebuild();
             dsmcRxn_.nFbThreshold += 1.0;
             outcome = "fallback-threshold";
         }
@@ -2139,7 +2927,7 @@ bool Foam::dsmcCloud::updateOccupancyAfterReactions
 
     if (dsmcRxnAppendValidate_)
     {
-        validateReactionOccupancy(outcome, appSize0);
+        validateReactionOccupancy(outcome, expectedAppendedSize);
     }
 
     return current;
@@ -2425,6 +3213,972 @@ void Foam::dsmcCloud::materializeCellOccupancy()
 }
 
 
+// memory_opt.md 22.3 F -------------------------------------------------
+//
+// Compaction of the parcel arena after a DLB repartition (serial point).
+//
+// Interfaces used (OpenFOAM v1706):
+//   DLListBase::replace(link* oldLink, link* newLink): the new link takes the
+//     old link's list position (prev_/next_, first_/last_), the old link is
+//     deregistered, nElmts_ is unchanged.  v1706 copies prev_/next_ blindly,
+//     so for the first/last element the new link's prev_/next_ would still
+//     hold the old link's "points to itself" end marker; fixed up below.
+//   dsmcParcel::operator new(size_t, void*): placement construction into an
+//     arena slot taken with dsmcParcel::arenaCompactCommit.
+//   dsmcParcel copy constructor: particle(dP) copies mesh/position/cell/face/
+//     stepFraction/tetFace/tetPt/origProc/origId and leaves the list link
+//     default (unregistered); U, RWF, ERot, ELevel, typeId, newParcel,
+//     classification and the inline vibLevel_[] array are copied by value
+//     (A2: no heap block any more); tracked_ (A1: a pointer, null for untracked parcels) and
+//     stuck_ are deep-copied through a new TrackedParcel / StuckParcel.
+//   Explicit destructor on the old parcel (frees its tracked_
+//     and stuck_; A2: vibLevel_ is part of the object)
+//     followed by dsmcParcel::arenaCompactRelease (no operator delete: no
+//     magazine involved).
+void Foam::dsmcCloud::compactParcelArena
+(
+    const double retainFraction,
+    const bool verify
+)
+{
+    dsmcCompactRep& rep = arenaCompactRep;
+    rep = dsmcCompactRep();
+    const steadyWallClock::time_point tAll = steadyWallClock::now();
+    auto lap = [](steadyWallClock::time_point& t)
+    {
+        const steadyWallClock::time_point n = steadyWallClock::now();
+        const double d = std::chrono::duration<double>(n - t).count();
+        t = n;
+        return d;
+    };
+    steadyWallClock::time_point tl = tAll;
+
+    #ifdef _OPENMP
+    if (omp_in_parallel())
+    {
+        rep.skip = "inside parallel region";
+        return;
+    }
+    #endif
+    if (arenaCompactTestAsyncRemaining > 0)
+    {
+        // test switch: behave exactly as if the async migration were pending
+        --arenaCompactTestAsyncRemaining;
+        rep.skip = "async migration pending";
+        rep.testForced = 1;
+        rep.stuckArenaBefore = rep.stuckArenaAfter = dsmcParcel::stuckArenaInUse();
+        return;
+    }
+    if (replicatedMeshActive() && replicatedMesh_->asyncMigrationPending())
+    {
+        rep.skip = "async migration pending";
+        return;
+    }
+
+    rep.vmaBefore = procVmaCount();
+    rep.stuckArenaBefore = dsmcParcel::stuckArenaInUse();
+    rep.cellMat = cellOccupancyMaterialized_ ? 1 : 0;
+    rep.rssBeforeKiB = procRssKiB();
+    rep.hwmKiB = procHwmKiB();
+
+    // Optional deterministic equivalence check: order-sensitive hash of the
+    // whole cloud list and of every pointer holder, before and after.
+    std::uint64_t hList0 = 0, hFlat0 = 0, hMove0 = 0, hApp0 = 0, hCell0 = 0;
+    const bool flatValid =
+        occupancyOrderedParcelsValid_
+     && occupancyOrderedParcels_.size() == this->size();
+    const bool cellValid = cellOccupancyMaterialized_;
+    long long stuckSeen = 0;
+    auto hashAll = [&](std::uint64_t& hl, std::uint64_t& hf, std::uint64_t& hm,
+                       std::uint64_t& ha, std::uint64_t& hc)
+    {
+        hl = 1469598103934665603ULL;
+        stuckSeen = 0;
+        forAllConstIter(dsmcCloud, *this, iter)
+        {
+            const std::uint64_t e = parcelHash(iter());
+            hl = fnvMix(hl, &e, sizeof(e));
+            if (iter().isStuck())
+            {
+                ++stuckSeen;
+            }
+        }
+        hf = flatValid
+          ? pointerSeqHash(occupancyOrderedParcels_.cdata(), occupancyOrderedParcels_.size())
+          : 0;
+        hm = moveOrderedParcelsValid_
+          ? pointerSeqHash(moveOrderedParcels_.cdata(), moveOrderedParcels_.size())
+          : 0;
+        ha = pointerSeqHash(moveAppendedParcels_.cdata(), moveAppendedParcels_.size());
+        hc = 1469598103934665603ULL;
+        if (cellValid)
+        {
+            forAll(cellOccupancy_, c)
+            {
+                const std::uint64_t e =
+                    pointerSeqHash(cellOccupancy_[c].cdata(), cellOccupancy_[c].size());
+                hc = fnvMix(hc, &e, sizeof(e));
+            }
+        }
+    };
+    if (verify)
+    {
+        hashAll(hList0, hFlat0, hMove0, hApp0, hCell0);
+        rep.stuckInCloud0 = stuckSeen;
+        rep.tVerify += lap(tl);
+    }
+    else
+    {
+        lap(tl);
+    }
+
+    // 1. flush the magazines, select the blocks to empty
+    dsmcArenaCompactPlan plan;
+    arenaCompactFinishValid = false;
+    rep.fastPath = flatValid ? 1 : 0;
+    if (flatValid)
+    {
+        // mem22o: slots in use from the parcel pointers (parallel), no walk
+        // over the free list; VMA protection against vm.max_map_count
+        const long long maxMap = procMaxMapCount();
+        rep.vmaLimit = maxMap/2;
+        const char* why = "";
+        const bool okPlan = dsmcParcel::arenaCompactPlanFast
+        (
+            retainFraction, plan,
+            reinterpret_cast<const void* const*>(occupancyOrderedParcels_.cdata()),
+            (long long)(occupancyOrderedParcels_.size()),
+            rep.vmaBefore, rep.vmaLimit, verify, why
+        );
+        rep.tPlan = lap(tl);
+        rep.vmaEst = plan.vmaEstDelta;
+        rep.vmaDropped = plan.vmaDroppedBlocks;
+        rep.vmaDroppedSeg = plan.vmaDroppedSegments;
+        if (!okPlan)
+        {
+            rep.skip = why;
+            rep.tTotal = std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+            return;
+        }
+    }
+    else
+    {
+        dsmcParcel::arenaCompactPlan(retainFraction, plan);
+        rep.tPlan = lap(tl);
+    }
+    rep.blocksBefore = plan.blocksBefore;
+    rep.mmapBlocks = plan.mmapBlocks;
+    rep.freeBefore = plan.freeSlotsBefore;
+    rep.inUse = plan.inUse;
+    rep.retain = plan.retainSlots;
+    rep.canRemove = plan.canRemove;
+    rep.evacBlocks = plan.evacBlocks;
+    rep.evacFullyFree = plan.evacFullyFree;
+    rep.expected = plan.expectedParcels;
+
+    if (plan.evacBlocks == 0)
+    {
+        rep.skip = "no block selected";
+        rep.tTotal = std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+        return;
+    }
+    // every slot in use must be a parcel of this cloud (after the flush)
+    if (!flatValid && plan.inUse != (long long)(this->size()))
+    {
+        rep.skip = "arena in-use slots != cloud size";
+        rep.tTotal = std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+        return;
+    }
+
+    // 2. collect the parcels that live in the selected blocks (no change)
+    std::vector<dsmcParcel*> olds;
+    olds.reserve(size_t(plan.expectedParcels));
+    if (flatValid)
+    {
+        #ifdef _OPENMP
+        const int nT = omp_get_max_threads();
+        #else
+        const int nT = 1;
+        #endif
+        std::vector<std::vector<dsmcParcel*>> part(static_cast<size_t>(nT));
+        #pragma omp parallel num_threads(nT)
+        {
+            #ifdef _OPENMP
+            const int t = omp_get_thread_num();
+            const int nt = omp_get_num_threads();
+            #else
+            const int t = 0, nt = 1;
+            #endif
+            const label n = occupancyOrderedParcels_.size();
+            const label lo = label((static_cast<long long>(n)*t)/nt);
+            const label hi = label((static_cast<long long>(n)*(t + 1))/nt);
+            std::vector<dsmcParcel*>& mine = part[size_t(t)];
+            for (label i = lo; i < hi; ++i)
+            {
+                dsmcParcel* p = occupancyOrderedParcels_[i];
+                if (plan.find(p) >= 0)
+                {
+                    mine.push_back(p);
+                }
+            }
+        }
+        for (size_t t = 0; t < part.size(); ++t)
+        {
+            olds.insert(olds.end(), part[t].begin(), part[t].end());
+        }
+    }
+    else
+    {
+        forAllIter(dsmcCloud, *this, iter)
+        {
+            dsmcParcel* p = &iter();
+            if (plan.find(p) >= 0)
+            {
+                olds.push_back(p);
+            }
+        }
+    }
+    rep.found = (long long)olds.size();
+    {
+        long long ns = 0;
+        for (size_t i = 0; i < olds.size(); ++i)
+        {
+            if (olds[i]->isStuck())
+            {
+                ++ns;
+            }
+        }
+        rep.movedStuck = ns;
+    }
+    rep.tCollect = lap(tl);
+
+    if (rep.found != plan.expectedParcels)
+    {
+        rep.skip = "parcels found in blocks != in-use slots of blocks";
+        rep.tTotal = std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+        return;
+    }
+    const long long nMove = rep.found;
+
+    // 3. restrict the free list to the other blocks and take the targets
+    std::vector<void*> targets(static_cast<size_t>(nMove));
+    const bool okCommit =
+        flatValid
+      ? dsmcParcel::arenaCompactAssign(plan, nMove, targets.data())
+      : dsmcParcel::arenaCompactCommit(plan, nMove, targets.data());
+    if (!okCommit)
+    {
+        rep.skip = "not enough free slots outside the selected blocks";
+        rep.tTotal = std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+        return;
+    }
+    rep.tCommit = lap(tl);
+
+    // 4. copy-construct on the targets (parallel; the old parcels stay
+    //    untouched), then forward table old slot -> new parcel
+    std::vector<dsmcParcel*> news(size_t(nMove), nullptr);
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        news[size_t(i)] = ::new (targets[size_t(i)]) dsmcParcel(*olds[size_t(i)]);
+    }
+    std::vector<dsmcParcel*> fwd
+    (
+        size_t(plan.evacBlocks)*size_t(plan.blockParcels), nullptr
+    );
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        fwd[size_t(plan.find(olds[size_t(i)]))] = news[size_t(i)];
+    }
+    rep.tCopy = lap(tl);
+
+    // 5. replace every old list node by the new one, in place (serial: the
+    //    neighbour pointers of adjacent nodes are updated one after the other)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        DLListBase::link* oldL = olds[size_t(i)];
+        DLListBase::link* newL = news[size_t(i)];
+        this->DLListBase::replace(oldL, newL);
+        // v1706 copies the end markers (first->prev_ == first, last->next_
+        // == last) from the old node; re-point them to the new node
+        if (newL->prev_ == oldL)
+        {
+            newL->prev_ = newL;
+        }
+        if (newL->next_ == oldL)
+        {
+            newL->next_ = newL;
+        }
+    }
+    rep.tReplace = lap(tl);
+
+    // 6. every holder of dsmcParcel*: strict where the holder is valid
+    //    (an unresolved pointer would be a dangling one -> fatal), soft for
+    //    stale-by-design holders
+    long long nRemapped = 0, nUnresolved = 0;
+    auto remapArray = [&](dsmcParcel** data, const label n, const bool strict)
+    {
+        long long rm = 0, un = 0;
+        #pragma omp parallel for schedule(static) reduction(+:rm,un)
+        for (label i = 0; i < n; ++i)
+        {
+            const long long k = plan.find(data[i]);
+            if (k >= 0)
+            {
+                dsmcParcel* np = fwd[size_t(k)];
+                if (np)
+                {
+                    data[i] = np;
+                    ++rm;
+                }
+                else if (strict)
+                {
+                    ++un;
+                }
+            }
+        }
+        nRemapped += rm;
+        nUnresolved += un;
+    };
+    remapArray
+    (
+        occupancyOrderedParcels_.data(), occupancyOrderedParcels_.size(),
+        occupancyOrderedParcelsValid_
+    );
+    remapArray
+    (
+        moveOrderedParcels_.data(), moveOrderedParcels_.size(),
+        moveOrderedParcelsValid_
+    );
+    remapArray
+    (
+        moveAppendedParcels_.data(), moveAppendedParcels_.size(),
+        moveOrderedParcelsValid_
+    );
+    if (cellOccupancyMaterialized_)
+    {
+        long long rm = 0, un = 0;
+        const label nC = cellOccupancy_.size();
+        #pragma omp parallel for schedule(dynamic, 4096) reduction(+:rm,un)
+        for (label c = 0; c < nC; ++c)
+        {
+            DynamicList<dsmcParcel*>& l = cellOccupancy_[c];
+            for (label i = 0; i < l.size(); ++i)
+            {
+                const long long k = plan.find(l[i]);
+                if (k >= 0)
+                {
+                    dsmcParcel* np = fwd[size_t(k)];
+                    if (np)
+                    {
+                        l[i] = np;
+                        ++rm;
+                    }
+                    else
+                    {
+                        ++un;
+                    }
+                }
+            }
+        }
+        nRemapped += rm;
+        nUnresolved += un;
+    }
+    else
+    {
+        // not materialised: contents are stale by design (materialize
+        // clears every list first); drop them so that no stale pointer
+        // into a block that is about to be unmapped survives
+        const label nC = cellOccupancy_.size();
+        #pragma omp parallel for schedule(static)
+        for (label c = 0; c < nC; ++c)
+        {
+            cellOccupancy_[c].clear();
+        }
+    }
+    if (nUnresolved > 0)
+    {
+        FatalErrorInFunction
+            << "dsmcParcel arena compaction: " << int64Word(nUnresolved)
+            << " valid holder pointers refer to a slot that is not a parcel "
+            << "of the cloud list" << exit(FatalError);
+    }
+    rep.holdersRemapped = nRemapped;
+    rep.tRemap = lap(tl);
+
+    // 7. destroy the old parcels (frees tracked_/stuck_), then give their
+    //    slots back; the following arenaTrim returns the emptied blocks
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        olds[size_t(i)]->~dsmcParcel();
+    }
+    bool finOk = true;
+    if (flatValid)
+    {
+        // the emptied blocks are unmapped as a whole: their slots are not
+        // given back one by one
+        rep.tRelease = lap(tl);
+        Foam::dsmcArenaStats fst;
+        const bool okFin = dsmcParcel::arenaCompactFinish(plan, nMove, fst, verify);
+        rep.tFinish = lap(tl);
+        rep.freeAfter = fst.freeSlotsAfter;
+        finOk = okFin;
+        fst.wall = 0.0;     // reported as tFinish
+        arenaCompactFinishStats = fst;
+        arenaCompactFinishValid = true;
+    }
+    else
+    {
+        dsmcParcel::arenaCompactRelease
+        (
+            reinterpret_cast<void* const*>(olds.data()), nMove
+        );
+        rep.tRelease = lap(tl);
+    }
+    rep.moved = nMove;
+    rep.stuckArenaAfter = dsmcParcel::stuckArenaInUse();
+    rep.rssAfterCompactKiB = procRssKiB();
+
+    if (verify)
+    {
+        std::uint64_t hList1, hFlat1, hMove1, hApp1, hCell1;
+        hashAll(hList1, hFlat1, hMove1, hApp1, hCell1);
+        rep.stuckInCloud1 = stuckSeen;
+        if (cellValid)
+        {
+            // full check of the materialised per-cell table: every pointer
+            // must be a live parcel of the cloud list and sit in its cell
+            std::vector<std::uintptr_t> live;
+            live.reserve(size_t(this->size()));
+            forAllConstIter(dsmcCloud, *this, iter)
+            {
+                live.push_back(reinterpret_cast<std::uintptr_t>(&iter()));
+            }
+            std::sort(live.begin(), live.end());
+            long long chk = 0, bad = 0;
+            const label nC = cellOccupancy_.size();
+            #pragma omp parallel for schedule(dynamic, 4096) reduction(+:chk,bad)
+            for (label c = 0; c < nC; ++c)
+            {
+                const DynamicList<dsmcParcel*>& l = cellOccupancy_[c];
+                for (label i = 0; i < l.size(); ++i)
+                {
+                    ++chk;
+                    const std::uintptr_t a =
+                        reinterpret_cast<std::uintptr_t>(l[i]);
+                    if
+                    (
+                        !std::binary_search(live.begin(), live.end(), a)
+                     || l[i]->cell() != c
+                    )
+                    {
+                        ++bad;
+                    }
+                }
+            }
+            if (chk != (long long)(this->size()))
+            {
+                ++bad;      // the table must hold every parcel exactly once
+            }
+            rep.cellChecked = chk;
+            rep.cellBad = bad;
+            if (bad)
+            {
+                ++arenaCompactVerifyFails;
+            }
+        }
+        rep.verifyDone = 1;
+        rep.verifyListOk = (hList0 == hList1) ? 1 : 0;
+        rep.verifyHoldersOk =
+            (hFlat0 == hFlat1 && hMove0 == hMove1 && hApp0 == hApp1 && hCell0 == hCell1 && finOk)
+          ? 1 : 0;
+        if (!rep.verifyListOk || !rep.verifyHoldersOk)
+        {
+            ++arenaCompactVerifyFails;
+        }
+        rep.tVerify += lap(tl);
+    }
+
+    rep.ran = true;
+    rep.tTotal =
+        std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+    ++arenaCompactCalls;
+    arenaCompactMovedTotal += nMove;
+    arenaCompactWallTotal += rep.tTotal - rep.tVerify;
+}
+
+
+// batchcompact 27.7 ----------------------------------------------------
+//
+// Compaction of the parcel arena between the rounds of the batched DLB
+// migration (migrateParticlesBatched).  It is the post-rebalance compaction
+// above (same arena plan, same copy / list replace / remap / finish steps,
+// same verification) run at a point where a net-sender rank already holds
+// the slots of the parcels it has sent and deleted in the earlier rounds.
+//
+// Live holders of dsmcParcel* at this point: the cloud list and the spans
+// handed in (the sender's new ordered view 'kept' and the not yet deleted
+// tail of every per-destination staging list); their union is exactly the
+// cloud, which is checked (span elements == cloud size, arena slots in use
+// == span elements).  Every other holder (moveOrderedParcels_,
+// moveAppendedParcels_, occupancyOrderedParcels_, cellOccupancy_) was
+// invalidated by the first deleteParticle of the migration (flags false,
+// contents stale) and is replaced by the migration tail
+// (takeMoveOrderedParcels / clearMoveOrderedParcels, then
+// buildCellOccupancy) before anybody reads it; the function refuses to run
+// if one of them is still flagged current.  No MPI call, no collective: the
+// decision and the work are local to the rank (all sends and receives of the
+// round are complete, no buffer refers to a parcel).
+bool Foam::dsmcCloud::arenaBatchCompactEnabled() const
+{
+    return arenaBatchOn;
+}
+
+bool Foam::dsmcCloud::arenaBatchCompactTrigger
+(
+    const long long remainingIncoming
+) const
+{
+    if (!arenaBatchOn)
+    {
+        return false;
+    }
+    const long long cap = dsmcParcel::arenaSlotCapacity();
+    if (cap <= 0)
+    {
+        return false;
+    }
+    // free slots beyond the reserve that the compaction keeps anyway: the
+    // retain fraction of the slots in use plus the parcels that the rounds
+    // still to come will receive.  Only what exceeds one block, the absolute
+    // floor and the configured fraction of the arena is worth an event.
+    const long long freeSlots = dsmcParcel::arenaFreeSlotsApprox();
+    const long long inUse = cap - freeSlots;
+    const long long reserve =
+        (long long)std::ceil(arenaTrimRetain*double(inUse)) + remainingIncoming;
+    const long long excess = freeSlots - reserve;
+    const long long blockSlots =
+        dsmcParcel::arenaBlockBytes()/(long long)sizeof(dsmcParcel);
+    return
+        excess >= blockSlots
+     && excess >= arenaBatchMinFreeSlots
+     && double(excess) >= arenaBatchMinFreeFraction*double(cap);
+}
+
+bool Foam::dsmcCloud::compactParcelArenaBatch
+(
+    const std::vector<dsmcParcelSpan>& spans,
+    const long long remainingIncoming,
+    const int round,
+    const int nRounds,
+    double& wall,
+    long long& moved,
+    long long& bytesReturned
+)
+{
+    const bool verify = arenaCompactVerify;
+    dsmcCompactRep rep;
+    wall = 0.0;
+    moved = 0;
+    bytesReturned = 0;
+    const steadyWallClock::time_point tAll = steadyWallClock::now();
+    auto lap = [](steadyWallClock::time_point& t)
+    {
+        const steadyWallClock::time_point n = steadyWallClock::now();
+        const double d = std::chrono::duration<double>(n - t).count();
+        t = n;
+        return d;
+    };
+    steadyWallClock::time_point tl = tAll;
+    long long spanElems = 0;
+    for (size_t k = 0; k < spans.size(); ++k)
+    {
+        spanElems += spans[k].n;
+    }
+    long long blocksAfter = 0;
+    long long vmaAfter = 0;
+    long long rssAfterKiB = 0;
+    bool didRun = false;
+    const int rank = replicatedMeshActive() ? int(replicatedMesh().myRank()) : 0;
+    const int step = int(mesh_.time().timeIndex());
+
+    auto report = [&]()
+    {
+        rep.tTotal =
+            std::chrono::duration<double>(steadyWallClock::now() - tAll).count();
+        wall = rep.tTotal;
+        std::fprintf
+        (
+            stderr,
+            "ARENA-COMPACT-BATCH rank=%d step=%d round=%d nRounds=%d ran=%d skip=%s"
+            " cloud=%lld spanElems=%lld remainingIncoming=%lld"
+            " blocksBefore=%lld mmapBlocks=%lld freeBefore=%lld inUse=%lld"
+            " retain=%lld canRemove=%lld evacBlocks=%lld evacFullyFree=%lld"
+            " expectedParcels=%lld foundParcels=%lld moved=%lld"
+            " blocksAfter=%lld freeAfter=%lld trimmedBlocks=%lld bytesReturned=%lld"
+            " vmaBefore=%lld vmaAfter=%lld vmaDropped=%lld"
+            " tPlan=%.4f tCollect=%.4f tCommit=%.4f tCopy=%.4f tReplace=%.4f"
+            " tRemap=%.4f tRelease=%.4f tFinish=%.4f tVerify=%.4f tTotal=%.4f"
+            " rssBeforeKiB=%lld rssAfterKiB=%lld holdersRemapped=%lld"
+            " verify=%d listOk=%d holdersOk=%d\n",
+            rank, step, round, nRounds, rep.ran ? 1 : 0, rep.skip,
+            (long long)this->size(), spanElems, remainingIncoming,
+            rep.blocksBefore, rep.mmapBlocks, rep.freeBefore, rep.inUse,
+            rep.retain, rep.canRemove, rep.evacBlocks, rep.evacFullyFree,
+            rep.expected, rep.found, rep.moved,
+            blocksAfter, rep.freeAfter, bytesReturned/dsmcParcel::arenaBlockBytes(),
+            bytesReturned, rep.vmaBefore, vmaAfter, rep.vmaDropped,
+            rep.tPlan, rep.tCollect, rep.tCommit, rep.tCopy, rep.tReplace,
+            rep.tRemap, rep.tRelease, rep.tFinish, rep.tVerify, rep.tTotal,
+            rep.rssBeforeKiB, rssAfterKiB, rep.holdersRemapped,
+            rep.verifyDone, rep.verifyListOk, rep.verifyHoldersOk
+        );
+        std::fflush(stderr);
+    };
+
+    #ifdef _OPENMP
+    if (omp_in_parallel())
+    {
+        rep.skip = "inside parallel region";
+        report();
+        return false;
+    }
+    #endif
+    if (replicatedMeshActive() && replicatedMesh_->asyncMigrationPending())
+    {
+        rep.skip = "async migration pending";
+        report();
+        return false;
+    }
+    if
+    (
+        moveOrderedParcelsValid_
+     || occupancyOrderedParcelsValid_
+     || cellOccupancyMaterialized_
+    )
+    {
+        rep.skip = "a cached parcel view is still current";
+        report();
+        return false;
+    }
+    if (spanElems != (long long)(this->size()))
+    {
+        rep.skip = "span elements != cloud size";
+        report();
+        return false;
+    }
+
+    rep.vmaBefore = procVmaCount();
+    rep.rssBeforeKiB = procRssKiB();
+
+    // optional equivalence check: order-sensitive content hash of the cloud
+    // list and of every span, before and after (the pointers change, the
+    // parcel contents and the order must not)
+    std::uint64_t hList0 = 0;
+    std::vector<std::uint64_t> hSpan0(spans.size(), 0ULL);
+    auto hashAll = [&](std::uint64_t& hl, std::vector<std::uint64_t>& hs)
+    {
+        hl = 1469598103934665603ULL;
+        forAllConstIter(dsmcCloud, *this, iter)
+        {
+            const std::uint64_t e = parcelHash(iter());
+            hl = fnvMix(hl, &e, sizeof(e));
+        }
+        for (size_t k = 0; k < spans.size(); ++k)
+        {
+            hs[k] =
+                pointerSeqHash
+                (
+                    reinterpret_cast<Foam::dsmcParcel* const*>(spans[k].data),
+                    Foam::label(spans[k].n)
+                );
+        }
+    };
+    if (verify)
+    {
+        hashAll(hList0, hSpan0);
+        // the spans must be exactly the set of parcels of the list
+        std::vector<std::uintptr_t> live;
+        live.reserve(size_t(this->size()));
+        forAllConstIter(dsmcCloud, *this, iter)
+        {
+            live.push_back(reinterpret_cast<std::uintptr_t>(&iter()));
+        }
+        std::sort(live.begin(), live.end());
+        long long notInList = 0;
+        for (size_t k = 0; k < spans.size(); ++k)
+        {
+            const std::uintptr_t* pp =
+                reinterpret_cast<const std::uintptr_t*>(spans[k].data);
+            #pragma omp parallel for schedule(static) reduction(+:notInList)
+            for (long long i = 0; i < spans[k].n; ++i)
+            {
+                if (!std::binary_search(live.begin(), live.end(), pp[i]))
+                {
+                    ++notInList;
+                }
+            }
+        }
+        if (notInList)
+        {
+            FatalErrorInFunction
+                << "batch compaction verify: " << int64Word(notInList)
+                << " span pointers are not parcels of the cloud list"
+                << exit(FatalError);
+        }
+        rep.tVerify += lap(tl);
+    }
+    else
+    {
+        lap(tl);
+    }
+
+    // 1. flush the magazines, select the blocks to empty (sparsest first,
+    //    bounded by the free slots beyond what the later rounds fill and by
+    //    the parcels the selected blocks may hold)
+    dsmcArenaCompactPlan plan;
+    const long long maxMap = procMaxMapCount();
+    rep.vmaLimit = maxMap/2;
+    const char* why = "";
+    const bool okPlan = dsmcParcel::arenaCompactPlanFastSpans
+    (
+        arenaTrimRetain, remainingIncoming, arenaBatchMaxMoveParcels, plan,
+        spans.data(), int(spans.size()), rep.vmaBefore, rep.vmaLimit, verify, why
+    );
+    rep.tPlan = lap(tl);
+    rep.vmaEst = plan.vmaEstDelta;
+    rep.vmaDropped = plan.vmaDroppedBlocks;
+    rep.blocksBefore = plan.blocksBefore;
+    rep.mmapBlocks = plan.mmapBlocks;
+    rep.freeBefore = plan.freeSlotsBefore;
+    rep.inUse = plan.inUse;
+    rep.retain = plan.retainSlots;
+    rep.canRemove = plan.canRemove;
+    rep.evacBlocks = plan.evacBlocks;
+    rep.evacFullyFree = plan.evacFullyFree;
+    rep.expected = plan.expectedParcels;
+    blocksAfter = plan.blocksBefore;
+    rep.freeAfter = plan.freeSlotsBefore;
+    if (!okPlan)
+    {
+        rep.skip = why;
+        report();
+        return false;
+    }
+    if (plan.evacBlocks == 0)
+    {
+        rep.skip = "no block selected";
+        report();
+        return false;
+    }
+
+    // 2. collect the parcels that live in the selected blocks (no change)
+    std::vector<dsmcParcel*> olds;
+    olds.reserve(size_t(plan.expectedParcels));
+    {
+        #ifdef _OPENMP
+        const int nT = omp_get_max_threads();
+        #else
+        const int nT = 1;
+        #endif
+        std::vector<std::vector<dsmcParcel*>> part(static_cast<size_t>(nT));
+        #pragma omp parallel num_threads(nT)
+        {
+            #ifdef _OPENMP
+            const int t = omp_get_thread_num();
+            #else
+            const int t = 0;
+            #endif
+            std::vector<dsmcParcel*>& mine = part[size_t(t)];
+            for (size_t k = 0; k < spans.size(); ++k)
+            {
+                dsmcParcel* const* ptrs =
+                    reinterpret_cast<dsmcParcel* const*>(spans[k].data);
+                const long long ns = spans[k].n;
+                #pragma omp for schedule(static) nowait
+                for (long long i = 0; i < ns; ++i)
+                {
+                    dsmcParcel* p = ptrs[i];
+                    if (plan.find(p) >= 0)
+                    {
+                        mine.push_back(p);
+                    }
+                }
+            }
+        }
+        for (size_t t = 0; t < part.size(); ++t)
+        {
+            olds.insert(olds.end(), part[t].begin(), part[t].end());
+        }
+    }
+    rep.found = (long long)olds.size();
+    {
+        long long ns = 0;
+        for (size_t i = 0; i < olds.size(); ++i)
+        {
+            if (olds[i]->isStuck())
+            {
+                ++ns;
+            }
+        }
+        rep.movedStuck = ns;
+    }
+    rep.tCollect = lap(tl);
+    if (rep.found != plan.expectedParcels)
+    {
+        rep.skip = "parcels found in blocks != in-use slots of blocks";
+        report();
+        return false;
+    }
+    const long long nMove = rep.found;
+
+    // 3. take the target slots (free slots of the blocks that stay)
+    std::vector<void*> targets(static_cast<size_t>(nMove));
+    if (!dsmcParcel::arenaCompactAssign(plan, nMove, targets.data()))
+    {
+        rep.skip = "not enough free slots outside the selected blocks";
+        report();
+        return false;
+    }
+    rep.tCommit = lap(tl);
+
+    // 4. copy-construct on the targets (parallel; the old parcels stay
+    //    untouched), then forward table old slot -> new parcel
+    std::vector<dsmcParcel*> news(size_t(nMove), nullptr);
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        news[size_t(i)] = ::new (targets[size_t(i)]) dsmcParcel(*olds[size_t(i)]);
+    }
+    std::vector<dsmcParcel*> fwd
+    (
+        size_t(plan.evacBlocks)*size_t(plan.blockParcels), nullptr
+    );
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        fwd[size_t(plan.find(olds[size_t(i)]))] = news[size_t(i)];
+    }
+    rep.tCopy = lap(tl);
+
+    // 5. replace every old list node by the new one, in place (serial)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        DLListBase::link* oldL = olds[size_t(i)];
+        DLListBase::link* newL = news[size_t(i)];
+        this->DLListBase::replace(oldL, newL);
+        if (newL->prev_ == oldL)
+        {
+            newL->prev_ = newL;
+        }
+        if (newL->next_ == oldL)
+        {
+            newL->next_ = newL;
+        }
+    }
+    rep.tReplace = lap(tl);
+
+    // 6. remap every live holder (the spans): strict, an unresolved
+    //    pointer would dangle
+    long long nRemapped = 0, nUnresolved = 0;
+    for (size_t k = 0; k < spans.size(); ++k)
+    {
+        dsmcParcel** data =
+            const_cast<dsmcParcel**>
+            (
+                reinterpret_cast<dsmcParcel* const*>(spans[k].data)
+            );
+        const long long ns = spans[k].n;
+        long long rm = 0, un = 0;
+        #pragma omp parallel for schedule(static) reduction(+:rm,un)
+        for (long long i = 0; i < ns; ++i)
+        {
+            const long long q = plan.find(data[i]);
+            if (q >= 0)
+            {
+                dsmcParcel* np = fwd[size_t(q)];
+                if (np)
+                {
+                    data[i] = np;
+                    ++rm;
+                }
+                else
+                {
+                    ++un;
+                }
+            }
+        }
+        nRemapped += rm;
+        nUnresolved += un;
+    }
+    if (nUnresolved > 0)
+    {
+        FatalErrorInFunction
+            << "dsmcParcel arena batch compaction: " << int64Word(nUnresolved)
+            << " live pointers refer to a slot that is not a parcel "
+            << "of the cloud list" << exit(FatalError);
+    }
+    rep.holdersRemapped = nRemapped;
+    rep.tRemap = lap(tl);
+
+    // 7. destroy the old parcels (frees tracked_/stuck_), then rebuild the
+    //    free list and unmap the emptied blocks
+    #pragma omp parallel for schedule(static)
+    for (long long i = 0; i < nMove; ++i)
+    {
+        olds[size_t(i)]->~dsmcParcel();
+    }
+    rep.tRelease = lap(tl);
+    Foam::dsmcArenaStats fst;
+    const bool okFin = dsmcParcel::arenaCompactFinish(plan, nMove, fst, verify);
+    rep.tFinish = lap(tl);
+    rep.freeAfter = fst.freeSlotsAfter;
+    blocksAfter = fst.blocks - fst.trimmedBlocks;
+    bytesReturned = fst.trimmedBlocks*dsmcParcel::arenaBlockBytes();
+    rep.moved = nMove;
+    moved = nMove;
+    rssAfterKiB = procRssKiB();
+    vmaAfter = procVmaCount();
+
+    if (verify)
+    {
+        std::uint64_t hList1 = 0;
+        std::vector<std::uint64_t> hSpan1(spans.size(), 0ULL);
+        hashAll(hList1, hSpan1);
+        rep.verifyDone = 1;
+        rep.verifyListOk = (hList0 == hList1) ? 1 : 0;
+        bool spansOk = okFin;
+        for (size_t k = 0; k < spans.size(); ++k)
+        {
+            if (hSpan0[k] != hSpan1[k])
+            {
+                spansOk = false;
+            }
+        }
+        rep.verifyHoldersOk = spansOk ? 1 : 0;
+        if (!rep.verifyListOk || !rep.verifyHoldersOk)
+        {
+            ++arenaCompactVerifyFails;
+            FatalErrorInFunction
+                << "batch compaction verify failed: list hash "
+                << (rep.verifyListOk ? "ok" : "DIFFERS") << ", holders "
+                << (rep.verifyHoldersOk ? "ok" : "DIFFER") << " (round "
+                << round << ")" << exit(FatalError);
+        }
+        rep.tVerify += lap(tl);
+    }
+
+    rep.ran = true;
+    didRun = true;
+    ++arenaCompactCalls;
+    arenaCompactMovedTotal += nMove;
+    report();
+    return didRun;
+}
+
+
 void Foam::dsmcCloud::relocateStuckParcels()
 {
     forAllIter(dsmcCloud, *this, iter)
@@ -2443,14 +4197,28 @@ void Foam::dsmcCloud::relocateStuckParcels()
 }
 
 
+void Foam::dsmcCloud::noteOwnedCellsChanged(const labelList& ownedAscending)
+{
+    if (!ownedOccupancyCounts_)
+    {
+        return;
+    }
+
+    occupancyOwnedIndex_.build(ownedAscending, mesh_.nCells());
+    ++occupancyOwnedGeneration_;
+}
+
+
 void Foam::dsmcCloud::buildCellOccupancyFromScratch()
 {
+    // mem24 S2b: drop the legacy table; buildCellOccupancy() sizes it again
+    // only if the serial path (or a materialisation) needs it
     cellOccupancy_.clear();
-    cellOccupancy_.setSize(mesh_.nCells());
 
-    nCandidatesPerCell_.setSize(mesh_.nCells(), 0);
-    moveItersPerCell_.setSize(mesh_.nCells(), 0);
-    moveItersPerCellCumulative_.setSize(mesh_.nCells(), 0);
+    if (!ownedCollisionArrays_)
+    {
+        nCandidatesPerCell_.setSize(mesh_.nCells(), 0);
+    }
 
     buildCellOccupancy();
     relocateStuckParcels();
@@ -2459,15 +4227,131 @@ void Foam::dsmcCloud::buildCellOccupancyFromScratch()
 
 void Foam::dsmcCloud::buildCollisionSelectionRemainderFromScratch()
 {
+    collisionRemainderOwned_ = false;
+    ownedCellIndex_.clear();
     collisionSelectionRemainder_.clear();
     collisionSelectionRemainder_.setSize(mesh_.nCells());
 
     // Initialise the collision selection remainder to a random value between 0
-    // and 1.
+    // and 1.  (cloudarrays 3c: all nCells values are drawn, in cell order,
+    // exactly as before, so that the random stream is unchanged; the owned
+    // array keeps the owned subset below.)
     forAll(collisionSelectionRemainder_, cO)
     {
         collisionSelectionRemainder_[cO] = rndGen_.sample01<scalar>();
     }
+
+    // when the replicated mesh already knows the owned cells (filtered read /
+    // in-solver fill paths) compact now; otherwise its initialize() does it
+    adoptOwnedCollisionRemainder(false);
+}
+
+
+bool Foam::dsmcCloud::ownedCollisionArraysSupported(const bool log)
+{
+    const char* why = nullptr;
+    const dictionary& cd = mesh_.time().controlDict();
+
+    if (!ownedCollisionArrays_)
+    {
+        why = "cloudOwnedCollisionArrays false";
+    }
+    else if (!replicatedMeshActive())
+    {
+        why = "replicated mesh not active (single rank or off)";
+    }
+    else if
+    (
+        !cd.lookupOrDefault<bool>("replicatedMeshCollisionStateMigrate", true)
+    )
+    {
+        // the owned remainder of a newly owned cell can only come from the
+        // old owner (27.3); without the migration there is no value for it
+        why = "replicatedMeshCollisionStateMigrate false";
+    }
+    else if (replicatedMesh_->migrateInterval() != 1)
+    {
+        why = "replicatedMeshMigrateInterval != 1 (parcels may sit in "
+              "non-owned cells at collision time)";
+    }
+    else if
+    (
+        cd.lookupOrDefault<bool>("replicatedMeshCollisionUseActiveCells", false)
+    )
+    {
+        why = "replicatedMeshCollisionUseActiveCells true (collides "
+              "non-owned cells)";
+    }
+    else if (replicatedMesh_->offloadEnabled())
+    {
+        why = "collision offload enabled";
+    }
+
+    if (log && why)
+    {
+        Info<< "Replicated mesh: owned collision remainder OFF (" << why
+            << "); full-mesh storage" << endl;
+    }
+
+    return why == nullptr;
+}
+
+
+void Foam::dsmcCloud::adoptOwnedCollisionRemainder(const bool log)
+{
+    if (collisionRemainderOwned_)
+    {
+        // an owner change goes through setOwnedCollisionRemainder()
+        return;
+    }
+
+    if (!ownedCollisionArraysSupported(log))
+    {
+        return;
+    }
+
+    const labelList& owned = replicatedMesh_->myCells();
+    const label nCells = mesh_.nCells();
+
+    if (collisionSelectionRemainder_.size() != nCells)
+    {
+        // not built yet: buildCollisionSelectionRemainderFromScratch()
+        // calls this again after the full array exists
+        return;
+    }
+
+    scalarField compact(owned.size());
+    forAll(owned, i)
+    {
+        compact[i] = collisionSelectionRemainder_[owned[i]];
+    }
+    collisionSelectionRemainder_.transfer(compact);
+    ownedCellIndex_.build(owned, nCells);
+    collisionRemainderOwned_ = true;
+
+    Info<< "Replicated mesh: owned collision remainder ON ("
+        << owned.size() << " of " << nCells << " cells on this rank, "
+        << "index " << ownedCellIndex_.bytes()/1024 << " KiB)" << endl;
+}
+
+
+void Foam::dsmcCloud::setOwnedCollisionRemainder
+(
+    const labelList& ownedAscending,
+    const scalarField& values
+)
+{
+    if (!collisionRemainderOwned_ || values.size() != ownedAscending.size())
+    {
+        FatalErrorInFunction
+            << "setOwnedCollisionRemainder: owned mode "
+            << collisionRemainderOwned_ << ", " << values.size()
+            << " values for " << ownedAscending.size() << " cells"
+            << exit(FatalError);
+    }
+
+    collisionSelectionRemainder_ = values;
+    ownedCellIndex_.build(ownedAscending, mesh_.nCells());
 }
 
 
@@ -2507,11 +4391,38 @@ void Foam::dsmcCloud::refreshTrackerUsage()
             }
         }
     }
+
+    // memory_opt.md 22b.B: the face-flux arrays exist only while a
+    // dsmcFluxSurface field needs them (no-op with
+    // dsmcFaceTrackerAlwaysAllocate true)
+    trackingInfo_.setActive(trackerActive_);
+}
+
+
+void Foam::dsmcCloud::allocateElectronLists()
+{
+    const label nCells = mesh_.nCells();
+
+    if (rhoNMeanElectron_.size() == nCells)
+    {
+        return;
+    }
+
+    rhoNMeanElectron_.setSize(nCells, 0.0);
+    rhoMMeanElectron_.setSize(nCells, 0.0);
+    rhoMMean_.setSize(nCells, 0.0);
+    momentumMeanElectron_.setSize(nCells, vector::zero);
+    momentumMean_.setSize(nCells, vector::zero);
+    linearKEMeanElectron_.setSize(nCells, 0.0);
+    electronTemperature_.setSize(nCells, 0.0);
+    cellVelocity_.setSize(nCells, vector::zero);
 }
 
 
 void Foam::dsmcCloud::removeElectrons()
 {
+    allocateElectronLists();
+
     forAll(cellOccupancy_, c)
     {
         const DynamicList<dsmcParcel*>& molsInCell = cellOccupancy_[c];
@@ -2549,6 +4460,8 @@ void Foam::dsmcCloud::removeElectrons()
 
 void Foam::dsmcCloud::addElectrons()
 {
+    allocateElectronLists();
+
     label electronTypeId = -1;
 
     //- find electron typeId
@@ -2778,6 +4691,7 @@ void Foam::dsmcCloud::invalidateParcelTraversalCaches()
     // other threads are still reading the current-step occupancy snapshot.
     moveOrderedParcelsValid_ = false;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 }
@@ -2787,7 +4701,7 @@ void Foam::dsmcCloud::addParticle(dsmcParcel* pPtr)
 {
     Cloud<dsmcParcel>::addParticle(pPtr);
 
-    if (moveOrderedParcelsValid_)
+    if (moveOrderedParcelsValid_ || (unifyMoveOccupancyView_ && occupancyParcelsComplete_))
     {
         moveAppendedParcels_.append(pPtr);
         occupancyOrderedParcelsValid_ = false;
@@ -2825,7 +4739,7 @@ void Foam::dsmcCloud::addNewParcel
     const label typeId,
     const label newParcel,
     const label classification,
-    const labelList& vibLevel
+    const UList<label>& vibLevel
 )
 {
     if
@@ -2897,7 +4811,7 @@ void Foam::dsmcCloud::addNewStuckParcel
     const label typeId,
     const label newParcel,
     const label classification,
-    const labelList& vibLevel,
+    const UList<label>& vibLevel,
     const scalarField& wallTemperature,
     const vectorField& wallVectors
 )
@@ -3164,9 +5078,19 @@ Foam::dsmcCloud::dsmcCloud
     offDist_(),
     offSafeDist_(),
     offDistBuildWall_(0.0),
-    nCandidatesPerCell_(mesh_.nCells(), 0),
-    moveItersPerCell_(mesh_.nCells(), 0),
-    moveItersPerCellCumulative_(mesh_.nCells(), 0),
+    ownedCollisionArrays_
+    (
+        (
+            Foam::dsmcMemProfile::mark("cloud ctor: before nCandidatesPerCell_ (bases, dictionaries, coordinate system, porous model done)"),
+            mesh_.time().controlDict().lookupOrDefault<bool>
+            (
+                "cloudOwnedCollisionArrays",
+                true
+            )
+        )
+    ),
+    lastCandidateTotal_(0),
+    nCandidatesPerCell_(ownedCollisionArrays_ ? label(0) : mesh_.nCells(), 0),
     moveOrderedParcels_(),
     moveOrderedThreadOffsets_(),
     moveOrderedParcelsValid_(false),
@@ -3205,6 +5129,10 @@ Foam::dsmcCloud::dsmcCloud
     profilePostTrackingCleanCpu_(0.0),
     profilePostBoundaryMeasCleanCpu_(0.0),
     profilePostCellMeasCleanCpu_(0.0),
+    unifyMoveOccupancyView_(controlDict_.lookupOrDefault<bool>("dsmcCloudUnifyMoveOccupancyView", true)),
+    memProfileVmaTags_(dsmcMemProfile::enabled()
+        && controlDict_.lookupOrDefault<bool>("dsmcMemProfileVmaTags", false)
+        && !(std::getenv("NOMEMPROF") && std::strcmp(std::getenv("NOMEMPROF"), "1") == 0)),
     occupancyOrderedParcels_(),
     occupancyCellOffsets_(),
     occupancyActiveCells_(),
@@ -3213,21 +5141,46 @@ Foam::dsmcCloud::dsmcCloud
     occupancyOrderedParcelsValid_(false),
     cellOccupancyMaterialized_(true),
     occupancyThreadCellCounts_(),
+    occupancyCountsOwnerVersion_(-1),
+    occupancyCountsValidate_
+    (
+        controlDict_.lookupOrDefault<bool>("occupancyThreadCountsValidate", false)
+    ),
+    ownedOccupancyCounts_
+    (
+        controlDict_.lookupOrDefault<bool>("cloudOwnedOccupancyCounts", false)
+    ),
+    ownedOccupancyMinCells_
+    (
+        controlDict_.lookupOrDefault<label>("cloudOwnedOccupancyMinCells", 2000000)
+    ),
+    occupancyOwnedVerify_
+    (
+        controlDict_.lookupOrDefault<bool>("cloudOwnedOccupancyVerify", false)
+    ),
+    occupancyOwnedIndex_(),
+    occupancyOwnedGeneration_(0),
+    occupancyCountsGeneration_(-1),
+    occupancyCountsOwnedMode_(false),
+    occupancyThreadForeignCells_(),
     occupancyThreadActiveCells_(),
     cellOccupancy_(),
-    rhoNMeanElectron_(mesh_.nCells(), 0.0),
-    rhoMMeanElectron_(mesh_.nCells(), 0.0),
-    rhoMMean_(mesh_.nCells(), 0.0),
-    momentumMeanElectron_(mesh_.nCells(), vector::zero),
-    momentumMean_(mesh_.nCells(), vector::zero),
-    linearKEMeanElectron_(mesh_.nCells(), 0.0),
-    electronTemperature_(mesh_.nCells(), 0.0),
-    cellVelocity_(mesh_.nCells(), vector::zero),
+    rhoNMeanElectron_
+    (
+        (Foam::dsmcMemProfile::mark("cloud ctor: before rhoNMeanElectron_ (3 per-cell label lists, profile/occupancy members done)"), scalarList())
+    ),
+    rhoMMeanElectron_(),
+    rhoMMean_(),
+    momentumMeanElectron_(),
+    momentumMean_(),
+    linearKEMeanElectron_(),
+    electronTemperature_(),
+    cellVelocity_(),
     sigmaTcRMax_
     (
         IOobject
         (
-            this->name() + "SigmaTcRMax",
+            (Foam::dsmcMemProfile::mark("cloud ctor: before sigmaTcRMax_ (8 rho/momentum/velocity lists left empty: allocated on first use by removeElectrons/addElectrons)"), this->name() + "SigmaTcRMax"),
             mesh_.time().timeName(),
             mesh_,
             dsmcSigmaReadOption(mesh_),
@@ -3238,34 +5191,157 @@ Foam::dsmcCloud::dsmcCloud
         zeroGradientFvPatchScalarField::typeName
     ),
     collisionSelectionRemainder_(),
+    collisionRemainderOwned_(false),
+    ownedCellIndex_(),
     constProps_(),
     rndGen_
     (
-        particleProperties_.lookupOrDefault<label>
         (
-            "seedNumber",
-            label(clock::getTime()) + 7183*Pstream::myProcNo()
+            Foam::dsmcMemProfile::mark("cloud ctor: before rndGen_ (sigmaTcRMax_ volScalarField done)"),
+            particleProperties_.lookupOrDefault<label>
+            (
+                "seedNumber",
+                label(clock::getTime()) + 7183*Pstream::myProcNo()
+            )
         )
     ), 
-    controllers_(t, mesh, *this),
-    dynamicLoadBalancing_(t, mesh, *this),
+    controllers_((Foam::dsmcMemProfile::mark("cloud ctor: before controllers_"), t), mesh, *this),
+    dynamicLoadBalancing_((Foam::dsmcMemProfile::mark("cloud ctor: before dynamicLoadBalancing_ (controllers_ done)"), t), mesh, *this),
     replicatedMesh_(),
-    boundaryMeas_(mesh, *this, true),
-    fields_(t, mesh, *this),
-    boundaries_(t, mesh, *this),
-    trackingInfo_(mesh, *this, true),
+    boundaryMeas_((Foam::dsmcMemProfile::mark("cloud ctor: before boundaryMeas_ (dynamicLoadBalancing_ done)"), mesh), *this, true),
+    fields_((Foam::dsmcMemProfile::mark("cloud ctor: before fields_ (boundaryMeas_ done)"), t), mesh, *this),
+    boundaries_((Foam::dsmcMemProfile::mark("cloud ctor: before boundaries_ (fields_ done)"), t), mesh, *this),
+    trackingInfo_((Foam::dsmcMemProfile::mark("cloud ctor: before trackingInfo_ (boundaries_ done)"), mesh), *this, true),
     binaryCollisionModel_
     (
         BinaryCollisionModel::New
         (
-            particleProperties_,
+            (Foam::dsmcMemProfile::mark("cloud ctor: before binaryCollisionModel_ (trackingInfo_ done)"), particleProperties_),
             *this
         )
     ),
     collisionPartnerSelectionModel_(),
-    reactions_(t, mesh, *this),
-    cellMeas_(mesh, *this, true)
+    reactions_((Foam::dsmcMemProfile::mark("cloud ctor: before reactions_ (binaryCollisionModel_ done)"), t), mesh, *this),
+    cellMeas_((Foam::dsmcMemProfile::mark("cloud ctor: before cellMeas_ (reactions_ done)"), mesh), *this, true)
 {
+    // memory_opt.md 22b.C/D switches (all default to the production
+    // behaviour).  Read before any parcel is created so that arena blocks
+    // are mmap'd from the start when trimming is requested.
+    dsmcLazyZeroLabelArray::noHugePage() =
+        controlDict_.lookupOrDefault<bool>
+        (
+            "occupancyThreadCountsNoHugePage",
+            false
+        );
+    arenaTrimEnabled =
+        controlDict_.lookupOrDefault<bool>
+        (
+            "dsmcParcelArenaTrimAfterRebalance",
+            false
+        );
+    arenaTrimRetain =
+        max
+        (
+            scalar(0),
+            controlDict_.lookupOrDefault<scalar>
+            (
+                "dsmcParcelArenaTrimRetainFraction",
+                0.05
+            )
+        );
+    arenaCompactEnabled =
+        controlDict_.lookupOrDefault<bool>
+        (
+            "dsmcParcelArenaCompactAfterRebalance",
+            false
+        );
+    arenaCompactVerify =
+        controlDict_.lookupOrDefault<bool>
+        (
+            "dsmcParcelArenaCompactVerify",
+            false
+        );
+    arenaCompactTestAsyncRemaining =
+        max
+        (
+            label(0),
+            controlDict_.lookupOrDefault<label>
+            (
+                "dsmcParcelArenaCompactTestAsyncPending",
+                0
+            )
+        );
+    // batchcompact 27.7: compaction between the rounds of the batched DLB
+    // migration.  Needs mmap'd arena blocks (the only ones that can be
+    // returned), like the other compaction switches.
+    arenaBatchOn =
+        controlDict_.lookupOrDefault<bool>
+        (
+            "dsmcParcelArenaCompactBetweenBatches",
+            false
+        );
+    arenaBatchMinFreeFraction =
+        max
+        (
+            scalar(0),
+            controlDict_.lookupOrDefault<scalar>
+            (
+                "dsmcParcelArenaCompactBetweenBatchesMinFreeFraction",
+                0.125
+            )
+        );
+    {
+        const label minFreeMB =
+            max
+            (
+                label(0),
+                controlDict_.lookupOrDefault<label>
+                (
+                    "dsmcParcelArenaCompactBetweenBatchesMinFreeMB",
+                    256
+                )
+            );
+        const label maxMoveMB =
+            max
+            (
+                label(0),
+                controlDict_.lookupOrDefault<label>
+                (
+                    "dsmcParcelArenaCompactBetweenBatchesMaxMoveMB",
+                    2048
+                )
+            );
+        const long long slot = (long long)(sizeof(Foam::dsmcParcel));
+        arenaBatchMinFreeSlots = ((long long)minFreeMB*1024LL*1024LL)/slot;
+        arenaBatchMaxMoveParcels = ((long long)maxMoveMB*1024LL*1024LL)/slot;
+        if (arenaBatchOn)
+        {
+            Info<< "dsmcCloud: arena compaction between DLB migration batches = on"
+                << " (free slots beyond the retained reserve (retain fraction of the slots in use + the parcels still to be received) >= "
+                << arenaBatchMinFreeFraction << " of the arena and >= "
+                << minFreeMB << " MiB; at most " << maxMoveMB
+                << " MiB of parcels moved per event; verify "
+                << arenaCompactVerify << ")" << endl;
+        }
+    }
+    arenaStatsOn =
+        arenaTrimEnabled
+     || arenaCompactEnabled
+     || controlDict_.lookupOrDefault<bool>("dsmcParcelArenaStats", false);
+    if (arenaTrimEnabled || arenaCompactEnabled || arenaBatchOn)
+    {
+        dsmcParcel::setArenaMmapBlocks(true);
+    }
+
+    memMark("cloud ctor: body start (cellMeas_ done; before replicated mesh / fill)");
+
+    // memory_opt.md 22b.B: fields_ (and therefore the configured field
+    // types) exist at this point and trackingInfo_ was constructed without
+    // arrays; decide now, before any parcel is created or moved.  The
+    // trackerActive_ initial value true is only used until here; the call
+    // after fields_.createFields() below repeats the (idempotent) decision.
+    refreshTrackerUsage();
+
     if
     (
         openmpCollisionSchedule_ != "static"
@@ -3328,6 +5404,8 @@ Foam::dsmcCloud::dsmcCloud
             // parcel fields) - see doc/worklog/v2506/dsmcFoam_todolist.md.
             replicatedMesh_.reset(new dsmcReplicatedMesh(*this, mesh_));
             replicatedMesh_->initialize();
+            cloudCellFaces::audit(mesh_,"init");
+            memMark("cloud ctor: after replicatedMesh initialize (filtered read path)");
 
             Cloud<dsmcParcel>::readCloudFiltered
             (
@@ -3341,6 +5419,7 @@ Foam::dsmcCloud::dsmcCloud
                 initialReadKeep(),
                 initialReadNFull()
             );
+            memMark("cloud ctor: after filtered cloud read");
 
             Info<< "Replicated mesh: rank " << replicatedMesh_->myRank()
                 << " filtered initial read: kept " << this->size()
@@ -3354,6 +5433,8 @@ Foam::dsmcCloud::dsmcCloud
             // dsmcInitialiseDict (zero file round-trip)
             replicatedMesh_.reset(new dsmcReplicatedMesh(*this, mesh_));
             replicatedMesh_->initialize();
+            cloudCellFaces::audit(mesh_,"init");
+            memMark("cloud ctor: after replicatedMesh initialize (in-solver fill path)");
 
             IOdictionary dsmcInitialiseDict
             (
@@ -3367,7 +5448,10 @@ Foam::dsmcCloud::dsmcCloud
                 )
             );
 
+            memMark("cloud ctor: before initialFillFromDict");
             initialFillFromDict(dsmcInitialiseDict);
+            cloudCellFaces::audit(mesh_,"fill");
+            memMark("cloud ctor: after initialFillFromDict (in-solver fill)");
 
             inSolverFilled = true;
 
@@ -3378,6 +5462,7 @@ Foam::dsmcCloud::dsmcCloud
         else
         {
             dsmcParcel::readFields(*this);
+            memMark("cloud ctor: after dsmcParcel::readFields");
         }
     }
 
@@ -3434,8 +5519,10 @@ Foam::dsmcCloud::dsmcCloud
     porousMeas().checkPorousMeasurementsInputs();
 
     reactions_.initialConfiguration();
+    memMark("cloud ctor: after reactions_.initialConfiguration");
 
     buildCellOccupancyFromScratch();
+    memMark("cloud ctor: after buildCellOccupancyFromScratch (first buildCellOccupancy)");
     buildCollisionSelectionRemainderFromScratch();
 
     collisionPartnerSelectionModel_ = autoPtr<collisionPartnerSelection>
@@ -3444,12 +5531,18 @@ Foam::dsmcCloud::dsmcCloud
     );
 
     collisionPartnerSelectionModel_->initialConfiguration();
+    memMark("cloud ctor: after collisionPartnerSelection (New + initialConfiguration)");
 
     fields_.createFields();
+    memMark("cloud ctor: after fields_.createFields");
+    cloudCellFaces::audit(mesh_,"after createField");
+    memProfileFieldsInventory("after createFields");
+    if (memProfileVmaTags_) memProfileVmaTags("after createField");
     refreshTrackerUsage();
     boundaryMeas_.setInitialConfig();
     boundaries_.setInitialConfig();
     controllers_.initialConfig();
+    memMark("cloud ctor: after boundaryMeas_/boundaries_/controllers_ setInitialConfig");
 
     if (controlDict_.lookupOrDefault<bool>("replicatedMesh", false))
     {
@@ -3457,10 +5550,33 @@ Foam::dsmcCloud::dsmcCloud
         {
             replicatedMesh_.reset(new dsmcReplicatedMesh(*this, mesh_));
             replicatedMesh_->initialize();
+            cloudCellFaces::audit(mesh_,"init");
         }
         // else: already constructed and initialized before the filtered
         // initial read (Tier-2 path)
     }
+
+    if (replicatedMeshActive() && controlDict_.lookupOrDefault<bool>("replicatedMeshShareTetBase", false))
+        dsmcMeshPageShare::shareObservedTet(mesh_, controlDict_);
+
+    // A1 parcel slimming: the parcel slot size, printed once at startup (the
+    // replicated mesh exists now, so isOutputRank() selects rank 0 only).
+    // The end-of-run arena table repeats the slot size.
+    if (isOutputRank())
+    {
+        Info<< "sec34_parcel_compact: slotBytes=" << label(sizeof(dsmcParcel))
+            << " coldAllocs=" << std::to_string(dsmcParcel::coldAllocs()).c_str() << endl;
+        Info<< "dsmcParcel arena: slot " << label(sizeof(dsmcParcel))
+            << " B (sizeof TrackedParcel "
+            << label(sizeof(dsmcParcel::TrackedParcel))
+            << " B, allocated for tracked parcels only), block "
+            << label(dsmcParcel::arenaBlockBytes()/label(sizeof(dsmcParcel)))
+            << " slots = " << label(dsmcParcel::arenaBlockBytes())
+            << " B" << endl;
+    }
+
+    memMark("cloud ctor: end");
+    memProfileInventory("after cloud construction");
 }
 
 
@@ -3552,9 +5668,9 @@ Foam::dsmcCloud::dsmcCloud
     offDist_(),
     offSafeDist_(),
     offDistBuildWall_(0.0),
+    ownedCollisionArrays_(false),
+    lastCandidateTotal_(0),
     nCandidatesPerCell_(),
-    moveItersPerCell_(),
-    moveItersPerCellCumulative_(),
     moveOrderedParcels_(),
     moveOrderedThreadOffsets_(),
     moveOrderedParcelsValid_(false),
@@ -3593,6 +5709,10 @@ Foam::dsmcCloud::dsmcCloud
     profilePostTrackingCleanCpu_(0.0),
     profilePostBoundaryMeasCleanCpu_(0.0),
     profilePostCellMeasCleanCpu_(0.0),
+    unifyMoveOccupancyView_(controlDict_.lookupOrDefault<bool>("dsmcCloudUnifyMoveOccupancyView", true)),
+    memProfileVmaTags_(dsmcMemProfile::enabled()
+        && controlDict_.lookupOrDefault<bool>("dsmcMemProfileVmaTags", false)
+        && !(std::getenv("NOMEMPROF") && std::strcmp(std::getenv("NOMEMPROF"), "1") == 0)),
     occupancyOrderedParcels_(),
     occupancyCellOffsets_(),
     occupancyActiveCells_(),
@@ -3601,6 +5721,16 @@ Foam::dsmcCloud::dsmcCloud
     occupancyOrderedParcelsValid_(false),
     cellOccupancyMaterialized_(true),
     occupancyThreadCellCounts_(),
+    occupancyCountsOwnerVersion_(-1),
+    occupancyCountsValidate_(false),
+    ownedOccupancyCounts_(false),
+    ownedOccupancyMinCells_(0),
+    occupancyOwnedVerify_(false),
+    occupancyOwnedIndex_(),
+    occupancyOwnedGeneration_(0),
+    occupancyCountsGeneration_(-1),
+    occupancyCountsOwnedMode_(false),
+    occupancyThreadForeignCells_(),
     occupancyThreadActiveCells_(),
     cellOccupancy_(),
     rhoNMeanElectron_(),
@@ -3626,6 +5756,8 @@ Foam::dsmcCloud::dsmcCloud
         zeroGradientFvPatchScalarField::typeName
     ),
     collisionSelectionRemainder_(),
+    collisionRemainderOwned_(false),
+    ownedCellIndex_(),
     constProps_(),
     rndGen_
     (
@@ -3652,11 +5784,17 @@ Foam::dsmcCloud::dsmcCloud
         dsmcParcel::readFields(*this);
     }
 
-    label initialParcels = this->size();
+    // memory_opt.md section 19: global parcel counts are 64-bit (a 32-bit
+    // label sum overflows beyond 2^31-1 parcels).
+    int64_t initialParcels = this->size();
 
     if (Pstream::parRun())
     {
-        reduce(initialParcels, sumOp<label>());
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &initialParcels, 1, MPI_INT64_T, MPI_SUM,
+            MPI_COMM_WORLD
+        );
     }
 
     if (clearFields)
@@ -3677,16 +5815,20 @@ Foam::dsmcCloud::dsmcCloud
     dsmcAllConfigurations conf(dsmcInitialiseDict, *this);
     conf.setInitialConfig();
 
-    label finalParcels = this->size();
+    int64_t finalParcels = this->size();
 
     if (Pstream::parRun())
     {
-        reduce(finalParcels, sumOp<label>());
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &finalParcels, 1, MPI_INT64_T, MPI_SUM,
+            MPI_COMM_WORLD
+        );
     }
 
-    Info << nl << "Initial no. of parcels: " << initialParcels
-         << " added parcels: " << finalParcels - initialParcels
-         << ", total no. of parcels: " << finalParcels
+    Info << nl << "Initial no. of parcels: " << int64Word(initialParcels)
+         << " added parcels: " << int64Word(finalParcels - initialParcels)
+         << ", total no. of parcels: " << int64Word(finalParcels)
          << endl;
 }
 
@@ -3725,7 +5867,7 @@ void offloadComputeClearance
     const labelList& faceNeighbour = mesh.faceNeighbour();
     const vectorField& cc = mesh.cellCentres();
     const vectorField& pts = mesh.points();
-    const cellList& cells = mesh.cells();
+    
     const faceList& faces = mesh.faces();
 
     safeDist.setSize(nCells);
@@ -3735,7 +5877,7 @@ void offloadComputeClearance
     for (label c = 0; c < nCells; ++c)
     {
         scalar s = 0.0;
-        const labelList& fcs = cells[c];
+        const auto fcs = cloudCellFaces::faces(mesh,c);
         forAll(fcs, i)
         {
             const face& f = faces[fcs[i]];
@@ -3776,7 +5918,7 @@ void offloadComputeClearance
         {
             continue;
         }
-        const labelList& fcs = cells[c];
+        const auto fcs = cloudCellFaces::faces(mesh,c);
         forAll(fcs, i)
         {
             const label f = fcs[i];
@@ -3919,7 +6061,7 @@ void Foam::dsmcCloud::offloadProbeInit()
             {
                 const label cc = stack.remove();
                 ++size;
-                const labelList& fcs = mesh_.cells()[cc];
+                const auto fcs = cloudCellFaces::faces(mesh_,cc);
                 forAll(fcs, i)
                 {
                     const label f = fcs[i];
@@ -4038,8 +6180,18 @@ void Foam::dsmcCloud::offloadProbeEmit()
 }
 
 
+void Foam::dsmcCloud::memProfileDlbVmaTags(const label step)
+{
+    char tag[48];
+    std::snprintf(tag, sizeof(tag), "step %d after DLB", int(step));
+    memProfileVmaTags(tag);
+}
+
+
 void Foam::dsmcCloud::evolve()
 {
+    dsmcMemProfile::stepBegin();
+
     if
     (
         (offloadProbe_ || offloadObserve_ || offloadEnable_)
@@ -4064,6 +6216,65 @@ void Foam::dsmcCloud::evolve()
         profileFullEvolveWall_ += elapsedWallSeconds(wallStart);
         profileFullEvolveCpu_ += mesh_.time().elapsedCpuTime() - cpu0;
         ++profileSteps_;
+    }
+
+    if (arenaStatsOn && arenaEventStep >= 0 && arenaPostEventN < 22)
+    {
+        arenaPostEvent[arenaPostEventN++] =
+            dsmcParcel::unpackArenaBlockCount() - arenaEventBase;
+    }
+
+    if (dsmcMemProfile::enabled())
+    {
+        // memory_opt.md 22.1: step-end checkpoint (first steps, every N
+        // steps, DLB step and the two after it) and the second inventory
+        dsmcMemProfile::stepEnd(std::int64_t(this->size()));
+        if (memProfileVmaTags_)
+        {
+            const label step = dsmcMemProfile::step();
+            if (step == 1 || step == 20 || step == 30 || step == 40)
+            {
+                char tag[40];
+                std::snprintf(tag, sizeof(tag), "step %d end", int(step));
+                memProfileVmaTags(tag);
+            }
+        }
+
+        if (dsmcMemProfile::step() == 3)
+        {
+            memProfileInventory("step 3 end");
+            memProfileFieldsInventory("step 3 end");
+            memProfileArena("step 3 end");
+        }
+
+        // cloudarrays 3b: the cloud / replicated-mesh inventory (no field
+        // instances) again at the steps listed in cloudInventorySteps, e.g.
+        // (10 29 45 60): the per-thread count arrays only reach their steady
+        // residency after the parcels have been shuffled by moves and
+        // migration (the step-3 values are the filled, still ordered state)
+        {
+            static labelList invSteps;
+            static bool invRead = false;
+            if (!invRead)
+            {
+                invSteps =
+                    mesh_.time().controlDict().lookupOrDefault<labelList>
+                    (
+                        "cloudInventorySteps", labelList()
+                    );
+                invRead = true;
+            }
+            const label stepNow = dsmcMemProfile::step();
+            forAll(invSteps, i)
+            {
+                if (invSteps[i] == stepNow && stepNow != 3)
+                {
+                    char tag[48];
+                    std::snprintf(tag, sizeof(tag), "step %d end", int(stepNow));
+                    memProfileInventory(tag);
+                }
+            }
+        }
     }
 
     if (offloadProbe_)
@@ -4259,6 +6470,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         }
         buildCellOccupancy();
         reportReplicatedParticleState("afterInitialDistribution");
+        memStage("step: after initial distribution + buildCellOccupancy");
     }
 
     const bool replicatedMeshDelayedReceive =
@@ -4316,6 +6528,8 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
     {
         prepareOpenMPMoveMeshData();
     }
+    if (mesh_.time().timeIndex()==1) cloudCellFaces::audit(mesh_,"before first move");
+    memStage("step: after prepareOpenMPMoveMeshData / before move");
 
     // dlb_offload.md P2-P5: front dispatch of offload tasks before the
     // move (donor packs/sends/deletes; helper posts receives)
@@ -4410,6 +6624,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         profileMoveWall_ += elapsedWallSeconds(moveWallStart);
         profileMoveCpu_ += mesh_.time().elapsedCpuTime() - moveCpuStart;
     }
+    memStage("step: after move");
     //Info<< "move" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
 
     if (replicatedMeshActive())
@@ -4490,6 +6705,9 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         replicatedMesh_->offloadDumpChecksum();
     }
 
+    memStage("step: after migration");
+
+    bool manualRebalanced = false;
     if (replicatedMeshActive() && replicatedMesh_->rebalanceSteps().size())
     {
         const label currentStep = replicatedMesh_->stepCounter();
@@ -4527,6 +6745,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
                 // the unconditional build below runs (correctness first).
                 dsmcOverlapOccCurrent_ = false;
                 replicatedMesh_->reassignCellOwner();
+                manualRebalanced = true;
                 const label oldMigrationContext =
                     replicatedMesh_->migrationProfileContext();
                 replicatedMesh_->setMigrationProfileContext
@@ -4563,6 +6782,11 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
     {
         buildCellOccupancy();
     }
+    if (memProfileVmaTags_ && manualRebalanced)
+    {
+        memProfileDlbVmaTags(replicatedMesh_->stepCounter());
+    }
+    memStage("step: after buildCellOccupancy");
     //Info<< "buildCellOccupancy" << tab << mesh_.time().elapsedCpuTime() - timer << " s " << endl;
 
     //- Add electrons back after the move function
@@ -4620,6 +6844,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
     {
         tsCollEnd_ = offloadProbeNow();
     }
+    memStage("step: after collisions");
     //Info<< "collisions" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
 
     //- Reactions may have changed cell occupancy, update only if this step reacted
@@ -4642,6 +6867,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         noteReactionOccupancyLateInvalidate();
         buildCellOccupancy();
     }
+    memStage("step: after reactions / controllers");
 
     if (replicatedMeshActive())
     {
@@ -4663,6 +6889,10 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
             buildCellOccupancy();
         }
 
+        // memory_opt.md 27.3: per-step global collision / candidate counts
+        // (replicatedMeshCollisionStateDiag; no-op and no collective when off)
+        replicatedMesh_->collisionStateStepDiag();
+
         const label prevRebalances = replicatedMesh_->autoRebalanceCount();
         replicatedMesh_->addEvolveTime
         (
@@ -4677,8 +6907,86 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
                 clearMoveOrderedParcels();
             }
             buildCellOccupancy();
+            if (replicatedMesh_->dlbMigVerify())
+            {
+                verifyFlatOccupancy("after the post-rebalance buildCellOccupancy");
+            }
+            if (dsmcMemProfile::enabled())
+            {
+                dsmcMemProfile::noteDlbEvent();
+                memMark("DLB: after post-rebalance buildCellOccupancy (cloud)");
+                memProfileArena("after DLB (before any trim)");
+            }
+
+            if (arenaStatsOn)
+            {
+                // Serial point: migration, count update and occupancy
+                // rebuild are complete, no thread is inside the arena.
+                // Executed once per executed DLB, never per step.
+                if (arenaCompactEnabled)
+                {
+                    compactParcelArena(arenaTrimRetain, arenaCompactVerify);
+                    if (dsmcMemProfile::enabled())
+                    {
+                        memMark("DLB: after arena compaction (before trim)");
+                    }
+                }
+                if (arenaTrimEnabled || arenaCompactEnabled)
+                {
+                    Foam::dsmcArenaStats st;
+                    if (arenaCompactFinishValid)
+                    {
+                        // already returned by arenaCompactFinish
+                        st = arenaCompactFinishStats;
+                        arenaCompactFinishValid = false;
+                    }
+                    else
+                    {
+                        dsmcParcel::arenaTrim(arenaTrimRetain, st);
+                    }
+                    ++arenaTrimCalls;
+                    arenaTrimmedBlocksTotal += st.trimmedBlocks;
+                    arenaTrimWallTotal += st.wall;
+                    arenaLastStats[0] = st.blocks;
+                    arenaLastStats[1] = st.fullyFreeBlocks;
+                    arenaLastStats[2] = st.freeSlots;
+                    arenaLastStats[3] = st.freeSlotsAfter;
+                    arenaLastStats[4] = st.trimmedBlocks;
+                    arenaLastStats[5] = st.mmapBlocks;
+                    arenaLastStats[6] = st.inUse;
+                    arenaLastWall = st.wall;
+
+                    if (arenaCompactEnabled)
+                    {
+                        arenaCompactReportEvent
+                        (
+                            st,
+                            int(mesh_.time().timeIndex()),
+                            replicatedMeshActive() ? int(replicatedMesh().myRank()) : 0,
+                            arenaCompactRep,
+                            procRssKiB(),
+                            procVmaCount()
+                        );
+                        arenaCompactRep = dsmcCompactRep();
+                    }
+                }
+                arenaEventStep = mesh_.time().timeIndex();
+                arenaEventBase = dsmcParcel::unpackArenaBlockCount();
+                arenaPostEventN = 0;
+            }
+
+            if (dsmcMemProfile::enabled() && (arenaTrimEnabled || arenaCompactEnabled))
+            {
+                memMark("DLB: after arena trim");
+                memProfileArena("after DLB trim");
+            }
+            if (memProfileVmaTags_)
+            {
+                memProfileDlbVmaTags(replicatedMesh_->stepCounter());
+            }
         }
     }
+    memStage("step: after autoRebalance check");
 
     if (profileSummary_)
     {
@@ -4727,10 +7035,18 @@ void Foam::dsmcCloud::evolve_fields()
     )
     {
         fields_.calculateFields();
+        if (memProfileVmaTags_ && replicatedMeshActive() &&
+            dsmcMemProfile::step() == replicatedMesh_->stepCounter() &&
+            dsmcMemProfile::step() == 30) dsmcMemProfile::peak("calculateFields_end");
         addDetailTimer(profilePostFieldCalcWall_, profilePostFieldCalcCpu_);
 
         fields_.writeFields();
         addDetailTimer(profilePostFieldWriteWall_, profilePostFieldWriteCpu_);
+    }
+    memStage("step: after fields calculate/write");
+    if (dsmcMemProfile::enabled() && dsmcMemProfile::step() == 1)
+    {
+        memProfileFieldsInventory("after step 1 calculateFields");
     }
 
     controllers_.calculateProps();
@@ -4743,6 +7059,7 @@ void Foam::dsmcCloud::evolve_fields()
 
     boundaryMeas_.outputResults();
     addDetailTimer(profilePostBoundaryMeasWall_, profilePostBoundaryMeasCpu_);
+    memStage("step: after controllers/boundaries/boundaryMeas output");
 
     const steadyWallClock::time_point cleanWallStart = detailWallStart;
     const scalar cleanCpu0 = detailCpu0;
@@ -4772,6 +7089,7 @@ void Foam::dsmcCloud::evolve_fields()
     }
 
     cellMeas_.clean();
+    memStage("step: after tracking/boundaryMeas/cellMeas clean");
 
     if (detailTiming)
     {
@@ -4870,6 +7188,7 @@ void Foam::dsmcCloud::rebuildMoveOrderedParcels()
     }
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 }
@@ -4885,6 +7204,7 @@ void Foam::dsmcCloud::storeMoveOrderedParcels
     moveOrderedThreadOffsets_ = threadOffsets;
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 }
@@ -4900,8 +7220,23 @@ void Foam::dsmcCloud::transferMoveOrderedParcels
     moveOrderedThreadOffsets_ = threadOffsets;
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
+}
+
+
+void Foam::dsmcCloud::processorReleaseMoveOrdered()
+{
+    // Leave every valid ordering (including appended parcels and thread
+    // offsets) available to loadBalanceCheck and to the next move.
+    const label n = moveOrderedParcels_.size();
+    const bool release = n && !moveOrderedParcelsValid_
+        && !replicatedMeshRef().asyncMigrationPending();
+    if (release) moveOrderedParcels_.clear();
+    Info<< "sec33_release_move_ordered: action=" << (release ? "released" : "skipped")
+        << " rank=" << dsmcMemProfile::rank() << " size=" << n
+        << " valid=" << moveOrderedParcelsValid_ << endl;
 }
 
 
@@ -4947,6 +7282,10 @@ void Foam::dsmcCloud::recordMoveAppendedParcel(dsmcParcel* pPtr)
 
 void Foam::dsmcCloud::clearMoveAppendedParcels()
 {
+    if (!moveAppendedParcels_.empty())
+    {
+        occupancyParcelsComplete_ = false;
+    }
     moveAppendedParcels_.clear();
 }
 
@@ -4984,6 +7323,7 @@ void Foam::dsmcCloud::setMoveOrderedParcels
     }
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 }
@@ -5018,6 +7358,7 @@ void Foam::dsmcCloud::takeMoveOrderedParcels
     }
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
 }
@@ -5053,8 +7394,73 @@ void Foam::dsmcCloud::appendBatchToMoveOrdered
 
     moveOrderedParcelsValid_ = true;
     moveAppendedParcels_.clear();
+    occupancyParcelsComplete_ = false;
     occupancyOrderedParcelsValid_ = false;
     cellOccupancyMaterialized_ = false;
+}
+
+
+void Foam::dsmcCloud::verifyFlatOccupancy(const char* where) const
+{
+    if (!occupancyOrderedParcelsValid_)
+    {
+        FatalErrorInFunction
+            << where << ": flat occupancy view is not valid after the "
+            << "post-rebalance build" << abort(FatalError);
+    }
+    const label nCells = mesh_.nCells();
+    if (occupancyCellOffsets_.size() != nCells + 1)
+    {
+        FatalErrorInFunction
+            << where << ": offsets size " << occupancyCellOffsets_.size()
+            << " != nCells + 1" << abort(FatalError);
+    }
+    labelList recount(nCells, 0);
+    forAllConstIter(dsmcCloud, *this, iter)
+    {
+        ++recount[iter().cell()];
+    }
+    label nBad = 0;
+    for (label c = 0; c < nCells; ++c)
+    {
+        if (occupancyCellOffsets_[c + 1] - occupancyCellOffsets_[c] != recount[c])
+        {
+            if (nBad == 0)
+            {
+                Pout<< "verifyFlatOccupancy " << where << ": first bad cell "
+                    << c << " view " << (occupancyCellOffsets_[c + 1] - occupancyCellOffsets_[c])
+                    << " recount " << recount[c] << endl;
+            }
+            ++nBad;
+        }
+    }
+    label nWrongCell = 0;
+    if (occupancyOrderedParcels_.size() == this->size())
+    {
+        for (label c = 0; c < nCells; ++c)
+        {
+            for (label i = occupancyCellOffsets_[c]; i < occupancyCellOffsets_[c + 1]; ++i)
+            {
+                if (occupancyOrderedParcels_[i]->cell() != c)
+                {
+                    ++nWrongCell;
+                }
+            }
+        }
+    }
+    else
+    {
+        ++nBad;
+    }
+    if (nBad || nWrongCell || occupancyCellOffsets_.last() != this->size())
+    {
+        FatalErrorInFunction
+            << where << ": flat occupancy view disagrees with the cloud: "
+            << nBad << " cells with a different count, " << nWrongCell
+            << " entries in the wrong cell, view size "
+            << occupancyOrderedParcels_.size() << " cloud size " << this->size()
+            << abort(FatalError);
+    }
 }
 
 
@@ -5078,13 +7484,13 @@ void Foam::dsmcCloud::setLastStepWallTime(const scalar t)
 // §45 P0: 碰撞相每 cell 候选快照 → 复制网格的窗口观测累加
 void Foam::dsmcCloud::accumulateCellCostCandidates
 (
-    const labelList& counts,
-    const labelList& touched
+    const labelList& cells,
+    const labelList& counts
 )
 {
     if (replicatedMeshActive())
     {
-        replicatedMesh_->accumulateCellCostCandidates(counts, touched);
+        replicatedMesh_->accumulateCellCostCandidates(cells, counts);
     }
 }
 
@@ -5117,6 +7523,20 @@ double Foam::dsmcCloud::cumulativeCollisionCandidates() const
 
 void Foam::dsmcCloud::printProfileSummary() const
 {
+    std::int64_t totals[] = {unifyMoveOccInputs_, unifyMoveReleases_, unifyDlbOccInputs_, unifyZeroDelCopies_};
+    if (replicatedMeshActive() || Pstream::parRun())
+    {
+        MPI_Allreduce(MPI_IN_PLACE, totals, 4, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
+    }
+    if (isOutputRank())
+    {
+        Info<< "unifyMoveOcc: enabled=" << int(unifyMoveOccupancyView_)
+            << " occInputs=" << int64Word(totals[0])
+            << " moveReleases=" << int64Word(totals[1])
+            << " dlbOccInputs=" << int64Word(totals[2])
+            << " zeroDelCopies=" << int64Word(totals[3]) << endl;
+    }
+
     if (!profileSummary_)
     {
         return;
@@ -5155,11 +7575,9 @@ void Foam::dsmcCloud::printProfileSummary() const
     const scalar localPostFieldsWall = profilePostFieldsWall_;
     const label localParcels = this->size();
     const label localOwnedCollisionCells = occupancyOwnedCollisionCells_.size();
-    label localFinalCandidates = 0;
-    forAll(nCandidatesPerCell_, cellI)
-    {
-        localFinalCandidates += nCandidatesPerCell_[cellI];
-    }
+    // cloudarrays 3c: candidates of the last collision step, summed by the
+    // collision model (was: sum of the per-cell array)
+    const label localFinalCandidates = lastCandidateTotal_;
 
     // §31: residual accounting.  The phase values below are per-phase
     // MAXes over ranks (possibly from different ranks), so
@@ -5491,6 +7909,157 @@ void Foam::dsmcCloud::printProfileSummary() const
         }
     }
 
+    // memory_opt.md 22.2: occupancy count buffer statistics.  Collective
+    // when printed: the condition depends only on controlDict switches that
+    // are identical on every rank.
+    if (occupancyCountsValidate_ || dsmcMemProfile::enabled() || ownedOccupancyCounts_)
+    {
+        long long occSum[3] = {buildOccFullZeroCalls, buildOccValidateViolations, buildOccForeignParcels};
+        long long occMax[3] = {buildOccOwnerResets, buildOccValidateBuilds, buildOccOwnedBuilds};
+
+        if (replicatedRawMpi)
+        {
+            int mpiInit = 0;
+            MPI_Initialized(&mpiInit);
+            if (mpiInit)
+            {
+                MPI_Allreduce
+                (
+                    MPI_IN_PLACE, occSum, 3, MPI_LONG_LONG, MPI_SUM,
+                    MPI_COMM_WORLD
+                );
+                MPI_Allreduce
+                (
+                    MPI_IN_PLACE, occMax, 3, MPI_LONG_LONG, MPI_MAX,
+                    MPI_COMM_WORLD
+                );
+            }
+        }
+
+        if
+        (
+            (replicatedRawMpi && replicatedRawMpiOutput)
+         || (!replicatedRawMpi && Pstream::master())
+        )
+        {
+            Info<< nl
+                << "Occupancy thread-count buffers (lazy-zero mmap)" << nl
+                << "    full-array drops (madvise, sum over ranks x threads x builds) = "
+                << int64Word(occSum[0]) << nl
+                << "    builds that saw an owner change (rank max)           = "
+                << int64Word(occMax[0]) << nl
+                << "    occupancyThreadCountsValidate                        = "
+                << (occupancyCountsValidate_ ? "on" : "off") << nl
+                << "    cloudOwnedOccupancyCounts: owned-indexed builds (rank max) = "
+                << int64Word(occMax[2]) << nl
+                << "    cloudOwnedOccupancyCounts: parcels found in a cell the rank does not own (sum over ranks and builds) = "
+                << int64Word(occSum[2]) << nl;
+            if (occupancyCountsValidate_)
+            {
+                Info<< "    validated builds (rank max)                          = "
+                    << int64Word(occMax[1]) << nl
+                    << "    validation violations (non-zero after reset, rank sum) = "
+                    << int64Word(occSum[1]) << nl;
+            }
+            Info<< endl;
+        }
+    }
+
+    // memory_opt.md 22b.C: dsmcParcel arena statistics after the DLB
+    // repartition (collective when printed: the condition is a controlDict
+    // switch, identical on every rank).
+    if (arenaStatsOn)
+    {
+        const int np = replicatedRawMpi ? replicatedRawMpiSize : 1;
+        const int NA = 8, NP = 22;
+        double locA[NA] =
+        {
+            double(arenaLastStats[0]), double(arenaLastStats[1]),
+            double(arenaLastStats[2]), double(arenaLastStats[3]),
+            double(arenaLastStats[4]), arenaLastWall,
+            double(arenaLastStats[5]), double(arenaLastStats[6])
+        };
+        double locP[NP];
+        for (int i = 0; i < NP; ++i)
+        {
+            locP[i] = (i < arenaPostEventN) ? double(arenaPostEvent[i]) : -1.0;
+        }
+        double locC[3] =
+        {
+            double(arenaTrimCalls), double(arenaTrimmedBlocksTotal),
+            arenaTrimWallTotal
+        };
+        std::vector<double> allA(size_t(NA)*size_t(np), 0.0);
+        std::vector<double> allP(size_t(NP)*size_t(np), 0.0);
+        std::vector<double> allC(3*size_t(np), 0.0);
+
+        if (replicatedRawMpi && replicatedRawMpiInitialized)
+        {
+            MPI_Allgather(locA, NA, MPI_DOUBLE, allA.data(), NA, MPI_DOUBLE, MPI_COMM_WORLD);
+            MPI_Allgather(locP, NP, MPI_DOUBLE, allP.data(), NP, MPI_DOUBLE, MPI_COMM_WORLD);
+            MPI_Allgather(locC, 3, MPI_DOUBLE, allC.data(), 3, MPI_DOUBLE, MPI_COMM_WORLD);
+        }
+        else
+        {
+            for (int i = 0; i < NA; ++i) allA[size_t(i)] = locA[i];
+            for (int i = 0; i < NP; ++i) allP[size_t(i)] = locP[i];
+            for (int i = 0; i < 3; ++i) allC[size_t(i)] = locC[i];
+        }
+
+        if
+        (
+            (replicatedRawMpi && replicatedRawMpiOutput)
+         || (!replicatedRawMpi && Pstream::master())
+        )
+        {
+            Info<< nl << "dsmcParcel arena (dsmcParcelArenaTrimAfterRebalance = "
+                << (arenaTrimEnabled ? "on" : "off")
+                << ", retain fraction " << arenaTrimRetain
+                << ", slot " << label(sizeof(dsmcParcel)) << " B)" << nl
+                << "    per rank at the last executed DLB (blocks, mmap'd blocks, fully free blocks,"
+                << " free slots before/after, in-use slots, blocks returned, trim wall [s]):" << nl;
+            double sumTrim = 0, maxWall = 0;
+            for (int r = 0; r < np; ++r)
+            {
+                const double* a = &allA[size_t(NA)*size_t(r)];
+                Info<< "      r" << r
+                    << " blocks=" << int64Word(int64_t(a[0]))
+                    << " mmap=" << int64Word(int64_t(a[6]))
+                    << " fullyFree=" << int64Word(int64_t(a[1]))
+                    << " freeBefore=" << int64Word(int64_t(a[2]))
+                    << " freeAfter=" << int64Word(int64_t(a[3]))
+                    << " inUse=" << int64Word(int64_t(a[7]))
+                    << " trimmed=" << int64Word(int64_t(a[4]))
+                    << " wall=" << a[5] << nl;
+                sumTrim += a[4];
+                maxWall = max(maxWall, a[5]);
+            }
+            Info<< "    trim calls (rank max) = ";
+            double calls = 0, wallSum = 0;
+            for (int r = 0; r < np; ++r)
+            {
+                calls = max(calls, allC[3*size_t(r)]);
+                wallSum += allC[3*size_t(r) + 2];
+            }
+            Info<< calls << nl
+                << "    blocks returned (rank sum) = " << int64Word(int64_t(sumTrim)) << nl
+                << "    trim wall max over ranks [s] = " << maxWall << nl
+                << "    block allocations since the DLB step (cumulative, step 0 = DLB step), sum over ranks:" << nl
+                << "      ";
+            for (int i = 0; i < NP; ++i)
+            {
+                double s = 0; bool any = false;
+                for (int r = 0; r < np; ++r)
+                {
+                    const double v = allP[size_t(NP)*size_t(r) + size_t(i)];
+                    if (v >= 0) { s += v; any = true; }
+                }
+                if (any) Info<< int64Word(int64_t(s)) << ' ';
+            }
+            Info<< nl << endl;
+        }
+    }
+
     if
     (
         (replicatedRawMpi && replicatedRawMpiOutput)
@@ -5816,8 +8385,18 @@ Foam::label Foam::dsmcCloud::nTerminalOutputs()
 
 void Foam::dsmcCloud::info()
 {
-    label nDsmcParticles = this->size();
-    reduce(nDsmcParticles, sumOp<label>());
+    // memory_opt.md section 19: 64-bit global parcel count.  The
+    // "> VSMALL" guard below must see the true value; a wrapped 32-bit
+    // sum silently dropped the stuck/energy lines.
+    int64_t nDsmcParticles = this->size();
+    if (Pstream::parRun())
+    {
+        MPI_Allreduce
+        (
+            MPI_IN_PLACE, &nDsmcParticles, 1, MPI_INT64_T, MPI_SUM,
+            MPI_COMM_WORLD
+        );
+    }
 
     const scalarList& iM = infoMeasurements();
 
@@ -5840,7 +8419,7 @@ void Foam::dsmcCloud::info()
     reduce(stuckMolecules, sumOp<scalar>());
 
     Info<< "    Number of DSMC particles        = "
-        << nDsmcParticles
+        << int64Word(nDsmcParticles)
         << endl;
 
     if (nDsmcParticles > VSMALL)
@@ -5883,6 +8462,10 @@ void Foam::dsmcCloud::autoMap(const mapPolyMesh& mapper)
 {
     dsmcParcel::trackingData td(*this);
 
+    if (unifyMoveOccupancyView_ && openmpEnabled_ && ompNumThreads_ > 1)
+    {
+        clearMoveOrderedParcels();
+    }
     Cloud<dsmcParcel>::autoMap(td, mapper);
 
     coordSystem().dtModel().update();
@@ -6789,6 +9372,8 @@ void Foam::dsmcCloud::reBuildCellOccupancy()
 
 void Foam::dsmcCloud::insertParcelInCellOccupancy(dsmcParcel* p)
 {
+    // mem24 S2b: the table may be unsized/stale on the flat path
+    materializeCellOccupancy();
     cellOccupancy_[p->cell()].append(p);
     cellOccupancy_[p->cell()].shrink();
 }
@@ -6800,6 +9385,9 @@ void Foam::dsmcCloud::removeParcelFromCellOccupancy
     const label& cell
 )
 {
+    // mem24 S2b: the table may be unsized/stale on the flat path
+    materializeCellOccupancy();
+
     DynamicList<dsmcParcel*> molsInCell(0);
 
     forAll(cellOccupancy_[cell], c)
@@ -6857,7 +9445,7 @@ void Foam::dsmcCloud::removeParcelFromCellOccupancy
             {
                 const label& cellI = zone[c];
 
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -6992,7 +9580,7 @@ void Foam::dsmcCloud::resetHybrid2
             {
                 const label& cellI = zone[c];
 
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -7125,7 +9713,7 @@ void Foam::dsmcCloud::resetHybridMax
             {
                 const label& cellI = zone[c];
 
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -7258,7 +9846,7 @@ void Foam::dsmcCloud::resetHybridTra
             {
                 const label& cellI = zone[c];
 
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -7403,7 +9991,7 @@ void Foam::dsmcCloud::resetHybridTraRotVib
                 {                       ////////////////////////////////
                     massToIntroduce[i] += numberDensitiesField[i][cellI]*mesh_.V()[cellI];
                 }                       ////////////////////////////////
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -7569,7 +10157,7 @@ void Foam::dsmcCloud::resetHybridTraRotVib
             {
                 const label& cellI = zone[c];
 
-                List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+                List<tetIndices> cellTets = cloudCellFaces::tets
                 (
                     mesh_,
                     cellI
@@ -7714,7 +10302,7 @@ void Foam::dsmcCloud::resetHybridWhenUpdated
                 massToIntroduce[i] += numberDensitiesField[i][cellI]
                     * mesh_.V()[cellI];
             }                       ////////////////////////////////
-            List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+            List<tetIndices> cellTets = cloudCellFaces::tets
             (
                 mesh_,
                 cellI
@@ -7859,7 +10447,7 @@ void Foam::dsmcCloud::shockReset()
 
     if (mag(deltaParticles) >= maxDeltaParticles)
     {
-        forAll(mesh_.cells(), cellI)
+        for (label cellI=0; cellI<mesh_.nCells(); ++cellI)
         {
             const List<dsmcParcel*>& parcelsInCell
                 = cellOccupancy_[cellI];
@@ -7882,10 +10470,10 @@ void Foam::dsmcCloud::shockReset()
                     )
                 )
                 {
-                    p->classification() += 2000;
+                    p->setClassification(p->classification() + 2000);
                     dsmcParcel* pPtr = new dsmcParcel(*p);
                     addParticle(pPtr);
-                    p->classification() -= 2000;
+                    p->setClassification(p->classification() - 2000);
                 }
             }
         }
@@ -7896,7 +10484,7 @@ void Foam::dsmcCloud::shockReset()
 
             if (p.classification() > 1000)
             {
-                p.classification() -= 2000;
+                p.setClassification(p.classification() - 2000);
             }
             else
             {

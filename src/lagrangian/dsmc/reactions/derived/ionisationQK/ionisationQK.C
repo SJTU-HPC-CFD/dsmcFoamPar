@@ -292,10 +292,10 @@ void ionisationQK::ioniseParticleByPartner
 
         // Molecule P ionises
         // The molecule is first transformed into the ionised particle ...
-        p.typeId() = typeId1;
-        p.vibLevel() = 0;
+        p.setTypeId(typeId1);
+        p.fillVibLevels(0);
         p.ERot() = 0.0;
-        p.ELevel() = 0;
+        p.setELevel(0);
 
         // ... and an electron is then inserted in the same cell
         const scalar product2_ERot = 0.0;

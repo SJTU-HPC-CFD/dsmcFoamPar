@@ -28,6 +28,7 @@ This method provides good statistics, but loses resolution when inserting partic
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "densityZoneController.H"
 #include "addToRunTimeSelectionTable.H"
 #include "fvc.H"
@@ -558,8 +559,7 @@ void densityZoneController::insertParcels(const label& nMols, const label& c)
         label tetFace = -1;
         label tetPt = -1;
 
-        mesh_.findTetFacePt
-        (
+        cloudCellFaces::findTet(mesh_, 
             cellI,
             p,
             tetFace,

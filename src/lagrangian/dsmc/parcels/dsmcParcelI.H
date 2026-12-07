@@ -98,6 +98,12 @@ inline Foam::dsmcParcel::constantProperties::constantProperties
         )
     )
 {
+    if (nVibrationalModes_ < 0)
+    {
+        FatalIOErrorInFunction(dict) << "Negative nVibrationalModes " << nVibrationalModes_
+            << exit(FatalIOError);
+    }
+
     if (thetaV_.size() != nVibrationalModes_)
     {
         FatalErrorIn("dsmcParcel::constantProperties::constantProperties")
@@ -214,22 +220,21 @@ inline Foam::dsmcParcel::dsmcParcel
     const label typeId,
     const label newParcel,
     const label classification,
-    const labelList& vibLevel
+    const UList<label>& vibLevel
 )
 :
     particle(mesh, position, cellI, tetFaceI, tetPtI),
     U_(U),
-    RWF_(RWF),
     ERot_(ERot),
-    ELevel_(ELevel),
-    typeId_(typeId),
-    newParcel_(newParcel),
-    //tracked_(nullptr), // TODO TO BE REINTRODUCED
-    tracked_(),
-    classification_(classification),
-    stuck_(nullptr),
-    vibLevel_(vibLevel)
-{}
+    ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
+{
+    setRWF(RWF);
+    setELevel(ELevel);
+    setTypeId(typeId);
+    setNewParcel(newParcel);
+    setClassification(classification);
+    setVibLevel(vibLevel);
+}
 
 
 inline Foam::dsmcParcel::dsmcParcel
@@ -242,17 +247,13 @@ inline Foam::dsmcParcel::dsmcParcel
 :
     particle(mesh, position, cellI, doCellFacePt),
     U_(vector::zero),
-    RWF_(1.0),
     ERot_(0.0),
     ELevel_(0),
     typeId_(-1),
     newParcel_(-1),
-    //tracked_(nullptr), // TODO TO BE REINTRODUCED
-    tracked_(),
-    classification_(0),
-    stuck_(nullptr),
-    vibLevel_()
-{}
+    classification_(0)
+{
+}
 
 
 // * * * * * * * * * constantProperties Member Functions * * * * * * * * * * //
@@ -409,7 +410,7 @@ Foam::dsmcParcel::constantProperties::eVib_m
 
 
 inline Foam::scalar
-Foam::dsmcParcel::constantProperties::eVib_tot(const labelList& vibLevel) const
+Foam::dsmcParcel::constantProperties::eVib_tot(const UList<label>& vibLevel) const
 {
     scalar vibEnergy = 0.0;
 
@@ -423,7 +424,34 @@ Foam::dsmcParcel::constantProperties::eVib_tot(const labelList& vibLevel) const
 
 
 inline Foam::scalarList
-Foam::dsmcParcel::constantProperties::eVib(const labelList& vibLevel) const
+Foam::dsmcParcel::constantProperties::eVib(const UList<label>& vibLevel) const
+{
+    scalarList vibEnergy(nVibrationalModes_, 0.0);
+
+    forAll(vibEnergy, i)
+    {
+        vibEnergy[i] = eVib_m(i, vibLevel[i]);
+    }
+
+    return vibEnergy;
+}
+
+inline Foam::scalar
+Foam::dsmcParcel::constantProperties::eVib_tot(const VibView& vibLevel) const
+{
+    scalar vibEnergy = 0.0;
+
+    forAll(vibLevel, i)
+    {
+        vibEnergy += eVib_m(i, vibLevel[i]);
+    }
+
+    return vibEnergy;
+}
+
+
+inline Foam::scalarList
+Foam::dsmcParcel::constantProperties::eVib(const VibView& vibLevel) const
 {
     scalarList vibEnergy(nVibrationalModes_, 0.0);
 
@@ -471,9 +499,9 @@ Foam::dsmcParcel::constantProperties::electronicDegeneracyList() const
 
 // * * * * * * * * * * dsmcParcel Member Functions  * * * * * * * * * * //
 
-inline const Foam::label& Foam::dsmcParcel::typeId() const
+inline Foam::label Foam::dsmcParcel::typeId() const
 {
-    return typeId_;
+    return typeId_ == INT16_MIN ? cold_->wide[1] : typeId_;
 }
 
 
@@ -483,9 +511,9 @@ inline const Foam::vector& Foam::dsmcParcel::U() const
 }
 
 
-inline const Foam::scalar& Foam::dsmcParcel::RWF() const
+inline Foam::scalar Foam::dsmcParcel::RWF() const
 {
-    return RWF_;
+    return cold_ ? cold_->rwf : 1.0;
 }
 
 
@@ -495,54 +523,45 @@ inline const Foam::scalar& Foam::dsmcParcel::ERot() const
 }
 
 
-inline const Foam::label& Foam::dsmcParcel::ELevel() const
+inline Foam::label Foam::dsmcParcel::ELevel() const
 {
-    return ELevel_;
+    return ELevel_ == INT16_MIN ? cold_->wide[0] : ELevel_;
 }
 
 
-inline const Foam::label& Foam::dsmcParcel::newParcel() const
+inline Foam::label Foam::dsmcParcel::newParcel() const
 {
-    return newParcel_;
+    return newParcel_ == INT16_MIN ? cold_->wide[2] : newParcel_;
 }
 
 
 inline const Foam::dsmcParcel::TrackedParcel& Foam::dsmcParcel::tracked() const
 {
-    //return *tracked_; // TODO TO BE REINTRODUCED
-    return tracked_;
+    return hasTracked() ? *cold_->tracked : defaultTracked();
 }
 
 
 inline bool Foam::dsmcParcel::isTracked() const
 {
-    /*if (tracked_)
-    {
-        return true;
-    }
-
-    return false;*/// TODO TO BE REINTRODUCED
-
-    return tracked_.tracked();
-
+    return hasTracked() && cold_->tracked->tracked();
 }
 
 
-inline const Foam::label& Foam::dsmcParcel::classification() const
+inline Foam::label Foam::dsmcParcel::classification() const
 {
-    return classification_;
+    return classification_ == INT16_MIN ? cold_->wide[3] : classification_;
 }
 
 
 inline const Foam::dsmcParcel::StuckParcel& Foam::dsmcParcel::stuck() const
 {
-    return *stuck_;
+    return *cold_->stuck;
 }
 
 
 inline bool Foam::dsmcParcel::isStuck() const
 {
-    if (stuck_)
+    if (cold_ && cold_->stuck)
     {
         return true;
     }
@@ -553,7 +572,7 @@ inline bool Foam::dsmcParcel::isStuck() const
 
 inline bool Foam::dsmcParcel::isFree() const
 {
-    if (stuck_)
+    if (cold_ && cold_->stuck)
     {
         return false;
     }
@@ -562,15 +581,25 @@ inline bool Foam::dsmcParcel::isFree() const
 }
 
 
-inline const Foam::labelList& Foam::dsmcParcel::vibLevel() const
+inline Foam::label Foam::dsmcParcel::nVibLevels() const
 {
-    return vibLevel_;
+    if (vibEscaped()) return cold_->vibOverflow.size();
+    label n = 0;
+    while (n < 4 && vibInline_[n] != UINT16_MAX) ++n;
+    return n;
+}
+
+inline Foam::dsmcParcel::VibView Foam::dsmcParcel::vibLevel() const
+{
+    if (vibEscaped())
+        return VibView(nullptr, cold_->vibOverflow.cdata(), cold_->vibOverflow.size());
+    return VibView(vibInline_, nullptr, nVibLevels());
 }
 
 
-inline Foam::label& Foam::dsmcParcel::typeId()
+inline void Foam::dsmcParcel::setTypeId(label value)
 {
-    return typeId_;
+    setInteger(typeId_, 1, value);
 }
 
 
@@ -580,9 +609,17 @@ inline Foam::vector& Foam::dsmcParcel::U()
 }
 
 
-inline Foam::scalar& Foam::dsmcParcel::RWF()
+inline void Foam::dsmcParcel::setRWF(const scalar value)
 {
-    return RWF_;
+    if (value != 1.0)
+    {
+        ensureCold().rwf = value;
+    }
+    else if (cold_)
+    {
+        cold_->rwf = 1.0;
+        releaseEmptyCold();
+    }
 }
 
 
@@ -592,29 +629,43 @@ inline Foam::scalar& Foam::dsmcParcel::ERot()
 }
 
 
-inline Foam::label& Foam::dsmcParcel::ELevel()
+inline void Foam::dsmcParcel::setELevel(label value)
 {
-    return ELevel_;
+    setInteger(ELevel_, 0, value);
 }
 
 
-inline Foam::label& Foam::dsmcParcel::newParcel()
+inline void Foam::dsmcParcel::setNewParcel(label value)
 {
-    return newParcel_;
+    setInteger(newParcel_, 2, value);
 }
 
 
-inline Foam::dsmcParcel::TrackedParcel& Foam::dsmcParcel::tracked()
+inline Foam::dsmcParcel::TrackedParcel& Foam::dsmcParcel::tracked
+(
+    const char* callerFile,
+    const int callerLine
+)
 {
-    //return *tracked_; // TODO TO BE REINTRODUCED
-    return tracked_;
+    if (!hasTracked())
+    {
+        trackedNullFatal(callerFile, callerLine);
+    }
+
+    return *cold_->tracked;
 }
 
+
+// A1: every setTracked builds the new object first and releases the old one
+// afterwards, so an argument may be a reference into the old object
+// (e.g. setTracked(true, p.tracked().inPatchId(), ...)).
 
 inline void Foam::dsmcParcel::setTracked()
 {
-    //tracked_ = new dsmcParcel::TrackedParcel(); // TODO TO BE REINTRODUCED
-    tracked_ = dsmcParcel::TrackedParcel();
+    ColdData& data = ensureCold();
+    TrackedParcel* t = new dsmcParcel::TrackedParcel();
+    data.tracked.reset(t);
+    data.updateExtended();
 }
 
 
@@ -626,21 +677,16 @@ inline void Foam::dsmcParcel::setTracked
     const vector& initialPosition
 )
 {
-    /*tracked_ = new dsmcParcel::TrackedParcel
-        (
-            tracked,
-            inPatchId,
-            initialTime,
-            initialPosition
-        );*/ // TODO TO BE REINTRODUCED
-
-    tracked_ = dsmcParcel::TrackedParcel
+    ColdData& data = ensureCold();
+    TrackedParcel* t = new dsmcParcel::TrackedParcel
         (
             tracked,
             inPatchId,
             initialTime,
             initialPosition
         );
+    data.tracked.reset(t);
+    data.updateExtended();
 }
 
 
@@ -653,16 +699,8 @@ inline void Foam::dsmcParcel::setTracked
     const vector& initialPosition
 )
 {
-    /*tracked_ = new dsmcParcel::TrackedParcel
-        (
-            tracked,
-            inPatchId,
-            storePositions,
-            initialTime,
-            initialPosition
-        );*/ // TODO TO BE REINTRODUCED
-
-    tracked_ = dsmcParcel::TrackedParcel
+    ColdData& data = ensureCold();
+    TrackedParcel* t = new dsmcParcel::TrackedParcel
         (
             tracked,
             inPatchId,
@@ -670,6 +708,8 @@ inline void Foam::dsmcParcel::setTracked
             initialTime,
             initialPosition
         );
+    data.tracked.reset(t);
+    data.updateExtended();
 }
 
 
@@ -682,16 +722,8 @@ inline void Foam::dsmcParcel::setTracked
     const Foam::vector& distanceTravelled
 )
 {
-    /*tracked_ = new dsmcParcel::TrackedParcel
-        (
-            tracked,
-            inPatchId,
-            initialTime,
-            initialPosition,
-            distanceTravelled
-        );*/ // TODO TO BE REINTRODUCED
-
-    tracked_ = dsmcParcel::TrackedParcel
+    ColdData& data = ensureCold();
+    TrackedParcel* t = new dsmcParcel::TrackedParcel
         (
             tracked,
             inPatchId,
@@ -699,6 +731,8 @@ inline void Foam::dsmcParcel::setTracked
             initialPosition,
             distanceTravelled
         );
+    data.tracked.reset(t);
+    data.updateExtended();
 }
 
 
@@ -713,18 +747,8 @@ inline void Foam::dsmcParcel::setTracked
     const DynamicList<FixedList<scalar, 4>>& parcelTrajectory*/
 )
 {
-    /*tracked_ = new dsmcParcel::TrackedParcel
-        (
-            tracked,
-            inPatchId,
-            storePositions,
-            initialTime,
-            initialPosition,
-            distanceTravelled//,
-            //parcelTrajectory
-        );*/  // TODO TO BE REINTRODUCED
-
-    tracked_ = dsmcParcel::TrackedParcel
+    ColdData& data = ensureCold();
+    TrackedParcel* t = new dsmcParcel::TrackedParcel
         (
             tracked,
             inPatchId,
@@ -734,31 +758,37 @@ inline void Foam::dsmcParcel::setTracked
             distanceTravelled//,
             //parcelTrajectory
         );
+    data.tracked.reset(t);
+    data.updateExtended();
 }
 
 
 inline void Foam::dsmcParcel::deleteTracked()
 {
-    //delete tracked_; // TODO TO BE REINTRODUCED
-    //tracked_ = nullptr; // TODO TO BE REINTRODUCED
+    if (!hasTracked()) return;
+    cold_->tracked.reset();
+    cold_->updateExtended();
+    releaseEmptyCold();
 }
 
 
-inline Foam::label& Foam::dsmcParcel::classification()
+inline void Foam::dsmcParcel::setClassification(label value)
 {
-    return classification_;
+    setInteger(classification_, 3, value);
 }
 
 
 inline Foam::dsmcParcel::StuckParcel& Foam::dsmcParcel::stuck()
 {
-    return *stuck_;
+    return *cold_->stuck;
 }
 
 
 inline void Foam::dsmcParcel::setStuck()
 {
-    stuck_ = new dsmcParcel::StuckParcel();
+    ColdData& data = ensureCold();
+    data.stuck.reset(new dsmcParcel::StuckParcel());
+    data.updateExtended();
 }
 
 
@@ -768,24 +798,59 @@ inline void Foam::dsmcParcel::setStuck
     const Foam::vectorField& wallVectors
 )
 {
-    stuck_ = new dsmcParcel::StuckParcel
+    ColdData& data = ensureCold();
+    data.stuck.reset(new dsmcParcel::StuckParcel
         (
             wallTemperature,
             wallVectors
-        );
+        ));
+    data.updateExtended();
 }
 
 
 inline void Foam::dsmcParcel::deleteStuck()
 {
-    delete stuck_;
-    stuck_ = nullptr;
+    if (!isStuck()) return;
+    cold_->stuck.reset();
+    cold_->updateExtended();
+    releaseEmptyCold();
 }
 
 
-inline Foam::labelList& Foam::dsmcParcel::vibLevel()
+inline void Foam::dsmcParcel::setVibLevel(const UList<label>& levels)
 {
-    return vibLevel_;
+    bool escape = levels.size() > 4;
+    forAll(levels, i)
+    {
+        if (levels[i] < 0) vibLevelFatal("negative vibrational level", levels[i]);
+        escape |= levels[i] >= UINT16_MAX;
+    }
+    if (escape)
+    {
+        labelList copy(levels);
+        ColdData& data = ensureCold();
+        data.vibOverflow.transfer(copy);
+        data.updateExtended();
+        vibInline_[0] = vibInline_[2] = vibInline_[3] = UINT16_MAX;
+        vibInline_[1] = 0;
+    }
+    else
+    {
+        forAll(levels, i) vibInline_[i] = uint16_t(levels[i]);
+        std::fill(vibInline_ + levels.size(), vibInline_ + 4, UINT16_MAX);
+        if (cold_)
+        {
+            cold_->vibOverflow.clear();
+            cold_->updateExtended();
+            releaseEmptyCold();
+        }
+    }
 }
 
-// ************************************************************************* //
+inline void Foam::dsmcParcel::setVibLevelSize(label n, label fill)
+{
+    if (n < 0 || fill < 0) vibLevelFatal("negative mode count or fill", min(n, fill));
+    labelList levels(decodedVibLevels());
+    levels.setSize(n, fill);
+    setVibLevel(levels);
+}

@@ -32,6 +32,7 @@ Description
 #include "dsmcMasterInfo.H"
 #include "dsmcConstantTimeStepModel.H"
 #include "dsmcCloud.H"
+#include "functionObjectList.H"
 
 // * * * * * * * * * * * * * * Static Data Members * * * * * * * * * * * * * //
 
@@ -51,6 +52,25 @@ namespace Foam
 
 // * * * * * * * * * * * * * * * * Constructors  * * * * * * * * * * * * * * //
 
+namespace
+{
+bool scalarNParticles(const Time& time, const dsmcCloud& cloud)
+{
+    const dictionary& dict = time.controlDict();
+    if (!dict.lookupOrDefault<bool>("dsmcConstantNParticlesScalar", false)) return false;
+    const char* reason = nullptr;
+    if (cloud.particleProperties().lookupOrDefault<word>("coordinateSystem", "dsmcCartesian")
+        != "dsmcCartesian") reason = "coordinate_system";
+    else if (time.runTimeModifiable()) reason = "runtime_modifiable";
+    else if (dict.found("libs") && !fileNameList(dict.lookup("libs")).empty()) reason = "libs";
+    else if (!time.functionObjects().empty() || (dict.found("functions") &&
+        (!dict.isDict("functions") || !dict.subDict("functions").empty()))) reason = "functions";
+    Info<< "sec34_p3_4d1: materialized=" << (reason ? 1 : 0)
+        << " reason=" << (reason ? reason : "constant_cartesian") << endl;
+    return !reason;
+}
+}
+
 //- Constructor
 dsmcConstantTimeStepModel::dsmcConstantTimeStepModel
 (
@@ -59,7 +79,7 @@ dsmcConstantTimeStepModel::dsmcConstantTimeStepModel
     dsmcCloud& cloud
 )
 :
-    dsmcTimeStepModel(t, mesh, cloud)
+    dsmcTimeStepModel(t, mesh, cloud, scalarNParticles(t, cloud))
 {}
 
 

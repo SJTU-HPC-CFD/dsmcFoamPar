@@ -23,6 +23,8 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
+#include "cloudTetObservation.H"
 #include "Cloud.H"
 #include "Time.H"
 #include "IOPosition.H"
@@ -154,7 +156,8 @@ void Foam::Cloud<ParticleType>::initCloudPostRead(const bool reLocate)
     // Ask for the tetBasePtIs to trigger all processors to build
     // them, otherwise, if some processors have no particles then
     // there is a comms mismatch.
-    polyMesh_.tetBasePtIs();
+    observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+    cloudCellFaces::audit(polyMesh_,"Cloud tetBasePtIs");
 
     if (!reLocate)
     {
@@ -389,7 +392,8 @@ bool Foam::Cloud<ParticleType>::parallelFilteredRead
     }
 
     // ---- warm-up mesh location caches (single-threaded) ----
-    polyMesh_.tetBasePtIs();
+    observeCloudTet(polyMesh_, polyMesh_.tetBasePtIs());
+    cloudCellFaces::audit(polyMesh_,"Cloud tetBasePtIs");
 
     Info<< "Cloud filtered read: parsing " << nFull << " entries with "
         << nThreads << " threads" << endl;

@@ -25,6 +25,7 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "dsmcZoneFill.H"
 #include "addToRunTimeSelectionTable.H"
 #include "IFstream.H"
@@ -135,7 +136,7 @@ void dsmcZoneFill::setInitialConfiguration()
         {
             const label& cellI = zone[c];
 
-            List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+            List<tetIndices> cellTets = cloudCellFaces::tets
             (
                 mesh_,
                 cellI

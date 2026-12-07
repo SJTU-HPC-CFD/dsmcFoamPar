@@ -42,6 +42,12 @@ SourceFiles
 #include "autoPtr.H"
 #include "contiguous.H"
 #include "../dsmcFastRng.H"
+#include <vector>
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+#include <memory>
+#include <atomic>
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -50,6 +56,105 @@ namespace Foam
 
 // Forward declaration of classes
 class dsmcCloud;
+
+class dsmcParcel;
+
+//- batchcompact 27.7: one contiguous array of parcel pointers that is live
+//  while the compaction runs (the staging lists of the batched DLB
+//  migration).  The union of all spans must be exactly the set of parcels
+//  in the cloud.
+struct dsmcParcelSpan
+{
+    void* const* data;
+    long long n;
+};
+
+//- memory_opt.md 22.3 F: plan of a post-DLB arena compaction.  evacBase is
+//  the ascending list of the base addresses of the blocks to be emptied
+//  (their parcels are copied to free slots of the other blocks, after which
+//  the ordinary trim returns the then completely free blocks).
+struct dsmcArenaCompactPlan
+{
+    long long blocksBefore;
+    long long mmapBlocks;
+    long long freeSlotsBefore;
+    long long inUse;            //- slots in use after the magazine flush
+    long long retainSlots;      //- free slots that must remain
+    long long canRemove;        //- floor((free - retain)/slotsPerBlock)
+    long long evacBlocks;       //- blocks selected for emptying
+    long long evacFullyFree;    //- of which already completely free
+    long long expectedParcels;  //- in-use slots inside the selected blocks
+    double wallPlan;
+    // mem22o: VMA protection and fast-path bookkeeping
+    long long vmaNow;           //- mappings of the process before the return
+    long long vmaLimit;         //- allowed mappings after the return
+    long long vmaEstDelta;      //- estimated change of the mapping count
+    long long vmaDroppedBlocks; //- selected blocks given up to stay below it
+    long long vmaDroppedSegments;
+    std::vector<std::uintptr_t> evacBase;
+    std::uintptr_t blockBytes;
+    std::size_t slotSize;
+    long long blockParcels;
+
+    dsmcArenaCompactPlan()
+    :
+        blocksBefore(0), mmapBlocks(0), freeSlotsBefore(0), inUse(0),
+        retainSlots(0), canRemove(0), evacBlocks(0), evacFullyFree(0),
+        expectedParcels(0), wallPlan(0.0),
+        vmaNow(0), vmaLimit(0), vmaEstDelta(0), vmaDroppedBlocks(0),
+        vmaDroppedSegments(0), evacBase(), blockBytes(0),
+        slotSize(0), blockParcels(0)
+    {}
+
+    //- Index (evacuated block position * slots per block + slot) of the
+    //  slot containing p, or -1 if p is not inside a selected block
+    inline long long find(const void* p) const
+    {
+        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(p);
+        auto it = std::upper_bound(evacBase.begin(), evacBase.end(), a);
+        if (it == evacBase.begin())
+        {
+            return -1;
+        }
+        --it;
+        const std::uintptr_t off = a - *it;
+        if (off >= blockBytes)
+        {
+            return -1;
+        }
+        return
+            static_cast<long long>(it - evacBase.begin())*blockParcels
+          + static_cast<long long>(off/slotSize);
+    }
+};
+
+//- memory_opt.md 22b.C: dsmcParcel slot-arena block statistics.  The
+//  magazine slots cached by the OpenMP threads are not on the free list, so
+//  they count as in use.
+struct dsmcArenaStats
+{
+    long long blocks;           //- blocks currently owned by the arena
+    long long mmapBlocks;       //- of which mmap'd (the only ones that can be returned)
+    long long fullyFreeBlocks;  //- blocks with every slot on the free list
+    long long freeSlots;        //- length of the free list
+    long long inUse;            //- slots handed out (parcels + magazine slots)
+    long long blockAllocs;      //- cumulative block allocations (counter)
+    long long hist[6];          //- in-use fraction: 0, (0,25], (25,50], (50,75], (75,100), 100 %
+    long long trimmedBlocks;    //- blocks returned by the trim that produced these stats
+    long long freeSlotsAfter;   //- free slots after the trim
+    double wall;                //- wall seconds of the measuring/trimming call
+
+    dsmcArenaStats()
+    :
+        blocks(0), mmapBlocks(0), fullyFreeBlocks(0), freeSlots(0), inUse(0),
+        blockAllocs(0), trimmedBlocks(0), freeSlotsAfter(0), wall(0.0)
+    {
+        for (int i = 0; i < 6; ++i)
+        {
+            hist[i] = 0;
+        }
+    }
+};
 
 // Forward declaration of friend functions
 /*Ostream& operator<<
@@ -68,6 +173,24 @@ class dsmcParcel
       public particle
 {
 public:
+
+    //- Largest number of vibrational modes a parcel can carry (A2: the
+    //  levels are stored inside the parcel).  Equal to the capacity of the
+    //  flat migration record (TransferData); exceeding it is a FatalError
+    //  (constantProperties constructor at start-up, setters at run time).
+    enum { maxVibModes = 4 };
+
+    class VibView
+    {
+        const uint16_t* narrow_;
+        const label* wide_;
+        label size_;
+    public:
+        VibView(const uint16_t* narrow, const label* wide, label n)
+        : narrow_(narrow), wide_(wide), size_(n) {}
+        label size() const { return size_; }
+        label operator[](label i) const { return wide_ ? wide_[i] : narrow_[i]; }
+    };
 
     //- Class to hold DSMC particle constant properties
     class constantProperties
@@ -214,11 +337,13 @@ public:
 
             //- Return the total vibrational energy given the vibrational level
             //  for each mode
-            inline scalar eVib_tot(const labelList& vibLevel) const;
+            inline scalar eVib_tot(const UList<label>& vibLevel) const;
+            inline scalar eVib_tot(const VibView& vibLevel) const;
 
             //- Return the vibrational energy for each vibrational energy mode
             //  given the vibrational level for each mode
-            inline scalarList eVib(const labelList& vibLevel) const;
+            inline scalarList eVib(const UList<label>& vibLevel) const;
+            inline scalarList eVib(const VibView& vibLevel) const;
 
             //- Return the ionisation temperature
             inline scalar ionisationTemperature() const;
@@ -722,6 +847,34 @@ public:
                     msd_ = msd;
                 }
 
+                //- A1 parcel slimming: true if every member still has the
+                //  value of a default-constructed TrackedParcel.  A parcel
+                //  whose tracer data is in this state is stored as
+                //  tracked_ == nullptr (stream and record readers use this
+                //  to decide whether an object must be allocated).
+                inline bool isDefault() const
+                {
+                    return
+                    (
+                        !tracked_
+                     && inPatchId_ == -1
+                     && !storePositions_
+                     && t0_ == 0.0
+                     && initialPosition_.x() == 0.0
+                     && initialPosition_.y() == 0.0
+                     && initialPosition_.z() == 0.0
+                     && currentPosition_.x() == 0.0
+                     && currentPosition_.y() == 0.0
+                     && currentPosition_.z() == 0.0
+                     && distanceTravelled_.x() == 0.0
+                     && distanceTravelled_.y() == 0.0
+                     && distanceTravelled_.z() == 0.0
+                     && msd_.x() == 0.0
+                     && msd_.y() == 0.0
+                     && msd_.z() == 0.0
+                    );
+                }
+
 
             // Access
 
@@ -1199,40 +1352,39 @@ protected:
             //- Velocity of Parcel [m/s]
             vector U_;
 
-            //- Radial weight of parcel (for axisymmetric)
-            scalar RWF_;
-
             //- Rotational energy of the Parcel [J]
             scalar ERot_;
 
-            //- Electronic energy level of the Parcel
-            label ELevel_;
+            int16_t ELevel_, typeId_, newParcel_, classification_;
 
-            //- Parcel type id
-            label typeId_;
+            struct ColdData
+            {
+                std::unique_ptr<TrackedParcel> tracked;
+                std::unique_ptr<StuckParcel> stuck;
+                labelList vibOverflow;
+                label wide[4]{};
+                scalar rwf = 1.0;
+                bool extended = false;
+                void updateExtended();
+                ColdData();
+                ColdData(const ColdData&);
+                ~ColdData();
+            };
+            ColdData* cold_ = nullptr;
+            uint16_t vibInline_[4]{UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX};
 
-            //- Patch iD of newly inserted parcel (default: -1)
-            label newParcel_;
-
-            //- Pointer to TrackedParcel object containing tracking info if the
-            //  parcel is being selected -> TO BE REINTRODUCED
-            //TrackedParcel* tracked_;
-            //- TrackedParcel object containing tracking info if the
-            //  parcel is being selected -> TEMPORARY
-            TrackedParcel tracked_;
-
-            //- see W.F.N. Santos, "Physical and computational aspects
-            //  of shock waves over power-law leading edges",
-            //  Physics of Fluids, 20, 016101, 2008.
-            label classification_;
-
-            //- Pointer to StuckParcel object containing stuck info if the
-            //  parcel has been adsorbed
-            StuckParcel* stuck_;
-
-            //- Vibrational energy level for each vibrational energy mode of
-            //  the Parcel
-            labelList vibLevel_;
+            ColdData& ensureCold()
+            {
+                if (!cold_) cold_ = new ColdData;
+                return *cold_;
+            }
+            void releaseEmptyCold();
+            void setInteger(int16_t& slot, label index, label value);
+            bool vibEscaped() const
+            {
+                return vibInline_[0] == UINT16_MAX && vibInline_[1] == 0
+                    && vibInline_[2] == UINT16_MAX && vibInline_[3] == UINT16_MAX;
+            }
 
 
 public:
@@ -1260,7 +1412,7 @@ public:
             const label typeId,
             const label newParcel,
             const label classification,
-            const labelList& vibLevel
+            const UList<label>& vibLevel
         );
 
         //- Skeleton parcel from position and cell for filtered initial
@@ -1303,41 +1455,26 @@ public:
         :
             particle(dP),
             U_(dP.U_),
-            RWF_(dP.RWF_),
             ERot_(dP.ERot_),
             ELevel_(dP.ELevel_),
             typeId_(dP.typeId_),
             newParcel_(dP.newParcel_),
-            //tracked_(nullptr), // TODO TO BE REINTRODUCED
-            tracked_(dP.tracked_),
             classification_(dP.classification_),
-            stuck_(nullptr),
-            vibLevel_(dP.vibLevel_)
+            cold_(dP.cold_ ? new ColdData(*dP.cold_) : nullptr)
         {
-            /*if(dP.tracked_)
-            {
-                setTracked();
-                *tracked_ = *(dP.tracked_);
-            }*/ // TODO TO BE REINTRODUCED
-
-            if(dP.stuck_)
-            {
-                setStuck();
-                *stuck_ = *(dP.stuck_);
-            }
+            std::copy_n(dP.vibInline_, 4, vibInline_);
         }
 
+        ~dsmcParcel() { delete cold_; }
 
-    // Destructor
-
-        ~dsmcParcel()
-        {
-            //deleteTracked(); // TODO TO BE REINTRODUCED
-
-            deleteStuck();
-        }
-
-
+        bool hasTracked() const { return cold_ && cold_->tracked; }
+        bool canPackFlat() const { return !hasTracked() && isFree() && nVibLevels() <= 4; }
+        static long long coldAllocs();
+        static bool hasColdParcels();
+        static long long extendedColdCount();
+        labelList decodedVibLevels() const;
+        void fillVibLevels(label value);
+        void setVibLevel(label mode, label value);
 
         //- Factory class to read-construct particles used for
         //  parallel transfer
@@ -1375,36 +1512,39 @@ public:
         // Access
 
             //- Return const access to type id
-            inline const label& typeId() const;
+            inline label typeId() const;
 
             //- Return const access to velocity
             inline const vector& U() const;
 
             //- Return const access to radial weight
-            inline const scalar& RWF() const;
+            inline scalar RWF() const;
 
             //- Return const access to rotational energy
             inline const scalar& ERot() const;
 
             //- Return const access to electronic energy
-            inline const label& ELevel() const;
+            inline label ELevel() const;
 
             //- Return const access to new parcel
-            inline const label& newParcel() const;
+            inline label newParcel() const;
 
             //- Return const access to the TrackedParcel object pointed by
-            //  tracked_
+            //  tracked_.  A parcel without a TrackedParcel (tracked_ ==
+            //  nullptr) returns a static default-constructed object (the
+            //  state of an untracked parcel), so read-only callers need no
+            //  null check.
             inline const TrackedParcel& tracked() const;
 
-            //- Return the state of the tracked_ pointer
-            //  True if active, false otherwise
+            //- Return true if the parcel carries a TrackedParcel object whose
+            //  tracked flag is set (tracked_ && tracked_->tracked())
             inline bool isTracked() const;
 
             //- Return const access to parcel classification
             //  see Santos W.F., Physical and computational
             //  aspects of shock waves over power-law leading edges,
             //  Physics of Fluids, 20, 016101, 2008
-            inline const label& classification() const;
+            inline label classification() const;
 
             //- Return const access to the StuckParcel object pointed by
             //  stuck_
@@ -1418,35 +1558,51 @@ public:
             //  False if active, true otherwise
             inline bool isFree() const;
 
-            //- Return const access to vibrational energy level for each vib
-            //  energy mode
-            inline const labelList& vibLevel() const;
+            //- Return the vibrational energy levels of the parcel as a
+            //  non-owning view (valid while the parcel lives and its mode
+            //  count is not changed); [i], size() and forAll work as on a
+            //  labelList.  Elements written through the non-const view must
+            //  stay >= 0 (a negative entry would end the list).
+            inline VibView vibLevel() const;
+
+            //- Number of vibrational modes the parcel carries
+            inline label nVibLevels() const;
 
 
         // Edit
 
             //- Return non-const access to typeId
-            inline label& typeId();
+            inline void setTypeId(label value);
 
             //- Return access to velocity
             inline vector& U();
 
             //- Return non-const access to radial weight
-            inline scalar& RWF();
+            inline void setRWF(const scalar value);
 
             //- Return access to rotational energy
             inline scalar& ERot();
 
             //- Return access to electronic energy
-            inline label& ELevel();
+            inline void setELevel(label value);
 
             //- Return access to new parcel
-            inline label& newParcel();
+            inline void setNewParcel(label value);
 
-            //- Return access to the TrackedParcel object
-            inline TrackedParcel& tracked();
+            //- Return access to the TrackedParcel object.  FatalError if the
+            //  parcel has none (tracked_ == nullptr): there is deliberately
+            //  no implicit allocation, call setTracked(...) first.  The
+            //  defaulted arguments carry the caller's file and line into
+            //  the error message.
+            inline TrackedParcel& tracked
+            (
+                const char* callerFile = __builtin_FILE(),
+                const int callerLine = __builtin_LINE()
+            );
 
             //- Construct the TrackedParcel object pointed by tracked_
+            //  (a previous object is released; the new one is built first,
+            //  so arguments may refer to the old object)
             inline void setTracked();
 
             inline void setTracked
@@ -1486,14 +1642,14 @@ public:
                 const DynamicList<FixedList<scalar, 4>>& parcelTrajectory*/
             );
 
-            //- Delete the TrackedParcel pointer and set it to NULL
+            //- Delete the TrackedParcel object and set the pointer to NULL
             inline void deleteTracked();
 
             //- Return access to parcel classification
             //  see Santos W.F., Physical and computational
             //  aspects of shock waves over power-law leading edges,
             //  Physics of Fluids, 20, 016101, 2008
-            inline label& classification();
+            inline void setClassification(label value);
 
             //- Return access to the StuckParcel object
             inline StuckParcel& stuck();
@@ -1510,8 +1666,23 @@ public:
             //- Delete the StuckParcel pointer and set it to NULL
             inline void deleteStuck();
 
-            //- Return access to vibrational energy
-            inline labelList& vibLevel();
+            //- Return a non-owning, writable view of the vibrational levels
+            
+
+            //- Replace the vibrational levels (count and values), exactly as
+            //  the assignment of a labelList did.  FatalError if the list
+            //  holds more than maxVibModes entries or a negative level.
+            inline void setVibLevel(const UList<label>& levels);
+
+            //- Resize to n modes, as labelList::setSize(n, fill): the first
+            //  min(old, n) levels are kept, new ones are set to fill.
+            //  FatalError if n is negative or above maxVibModes, or if the
+            //  fill value is negative.
+            inline void setVibLevelSize(const label n, const label fill = 0);
+
+            //- FatalError for an unstorable vibrational level set
+            //  (called by the setters above)
+            static void vibLevelFatal(const char* what, const label value);
 
 
         // Main calculation loop
@@ -1596,8 +1767,6 @@ public:
                 Istream& is
             );
 
-            enum { maxVibModes = 4 };
-
             struct TransferData
             {
                 scalar position[3];
@@ -1667,14 +1836,134 @@ public:
             //   unpackMagazineRefillCount — magazine refills (arena locks)
             //   unpackArenaBlockCount     — arena block mallocs (::malloc)
             //   unpackArenaInUse          — live slots at report time
-            //   unpackVibReallocCount     — vibScratch growths in unpack
+            //   unpackVibReallocCount     — vibScratch growths in unpack (A2: always 0)
             //   unpackVibMaxModes         — largest vib-mode vector in unpack
             static label unpackAllocCount();
             static label unpackMagazineRefillCount();
             static label unpackArenaBlockCount();
             static label unpackArenaInUse();
+
+            //- mem22v: slots in use of the StuckParcel arena (serial point)
+            static label stuckArenaInUse();
             static label unpackVibReallocCount();
             static label unpackVibMaxModes();
+
+            // memory_opt.md 22b.C: arena block statistics (serial point
+            // only, no thread may be inside the arena) and the optional
+            // return of completely free blocks after a DLB repartition.
+            static void arenaMeasure(dsmcArenaStats& st);
+            static void arenaTrim
+            (
+                const double retainFraction,
+                dsmcArenaStats& st
+            );
+            static void setArenaMmapBlocks(const bool on);
+
+            //- A1: bytes of one arena block (slot size * slots per block),
+            //  so that reports need not repeat the constants
+            static long long arenaBlockBytes();
+            static void arenaBlockSpans
+            (
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans
+            );
+
+            //- A1: the object returned by the const tracked() accessor of a
+            //  parcel without a TrackedParcel (built on first use)
+            static const TrackedParcel& defaultTracked();
+
+            //- A1: FatalError for tracked() on a parcel without a
+            //  TrackedParcel; reports the caller's file and line (does not
+            //  return: abort(FatalError) exits or throws)
+            void trackedNullFatal
+            (
+                const char* callerFile,
+                const int callerLine
+            ) const;
+
+            // memory_opt.md 22.3 F (serial point only): compaction of the
+            // arena after a DLB.  arenaCompactPlan returns every thread
+            // magazine to the arena, then selects the blocks to empty;
+            // arenaCompactCommit restricts the free list to the other
+            // blocks and hands out nTargets slots (false: nothing changed);
+            // arenaCompactRelease gives the old slots back (the ordinary
+            // arenaTrim then returns the emptied blocks).
+            static void arenaCompactPlan
+            (
+                const double retainFraction,
+                dsmcArenaCompactPlan& plan
+            );
+            static bool arenaCompactCommit
+            (
+                const dsmcArenaCompactPlan& plan,
+                const long long nTargets,
+                void** targets
+            );
+            static void arenaCompactRelease
+            (
+                void* const* oldSlots,
+                const long long n
+            );
+
+            // mem22o: fast compaction.  The set of slots in use is taken
+            // from the parcel pointers (a parallel pass over the flat
+            // occupancy array) instead of walking the 10^7-entry free list;
+            // arenaCompactAssign hands out target slots from that map and
+            // arenaCompactFinish rebuilds the (short) free list, unmaps the
+            // emptied blocks and so replaces the former commit / release /
+            // trim steps.  The arena is untouched unless arenaCompactAssign
+            // succeeds.  PlanFast returns false (reason in why) when the
+            // parcel array does not describe exactly the slots in use.
+            static bool arenaCompactPlanFast
+            (
+                const double retainFraction,
+                dsmcArenaCompactPlan& plan,
+                const void* const* parcelPtrs,
+                const long long nParcels,
+                const long long vmaNow,
+                const long long vmaLimit,
+                const bool verifyFreeList,
+                const char*& why
+            );
+            static bool arenaCompactAssign
+            (
+                const dsmcArenaCompactPlan& plan,
+                const long long nTargets,
+                void** targets
+            );
+
+            // batchcompact 27.7: the fast plan over several pointer arrays
+            // (retainExtraSlots is added to the retained free slots,
+            // maxEvacParcels > 0 bounds the number of parcels that the
+            // selected blocks may hold, i.e. the copy work and the
+            // transient memory of one compaction)
+            static bool arenaCompactPlanFastSpans
+            (
+                const double retainFraction,
+                const long long retainExtraSlots,
+                const long long maxEvacParcels,
+                dsmcArenaCompactPlan& plan,
+                const dsmcParcelSpan* spans,
+                const int nSpans,
+                const long long vmaNow,
+                const long long vmaLimit,
+                const bool verifyFreeList,
+                const char*& why
+            );
+
+            //- batchcompact 27.7: free slots of the arena (blocks times
+            //  slots per block minus slots in use; the slots cached in the
+            //  thread magazines count as in use) and the slot capacity;
+            //  lock-free reads, valid at a serial point
+            static long long arenaFreeSlotsApprox();
+            static long long arenaSlotCapacity();
+
+            static bool arenaCompactFinish
+            (
+                const dsmcArenaCompactPlan& plan,
+                const long long nMoved,
+                dsmcArenaStats& st,
+                const bool verify
+            );
 
             static void readFields(Cloud<dsmcParcel>& c);
 
@@ -1691,6 +1980,7 @@ public:
             );
 
             static void writeFields(const Cloud<dsmcParcel>& c);
+            static void removeRadialWeight(const fileName& path);
 
 
     // Operators
@@ -1698,39 +1988,18 @@ public:
         //- Assignment operator
         dsmcParcel& operator=(const dsmcParcel& dP)
         {
+            if (this == &dP) return *this;
+            std::unique_ptr<ColdData> replacement(dP.cold_ ? new ColdData(*dP.cold_) : nullptr);
             particle::operator=(dP);
             U_ = dP.U_;
-            RWF_ = dP.RWF_;
             ERot_ = dP.ERot_;
             ELevel_ = dP.ELevel_;
             typeId_ = dP.typeId_;
             newParcel_ = dP.newParcel_;
-
-            tracked_ = dP.tracked_;
-            /*if (dP.isTracked())
-            {
-                setTracked();
-                *tracked_ = *(dP.tracked_);
-            }
-            else
-            {
-                tracked_ = nullptr;
-            }*/ // TODO TO BE REINTRODUCED
-
             classification_ = dP.classification_;
-
-            if (dP.isStuck())
-            {
-                setStuck();
-                *stuck_ = *(dP.stuck_);
-            }
-            else
-            {
-                stuck_ = nullptr;
-            }
-
-            vibLevel_ = dP.vibLevel_;
-
+            std::copy_n(dP.vibInline_, 4, vibInline_);
+            delete cold_;
+            cold_ = replacement.release();
             return *this;
         }
 

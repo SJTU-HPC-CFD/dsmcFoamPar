@@ -63,12 +63,17 @@ SourceFiles
 #include "cellMeasurements.H"
 
 #include "molsToDelete.H"
+#include "dsmcLazyZeroBuffer.H"
+#include "dsmcOwnedCellIndex.H"
+#include "dsmcMemProfile.H"
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
 #include <fstream>
+#include <memory>
+#include <vector>
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -217,12 +222,23 @@ private:
         //  stdout in replicated-mesh mode, so the probe writes files)
         std::ofstream offloadProbeFile_;
 
-        //- Per-cell collision candidate counts for diagnostics/DLB
+        //- cloudarrays 3c (memory_opt.md 27.6): cloudOwnedCollisionArrays
+        //  (default true).  Master switch of the owned-sized run-time
+        //  collision arrays below.
+        bool ownedCollisionArrays_;
+
+        //- Candidates of the last collide() summed over the cells: the only
+        //  per-step quantity the DLB code and the diagnostics read from the
+        //  former per-cell nCandidatesPerCell_.  Set by the collision model.
+        label lastCandidateTotal_;
+
+        //- Per-cell collision candidate counts.  Legacy full-mesh array,
+        //  allocated and written ONLY with cloudOwnedCollisionArrays false
+        //  (A/B memory comparison); nothing reads it.  Empty by default.
         labelList nCandidatesPerCell_;
 
-        //- Per-cell move work counters for diagnostics/DLB
-        labelList moveItersPerCell_;
-        labelList moveItersPerCellCumulative_;
+        //- (moveItersPerCell_ and moveItersPerCellCumulative_ were never
+        //  written or read: removed in cloudarrays 3c)
 
         //- Optional ordered parcel view used by migration paths
         List<dsmcParcel*> moveOrderedParcels_;
@@ -266,6 +282,16 @@ private:
         scalar profilePostBoundaryMeasCleanCpu_;
         scalar profilePostCellMeasCleanCpu_;
 
+        bool unifyMoveOccupancyView_;
+        std::int64_t unifyZeroDelCopies_ = 0;
+        std::int64_t unifyMoveOccInputs_ = 0;
+        std::int64_t unifyMoveReleases_ = 0;
+        std::int64_t unifyDlbOccInputs_ = 0;
+        bool memProfileVmaTags_;
+        void memProfileVmaTags(const char* tag);
+        void memProfileDlbVmaTags(const label step);
+        void releaseMoveOrderedParcelsKeepOccupancy();
+
         //- Flat cell occupancy view used by OpenMP paths
         DynamicList<dsmcParcel*> occupancyOrderedParcels_;
         labelList occupancyCellOffsets_;
@@ -273,8 +299,47 @@ private:
         labelList occupancyCollisionCells_;
         labelList occupancyOwnedCollisionCells_;
         bool occupancyOrderedParcelsValid_;
+        // Flat occupancy plus pending appends contains every live parcel exactly once.
+        bool occupancyParcelsComplete_ = false;
         mutable bool cellOccupancyMaterialized_;
-        List<labelList> occupancyThreadCellCounts_;
+        // memory_opt.md 22.2: one lazily-zero mmap'd array of nCells labels
+        // per OpenMP thread (replaces List<labelList>); untouched pages are
+        // not resident.  Indexed by global cell index exactly as before.
+        std::vector<std::unique_ptr<dsmcLazyZeroLabelArray>>
+            occupancyThreadCellCounts_;
+        //- owner version (rebalanceCount + autoRebalanceCount) seen by the
+        //  last threaded build; a change makes the next build drop all pages
+        label occupancyCountsOwnerVersion_;
+        //- occupancyThreadCountsValidate: check the arrays are all zero
+        //  after the reset phase of every build (touches every page)
+        bool occupancyCountsValidate_;
+        //- cloudarrays 3d (memory_opt.md 27.6): cloudOwnedOccupancyCounts
+        //  (default false since release5, memory_opt.md 27.9; true switches it on
+        //  on meshes of >= cloudOwnedOccupancyMinCells cells).  The per-thread
+        //  count arrays above are sized by
+        //  the cells this rank OWNS (position in the replicated mesh's
+        //  ascending myCells_, through occupancyOwnedIndex_) instead of by
+        //  nCells, so a thread array no longer holds one 4 KiB page per page
+        //  of global cell numbers that contains an owned cell.  Parcels in a
+        //  cell the rank does not own (not expected after a migration; kept
+        //  correct) are counted through occupancyThreadForeignCells_ and the
+        //  full-mesh totals.  occupancyThreadActiveCells_ then holds owned
+        //  positions, not global cells.
+        bool ownedOccupancyCounts_;
+        //- cloudOwnedOccupancyMinCells (default 2000000): the owned-indexed
+        //  arrays are used only on meshes with at least this many cells.  On
+        //  small meshes the arrays are small anyway and the extra owned-cell
+        //  lookup per parcel is a measurable cost (pal-phd, 104151 cells:
+        //  build_occupancy 2-4 x), see results/cloudarrays-20261204.
+        label ownedOccupancyMinCells_;
+        bool occupancyOwnedVerify_;
+        dsmcOwnedCellIndex occupancyOwnedIndex_;
+        //- incremented whenever occupancyOwnedIndex_ is rebuilt (owner change)
+        label occupancyOwnedGeneration_;
+        //- generation / mode seen by the last threaded build
+        label occupancyCountsGeneration_;
+        bool occupancyCountsOwnedMode_;
+        List<DynamicList<label>> occupancyThreadForeignCells_;
         List<DynamicList<label>> occupancyThreadActiveCells_;
         labelList occupancyTotalCounts_;
         // §46 P1 reverted: the sparse-clear/parallel-classification trial
@@ -286,6 +351,12 @@ private:
         //List<DynamicList<dsmcParcel*> > cellOccupancy_;
         DynamicList<DynamicList<dsmcParcel*>> cellOccupancy_; // EDITED VINCENT
 
+        //- mem24 S2: the eight per-cell lists below (rhoNMeanElectron_ ..
+        //  cellVelocity_) are only read/written by removeElectrons() and
+        //  addElectrons(), which run only when the species list contains
+        //  "e-".  They are default-constructed empty and allocated at nCells
+        //  (global cell index, zero) by allocateElectronLists() on the first
+        //  call of either function.
         //- A data structure holding electron number density
         scalarList rhoNMeanElectron_;
 
@@ -315,8 +386,15 @@ private:
         //  updated as required, and read in on start/restart.
         volScalarField sigmaTcRMax_;
 
-        //- A field holding the remainder from the previous collision selections
+        //- The remainder from the previous collision selections (NTC).
+        //  cloudarrays 3c: with collisionRemainderOwned_ it is owned-sized
+        //  and indexed by ownedCellIndex_.index(cell) (= position in the
+        //  replicated mesh's ascending myCells_); otherwise full-mesh,
+        //  indexed by the global cell as before.  Access through
+        //  collisionRemainder(cell).
         scalarField collisionSelectionRemainder_;
+        bool collisionRemainderOwned_;
+        dsmcOwnedCellIndex ownedCellIndex_;
 
         //- Parcel constant properties - one for each type
         List<dsmcParcel::constantProperties> constProps_;
@@ -399,6 +477,25 @@ private:
         //- Record which particles are in which cell
         void buildCellOccupancy();
 
+        //- memory_opt.md 22.1: collective memory checkpoints (inline tests
+        //  of one bool when replicatedMeshMemProfile is off).  memStage only
+        //  fires inside the first replicatedMeshMemProfileDetailSteps steps.
+        inline void memMark(const char* l) const
+        {
+            if (dsmcMemProfile::enabled())
+            {
+                dsmcMemProfile::markImpl(l, std::int64_t(this->size()));
+            }
+        }
+
+        inline void memStage(const char* l) const
+        {
+            if (dsmcMemProfile::stageActive())
+            {
+                dsmcMemProfile::markImpl(l, std::int64_t(this->size()));
+            }
+        }
+
 
         //- Materialize DynamicList cell occupancy from the flat view
         void materializeCellOccupancy();
@@ -415,6 +512,12 @@ private:
         //- When mesh changed, relocate the patch/face of stuck parcels
         void relocateStuckParcels();
 
+        //- memory_opt.md 22.3 F: copy the parcels of the least occupied arena
+        //  blocks into free slots of the other blocks (cloud list order and
+        //  every holder of dsmcParcel* preserved), so that the following
+        //  arenaTrim can return the emptied blocks.  Serial point only.
+        void compactParcelArena(const double retainFraction, const bool verify);
+
         //- When mesh has changed, changed the size of cellOccupancy_
         void buildCellOccupancyFromScratch();
 
@@ -427,6 +530,11 @@ private:
         //- When mesh has changed, change the size of collisionSelectionRemainder_
         void buildCollisionSelectionRemainderFromScratch();
 
+        //- cloudarrays 3c: true if the owned-sized collision arrays may be
+        //  used with the present configuration (logs the reason if not)
+        bool ownedCollisionArraysSupported(const bool log);
+
+
         //- When mesh has changed, update the boundaries
         void resetBoundaries();
 
@@ -434,6 +542,7 @@ private:
         void resetMeasurementTools();
 
         //- Refresh whether face-flux tracking is required by active fields
+        //  (also allocates/frees the face-flux arrays of trackingInfo_)
         void refreshTrackerUsage();
 
         //- Invalidate cached parcel-order/occupancy views after particle edits
@@ -444,6 +553,10 @@ private:
 
         //- True when collisions need live macroscopic field temperatures
         bool collisionModelUsesMacroscopicFieldTemperature() const;
+
+        //- mem24 S2: allocate the eight electron/cell-velocity lists at
+        //  mesh_.nCells() (zero) unless already allocated
+        void allocateElectronLists();
 
         //- Remove electrons after adding their velocities to a DynamicList
         void removeElectrons();
@@ -573,9 +686,44 @@ public:
         // updating.
         inline volScalarField& sigmaTcRMax();
 
-        //- Return the collision selection remainder field.  non-const
-        // access to allow updating.
-        inline scalarField& collisionSelectionRemainder();
+        //- Return the collision selection remainder of a cell (cloudarrays
+        //  3c).  The cell must be owned by this rank when the remainder is
+        //  owned-sized (FatalError otherwise).  Non-const to allow updating.
+        inline scalar& collisionRemainder(const label cellI);
+
+        //- True if the remainder is owned-sized
+        inline bool collisionRemainderOwned() const
+        {
+            return collisionRemainderOwned_;
+        }
+
+        //- cloudarrays 3c: switch the remainder to owned storage (compact the
+        //  full-mesh array, values kept bitwise).  Called once the owned set
+        //  is final: at the end of the replicated mesh's initialize() (after
+        //  a processor-checkpoint restore, which can change the owner map)
+        //  and after the remainder is drawn when the mesh was initialised
+        //  first.  No-op unless the replicated mesh is active and supports it.
+        //  A later owner change goes through setOwnedCollisionRemainder().
+        void adoptOwnedCollisionRemainder(const bool log = true);
+
+        //- cloudarrays 3d: the replicated mesh rebuilt its owned-cell list
+        //  (called at the end of rebuildMyCells(), ascending list)
+        void noteOwnedCellsChanged(const labelList& ownedAscending);
+
+        //- cloudarrays 3c: install the remainder of a NEW owned set (values
+        //  ordered like the ascending list); rebuilds ownedCellIndex_.  Only
+        //  with collisionRemainderOwned().
+        void setOwnedCollisionRemainder
+        (
+            const labelList& ownedAscending,
+            const scalarField& values
+        );
+
+        //- Owned-cell index (valid when collisionRemainderOwned())
+        inline const dsmcOwnedCellIndex& ownedCellIndex() const
+        {
+            return ownedCellIndex_;
+        }
 
         //- Return all of the constant properties
         inline const List<dsmcParcel::constantProperties>&
@@ -964,7 +1112,7 @@ public:
                 const label typeId,
                 const label newParcel,
                 const label classification,
-                const labelList& vibLevel
+                const UList<label>& vibLevel
             );
 
             //- Add new stuck parcel
@@ -983,7 +1131,7 @@ public:
                 const label typeId,
                 const label newParcel,
                 const label classification,
-                const labelList& vibLevel,
+                const UList<label>& vibLevel,
                 // stuck properties of the parent parcel:
                 // wallTemperature:
                 //   [0]: Temperature
@@ -1017,6 +1165,12 @@ public:
 
             //- Evolve the cloud (move, collide, compute)
             void evolve();
+            void profileAfterOutputRelease()
+            {
+                char tag[64];
+                std::snprintf(tag, sizeof(tag), "step %d after output release", int(mesh_.time().timeIndex()));
+                memProfileVmaTags(tag);
+            }
 
             //- Evolve the cloud (move, collide)
             void evolve_moveAndCollide();
@@ -1027,14 +1181,28 @@ public:
             //- Print accumulated profiling summary
             void printProfileSummary() const;
 
+            //- memory_opt.md 22.1 (replicatedMeshMemProfile): print the
+            //  large-array inventory; collective, no-op when switched off
+            void memProfileInventory(const char* tag) const;
+
+            //- memory_opt.md 22b.A: per-member inventory of every dsmcField
+            //  model (dsmcVolFields); collective, no-op when switched off
+            void memProfileFieldsInventory(const char* tag) const;
+
+            //- memory_opt.md 22b.C1: dsmcParcel arena block statistics
+            //  (collective; serial point; no-op when switched off)
+            void memProfileArena(const char* tag) const;
+
             //- Report the full wall time of the last completed main-loop
             //  iteration (forwarded to the replicated mesh for the wall
             //  trigger metric; no-op without replicated mesh)
             void setLastStepWallTime(const scalar t);
+            //- cloudarrays 3c: cells with candidates in the last collision step
+            //  and their counts (parallel lists, a cell may appear twice)
             void accumulateCellCostCandidates
             (
-                const labelList& counts,
-                const labelList& touched
+                const labelList& cells,
+                const labelList& counts
             );   // §45 P0
 
             inline bool openmpEnabled() const
@@ -1157,6 +1325,8 @@ public:
                 return profilePostCleanWall_;
             }
 
+            //- cloudarrays 3c: the legacy per-cell array (empty unless
+            //  cloudOwnedCollisionArrays false)
             inline const labelList& nCandidatesPerCell() const
             {
                 return nCandidatesPerCell_;
@@ -1167,24 +1337,21 @@ public:
                 return nCandidatesPerCell_;
             }
 
-            inline const labelList& moveItersPerCell() const
+            //- cloudOwnedCollisionArrays (3c master switch)
+            inline bool ownedCollisionArrays() const
             {
-                return moveItersPerCell_;
+                return ownedCollisionArrays_;
             }
 
-            inline labelList& moveItersPerCell()
+            //- Candidates of the last collide(), summed over the cells
+            inline label lastCandidateTotal() const
             {
-                return moveItersPerCell_;
+                return lastCandidateTotal_;
             }
 
-            inline const labelList& moveItersPerCellCumulative() const
+            inline void setLastCandidateTotal(const label n)
             {
-                return moveItersPerCellCumulative_;
-            }
-
-            inline labelList& moveItersPerCellCumulative()
-            {
-                return moveItersPerCellCumulative_;
+                lastCandidateTotal_ = n;
             }
 
             inline bool hasMoveOrderedParcels() const
@@ -1219,6 +1386,11 @@ public:
                 const labelList& threadOffsets
             );
 
+            void processorWriteProfile(const char* stage, label cells=-1,
+                label faces=-1, label internal=-1, label points=-1) const;
+            void processorPostWriteTrim() const;
+            void processorReleaseMoveOrdered();
+
             void beginMoveAppendCapture();
 
             void endMoveAppendCapture();
@@ -1245,6 +1417,7 @@ public:
                 moveOrderedThreadOffsets_.clear();
                 moveOrderedParcelsValid_ = false;
                 moveAppendedParcels_.clear();
+                occupancyParcelsComplete_ = false;
                 occupancyOrderedParcelsValid_ = false;
                 cellOccupancyMaterialized_ = false;
             }
@@ -1257,6 +1430,54 @@ public:
 
             void deleteParcel(dsmcParcel* p);
 
+            //- batchcompact 27.7: compaction of the parcel arena between the
+            //  rounds of the batched DLB migration (default off,
+            //  dsmcParcelArenaCompactBetweenBatches).
+            //  arenaBatchCompactTrigger: true when the free slots of the
+            //  arena beyond remainingIncoming (the slots that the rounds
+            //  still to come will fill) pass the configured thresholds;
+            //  local, no communication.
+            //  compactParcelArenaBatch: serial point between two rounds
+            //  (all sends and receives complete, no thread inside the
+            //  arena).  'spans' are the pointer arrays that are live in the
+            //  migration (their union is exactly the cloud); every other
+            //  holder of parcel pointers (ordered views, appended list,
+            //  occupancy tables) is stale at this point by construction
+            //  (deleteParticle invalidated them) and is not read before the
+            //  migration tail rebuilds it.  Returns true if parcels were
+            //  moved; purely local, no MPI call.
+            bool arenaBatchCompactEnabled() const;
+            bool arenaBatchCompactTrigger
+            (
+                const long long remainingIncoming
+            ) const;
+            bool compactParcelArenaBatch
+            (
+                const std::vector<dsmcParcelSpan>& spans,
+                const long long remainingIncoming,
+                const int round,
+                const int nRounds,
+                double& wall,
+                long long& moved,
+                long long& bytesReturned
+            );
+
+            inline bool unifyMoveOccupancyView() const
+            {
+                return unifyMoveOccupancyView_;
+            }
+
+            inline bool occupancyParcelsComplete() const
+            {
+                return occupancyParcelsComplete_;
+            }
+
+            void appendAppendedToOccupancyForMove();
+
+            inline void noteUnifyZeroDelCopy() { ++unifyZeroDelCopies_; }
+            inline void noteUnifyMoveOccInput() { ++unifyMoveOccInputs_; }
+            inline void noteUnifyDlbOccInput() { ++unifyDlbOccInputs_; }
+
             inline bool hasOccupancyOrderedParcels() const
             {
                 return occupancyOrderedParcelsValid_;
@@ -1266,6 +1487,11 @@ public:
             {
                 return occupancyOrderedParcels_;
             }
+
+            //- mem24 S3 verify mode: recount the parcels per cell by walking
+            //  the cloud list and compare with the flat occupancy view
+            //  (offsets and cell of every entry); aborts on a mismatch
+            void verifyFlatOccupancy(const char* where) const;
 
             inline const labelList& occupancyCellOffsets() const
             {

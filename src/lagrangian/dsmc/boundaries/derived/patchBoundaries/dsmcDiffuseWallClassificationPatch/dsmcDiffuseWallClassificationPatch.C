@@ -88,8 +88,6 @@ void dsmcDiffuseWallClassificationPatch::controlParticle(dsmcParcel& p, dsmcParc
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
     label typeId = p.typeId();
 
     vector nw = p.normal();
@@ -147,12 +145,12 @@ void dsmcDiffuseWallClassificationPatch::controlParticle(dsmcParcel& p, dsmcParc
 
     ERot = cloud_.equipartitionRotationalEnergy(T, rotationalDof);
 
-    vibLevel = cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+    p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
     //- "Class I or class III molecules are progressively
     //- transformed into class II molecule when it interacts with the
     //- body surface."
-    p.classification() = 1;
+    p.setClassification(1);
 
     measurePropertiesAfterControl(p, 0.0);
 }

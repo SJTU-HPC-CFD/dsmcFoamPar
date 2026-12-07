@@ -25,6 +25,10 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "dsmcMeshFill.H"
 #include "addToRunTimeSelectionTable.H"
 #include "IFstream.H"
@@ -108,9 +112,9 @@ void dsmcMeshFill::setInitialConfiguration()
         );
     }
 
-    forAll(mesh_.cells(), cellI)
+    for (label cellI=0; cellI<mesh_.nCells(); ++cellI)
     {
-        List<tetIndices> cellTets = polyMeshTetDecomposition::cellTetIndices
+        List<tetIndices> cellTets = cloudCellFaces::tets
         (
             mesh_,
             cellI
@@ -330,6 +334,10 @@ void Foam::dsmcMeshFill::setInitialConfigParallel
     #endif
     for (label ci = 0; ci < nCells; ++ci)
     {
+        #ifdef _OPENMP
+        if (ci==0 && cloudCellFaces::boundMesh==&mesh_)
+            std::fprintf(stderr,"sec32c_fill_team: rank=%d threads=%d\n",int(filterRank),omp_get_num_threads());
+        #endif
         const label cellI = ownedCells[ci];
 
         // per-cell deterministic RNG: independent of thread/rank assignment
@@ -339,7 +347,7 @@ void Foam::dsmcMeshFill::setInitialConfigParallel
         Random cellRng(label(h & 0x7FFFFFFFULL));
 
         const List<tetIndices> cellTets =
-            polyMeshTetDecomposition::cellTetIndices(mesh_, cellI);
+            cloudCellFaces::tets(mesh_, cellI);
 
         label nCellParcels = 0;
 

@@ -214,8 +214,6 @@ void dsmcFixedHeatFluxFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::tra
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
 //     label& ELevel = p.ELevel();
 
     label typeId = p.typeId();
@@ -225,7 +223,7 @@ void dsmcFixedHeatFluxFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::tra
     scalar preIE = 0.5*m*(U & U) + ERot;
 //         + cloud_.constProps(typeId).electronicEnergyList()[ELevel];
 
-    preIE += cloud_.constProps(typeId).eVib_tot(vibLevel);
+    preIE += cloud_.constProps(typeId).eVib_tot(p.vibLevel());
 
     label faceId = findIndex(faces_, p.face());
 
@@ -285,14 +283,14 @@ void dsmcFixedHeatFluxFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::tra
 
     ERot = cloud_.equipartitionRotationalEnergy(T, rotationalDof);
 
-    vibLevel = cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+    p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
     measurePropertiesAfterControl(p, 0.0);
 
     scalar postIE = 0.5*m*(U & U) + ERot;
 //         + cloud_.constProps(typeId).electronicEnergyList()[p.ELevel()] ;
 
-    postIE += cloud_.constProps(typeId).eVib_tot(vibLevel);
+    postIE += cloud_.constProps(typeId).eVib_tot(p.vibLevel());
 
 //     ELevel = cloud_.equipartitionElectronicLevel
 //                     (

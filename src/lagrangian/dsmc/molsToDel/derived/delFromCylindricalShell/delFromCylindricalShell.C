@@ -25,6 +25,7 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "delFromCylindricalShell.H"
 #include "addToRunTimeSelectionTable.H"
 #include "IFstream.H"
@@ -62,14 +63,14 @@ delFromCylindricalShell::delFromCylindricalShell
 
     // check if start point is in the mesh
 
-    if(mesh_.findCell(startPoint_) == -1)
+    if(cloudCellFaces::findCell(mesh_, startPoint_) == -1)
     {
         Info<< "WARNING: starting point " << startPoint_
             << " is selected outside the mesh."
             << endl;
     }
 
-    if(mesh_.findCell(endPoint_) == -1)
+    if(cloudCellFaces::findCell(mesh_, endPoint_) == -1)
     {
         Info<< "WARNING: end point " << endPoint_
             << " is selected outside the mesh."

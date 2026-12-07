@@ -25,6 +25,7 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "dsmcZoneBounded.H"
 #include "addToRunTimeSelectionTable.H"
 #include "graph.H"
@@ -514,7 +515,7 @@ void dsmcZoneBounded::calculateField()
                     if(cloud_.axisymmetric())
                     {
 
-                        label cellI = mesh_.findCell(p->position());
+                        label cellI = cloudCellFaces::findCell(mesh_, p->position());
 
                         const point& cC = cloud_.mesh().cellCentres()[cellI];
                         scalar radius = cC.y();

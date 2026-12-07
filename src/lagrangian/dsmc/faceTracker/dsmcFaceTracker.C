@@ -52,7 +52,9 @@ dsmcFaceTracker::dsmcFaceTracker
 )
 :
     mesh_(refCast<const fvMesh>(mesh)),
-    cloud_(cloud)
+    cloud_(cloud),
+    alwaysAllocate_(false),
+    allocated_(false)
 {}
 
 
@@ -67,13 +69,59 @@ dsmcFaceTracker::dsmcFaceTracker
     mesh_(refCast<const fvMesh>(mesh)),
     cloud_(cloud),
     parcelIdFlux_(cloud_.typeIdList().size()),
-    massIdFlux_(cloud_.typeIdList().size())
+    massIdFlux_(cloud_.typeIdList().size()),
+    alwaysAllocate_
+    (
+        mesh.time().controlDict().lookupOrDefault<bool>
+        (
+            "dsmcFaceTrackerAlwaysAllocate",
+            false
+        )
+    ),
+    allocated_(false)
+{
+    // memory_opt.md 22b.B: with the default (false) nothing is allocated
+    // here; dsmcCloud::refreshTrackerUsage() allocates the arrays as soon
+    // as a dsmcFluxSurface field is configured.
+    if (alwaysAllocate_)
+    {
+        allocateFields();
+    }
+}
 
+
+void dsmcFaceTracker::allocateFields()
 {
     forAll(parcelIdFlux_, i)
     {
         parcelIdFlux_[i].setSize(mesh_.nFaces(), 0.0);
         massIdFlux_[i].setSize(mesh_.nFaces(), 0.0);
+    }
+
+    allocated_ = true;
+}
+
+
+void dsmcFaceTracker::setActive(const bool active)
+{
+    if (alwaysAllocate_)
+    {
+        return;
+    }
+
+    if (active && !allocated_)
+    {
+        allocateFields();
+    }
+    else if (!active && allocated_)
+    {
+        forAll(parcelIdFlux_, i)
+        {
+            parcelIdFlux_[i].clear();
+            massIdFlux_[i].clear();
+        }
+
+        allocated_ = false;
     }
 }
 // * * * * * * * * * * * * * * * * Destructor  * * * * * * * * * * * * * * * //
@@ -87,6 +135,11 @@ void dsmcFaceTracker::clean()
 {
     //- clean geometric fields
 
+    if (!allocated_)
+    {
+        return;
+    }
+
     forAll(parcelIdFlux_, i)
     {
         parcelIdFlux_[i] = scalar(0.0);
@@ -98,6 +151,11 @@ void dsmcFaceTracker::clean()
 //reset size of fields after mesh has changed
 void dsmcFaceTracker::reset()
 {
+    if (!allocated_)
+    {
+        return;
+    }
+
     forAll(parcelIdFlux_, i)
     {
         parcelIdFlux_[i].setSize(mesh_.nFaces(), 0.0);
@@ -129,6 +187,14 @@ void dsmcFaceTracker::trackFaceTransition
     const label& crossedFaceI
 )
 {
+    if (!allocated_)
+    {
+        FatalErrorInFunction
+            << "face flux tracking requested but the dsmcFaceTracker arrays "
+            << "are not allocated (trackerActive_ false?)"
+            << exit(FatalError);
+    }
+
     // Note: We have to use the parcels RWF in the following accumulations, the
     // reason for this being that the step in which parcels might be cloned or
     // deleted (e.g. in axisymmetric simulations) is carried out _after_ the

@@ -25,6 +25,7 @@ Description
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "delFromSphere.H"
 #include "addToRunTimeSelectionTable.H"
 #include "IFstream.H"
@@ -59,7 +60,7 @@ delFromSphere::delFromSphere
 
     // check if start point is in the mesh
 
-    if(mesh_.findCell(startPoint_) == -1)
+    if(cloudCellFaces::findCell(mesh_, startPoint_) == -1)
     {
         Info<< "WARNING: starting point " << startPoint_
             << " is selected outside the mesh."

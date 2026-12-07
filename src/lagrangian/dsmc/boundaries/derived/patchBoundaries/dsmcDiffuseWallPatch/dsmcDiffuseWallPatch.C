@@ -82,9 +82,7 @@ void dsmcDiffuseWallPatch::performDiffuseReflection
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
-    label& ELevel = p.ELevel();
+    label ELevel = p.ELevel();
 
     const label& typeId = p.typeId();
 
@@ -114,8 +112,7 @@ void dsmcDiffuseWallPatch::performDiffuseReflection
     ERot = cloud_.equipartitionRotationalEnergy(T, rotationalDof);
 
 
-    vibLevel =
-        cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+    p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
 
     ELevel = cloud_.equipartitionElectronicLevel
@@ -124,6 +121,7 @@ void dsmcDiffuseWallPatch::performDiffuseReflection
             cloud_.constProps(typeId).electronicDegeneracyList(),
             cloud_.constProps(typeId).electronicEnergyList()
         );
+    p.setELevel(ELevel);
 
     if (localVelocity != vector::zero)
     {

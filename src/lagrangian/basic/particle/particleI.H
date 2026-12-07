@@ -23,6 +23,7 @@ License
 
 \*---------------------------------------------------------------------------*/
 
+#include "cloudCellFaces.H"
 #include "polyMesh.H"
 #include "Time.H"
 
@@ -488,11 +489,11 @@ inline void Foam::particle::crossEdgeConnectedFace
 )
 {
     const faceList& pFaces = mesh_.faces();
-    const cellList& pCells = mesh_.cells();
+    
 
     const Foam::face& f = pFaces[tetFaceI];
 
-    const Foam::cell& thisCell = pCells[cellI];
+    const auto thisCell = cloudCellFaces::faces(mesh_,cellI);
 
     forAll(thisCell, cFI)
     {
@@ -718,8 +719,7 @@ inline void Foam::particle::initCellFacePt()
 {
     if (cellI_ == -1)
     {
-        mesh_.findCellFacePt
-        (
+        cloudCellFaces::locate(mesh_,
             position_,
             cellI_,
             tetFaceI_,
@@ -735,14 +735,13 @@ inline void Foam::particle::initCellFacePt()
     }
     else
     {
-        mesh_.findTetFacePt(cellI_, position_, tetFaceI_, tetPtI_);
+        cloudCellFaces::findTet(mesh_, cellI_, position_, tetFaceI_, tetPtI_);
 
         if (tetFaceI_ == -1 || tetPtI_ == -1)
         {
             label oldCellI = cellI_;
 
-            mesh_.findCellFacePt
-            (
+            cloudCellFaces::locate(mesh_,
                 position_,
                 cellI_,
                 tetFaceI_,
@@ -755,7 +754,7 @@ inline void Foam::particle::initCellFacePt()
                 // number, but hasn't been able to find a cell to
                 // occupy.
 
-                if (!mesh_.pointInCellBB(position_, oldCellI, 0.1))
+                if (!cloudCellFaces::inBounds(mesh_,position_, oldCellI, 0.1))
                 {
                     // If the position is not inside the (slightly
                     // extended) bound-box of the cell that it thought
@@ -799,8 +798,7 @@ inline void Foam::particle::initCellFacePt()
                 {
                     newPosition += trackingCorrectionTol*(cC - position_);
 
-                    mesh_.findTetFacePt
-                    (
+                    cloudCellFaces::findTet(mesh_, 
                         cellI_,
                         newPosition,
                         tetFaceI_,
@@ -859,8 +857,7 @@ inline bool Foam::particle::initCellFacePtOrDeleteLostParticle()
 {
     if (cellI_ == -1)
     {
-        mesh_.findCellFacePt
-        (
+        cloudCellFaces::locate(mesh_,
             position_,
             cellI_,
             tetFaceI_,
@@ -876,14 +873,13 @@ inline bool Foam::particle::initCellFacePtOrDeleteLostParticle()
     }
     else
     {
-        mesh_.findTetFacePt(cellI_, position_, tetFaceI_, tetPtI_);
+        cloudCellFaces::findTet(mesh_, cellI_, position_, tetFaceI_, tetPtI_);
 
         if (tetFaceI_ == -1 || tetPtI_ == -1)
         {
             label oldCellI = cellI_;
 
-            mesh_.findCellFacePt
-            (
+            cloudCellFaces::locate(mesh_,
                 position_,
                 cellI_,
                 tetFaceI_,
@@ -896,7 +892,7 @@ inline bool Foam::particle::initCellFacePtOrDeleteLostParticle()
                 // number, but hasn't been able to find a cell to
                 // occupy.
 
-                if (!mesh_.pointInCellBB(position_, oldCellI, 0.1))
+                if (!cloudCellFaces::inBounds(mesh_,position_, oldCellI, 0.1))
                 {
                     // If the position is not inside the (slightly
                     // extended) bound-box of the cell that it thought
@@ -945,8 +941,7 @@ inline bool Foam::particle::initCellFacePtOrDeleteLostParticle()
                 {
                     newPosition += trackingCorrectionTol*(cC - position_);
 
-                    mesh_.findTetFacePt
-                    (
+                    cloudCellFaces::findTet(mesh_, 
                         cellI_,
                         newPosition,
                         tetFaceI_,

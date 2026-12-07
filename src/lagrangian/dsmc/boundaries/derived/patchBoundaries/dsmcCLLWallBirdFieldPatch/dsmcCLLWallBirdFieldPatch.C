@@ -126,8 +126,6 @@ void dsmcCLLWallBirdFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::track
 
     scalar& ERot = p.ERot();
 
-    labelList& vibLevel = p.vibLevel();
-
     label wppIndex = p.patch(p.face());
 
     const polyPatch& patch = mesh_.boundaryMesh()[wppIndex];
@@ -297,7 +295,7 @@ void dsmcCLLWallBirdFieldPatch::controlParticle(dsmcParcel& p, dsmcParcel::track
 
     ERot = physicoChemical::k.value()*T*((rRot*rRot) + (om*om) + (2.0*rRot*om*cosThetaRot));
 
-    vibLevel = cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId);
+    p.setVibLevel(cloud_.equipartitionVibrationalEnergyLevel(T, vibrationalDof, typeId));
 
     measurePropertiesAfterControl(p, 0.0);
 }

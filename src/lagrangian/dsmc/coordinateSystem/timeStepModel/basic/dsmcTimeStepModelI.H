@@ -77,13 +77,13 @@ inline bool dsmcTimeStepModel::uniformDeltaT() const
 
 inline const volScalarField& dsmcTimeStepModel::nParticles() const
 {
-    return nParticles_;
+    return materializeNParticles();
 }
 
 
 inline scalar dsmcTimeStepModel::nParticles(const label celli) const
 {
-    return nParticles_[celli];
+    return nParticlesField_.valid() ? nParticlesField_()[celli] : constantNParticles_;
 }
 
 
@@ -93,13 +93,14 @@ inline scalar dsmcTimeStepModel::nParticles
     const label facei
 ) const
 {
-    return nParticles_.boundaryField()[patchi][facei];
+    return nParticlesField_.valid()
+      ? nParticlesField_().boundaryField()[patchi][facei] : constantNParticles_;
 }
 
 
 inline scalar dsmcTimeStepModel::nParticles(const label celli)
 {
-    return nParticles_[celli];
+    return nParticlesField_.valid() ? nParticlesField_()[celli] : constantNParticles_;
 }
 
 
@@ -109,7 +110,8 @@ inline scalar dsmcTimeStepModel::nParticles
     const label facei
 )
 {
-    return nParticles_.boundaryField()[patchi][facei];
+    return nParticlesField_.valid()
+      ? nParticlesField_().boundaryField()[patchi][facei] : constantNParticles_;
 }
 
 

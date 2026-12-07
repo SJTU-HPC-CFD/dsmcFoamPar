@@ -82,7 +82,9 @@ public:
 
     inline scalar sample01()
     {
-        return scalar((next() >> 11)*0x1.0p-53);
+        // 2^-53 as a decimal literal: gcc with -std=c++11 rejects
+        // hex-float literals (0x1.0p-53); the value is exact either way.
+        return scalar((next() >> 11)*1.1102230246251565e-16);
     }
 
     inline label position(const label n)

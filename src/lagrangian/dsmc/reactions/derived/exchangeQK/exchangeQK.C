@@ -318,9 +318,9 @@ void exchangeQK::exchange
             + heatOfReactionExchangeJoules_;
 
         //- p is originally the molecule and becomes the atom
-        p.typeId() = typeIdAtom;
+        p.setTypeId(typeIdAtom);
         p.ERot() = 0.0;
-        p.vibLevel().setSize
+        p.setVibLevelSize
         (
             cloud_.constProps
             (
@@ -328,12 +328,12 @@ void exchangeQK::exchange
             ).nVibrationalModes(),
             0
         );
-        p.ELevel() = 0;
+        p.setELevel(0);
 
         //- q is originally the atom and becomes the molecule
-        q.typeId() = typeIdMol;
+        q.setTypeId(typeIdMol);
         q.ERot() = 0.0;
-        q.vibLevel().setSize
+        q.setVibLevelSize
         (
             cloud_.constProps
             (
@@ -341,7 +341,7 @@ void exchangeQK::exchange
             ).nVibrationalModes(),
             0
         );
-        q.ELevel() = 0;
+        q.setELevel(0);
         
         //- Energy redistribution for particle q
         cloud_.binaryCollision().redistribute

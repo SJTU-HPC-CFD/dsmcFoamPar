@@ -267,13 +267,13 @@ void noRepeatCollisions::collide()
             scalar sigmaTcRMax = cloud_.sigmaTcRMax()[cellI];
 
             scalar selectedPairs =
-                cloud_.collisionSelectionRemainder()[cellI]
+                cloud_.collisionRemainder(cellI)
               + 0.5*nC*(nC - 1)*cloud_.nParticles(cellI)*sigmaTcRMax*deltaT
                /mesh_.cellVolumes()[cellI];
 
             label nCandidates(selectedPairs);
 
-            cloud_.collisionSelectionRemainder()[cellI] = selectedPairs - nCandidates;
+            cloud_.collisionRemainder(cellI) = selectedPairs - nCandidates;
 
             collisionCandidates += nCandidates;
 

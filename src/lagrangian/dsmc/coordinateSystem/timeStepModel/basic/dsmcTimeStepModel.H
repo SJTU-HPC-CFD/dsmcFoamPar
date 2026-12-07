@@ -60,7 +60,11 @@ protected:
         const fvMesh& mesh_;
 
         //- Number of real particles represented by a DSMC parcel
-        volScalarField nParticles_;
+        scalar constantNParticles_;
+        mutable autoPtr<volScalarField> nParticlesField_;
+
+        volScalarField& materializeNParticles(bool explicitRequest = true) const;
+        dsmcTimeStepModel(Time&, const polyMesh&, dsmcCloud&, bool scalarMode);
 
 
 
@@ -111,6 +115,13 @@ public:
             dsmcCloud& cloud
         );
 
+
+    const volScalarField* existingNParticles() const
+    {
+        return nParticlesField_.valid() ? &nParticlesField_() : nullptr;
+    }
+
+    const scalar& constantNParticles() const { return constantNParticles_; }
 
     // Selectors
 

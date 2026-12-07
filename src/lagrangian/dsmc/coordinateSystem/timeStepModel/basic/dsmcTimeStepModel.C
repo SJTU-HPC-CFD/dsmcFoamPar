@@ -31,6 +31,9 @@ Description
 #include "dsmcTimeStepModel.H"
 #include "dsmcMasterInfo.H"
 #include "dsmcCloud.H"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace Foam
 {
@@ -45,6 +48,9 @@ namespace Foam
 
 void Foam::dsmcTimeStepModel::initialisenParticles(const scalar value)
 {
+    constantNParticles_ = value;
+    if (!nParticlesField_.valid()) return;
+    volScalarField& nParticles_ = nParticlesField_();
     forAll(nParticles_, celli)
     {
         nParticles_[celli] = value;
@@ -70,22 +76,45 @@ Foam::dsmcTimeStepModel::dsmcTimeStepModel
     dsmcCloud& cloud
 )
 :
-    mesh_(refCast<const fvMesh>(mesh)),
-    nParticles_
-    (
-        IOobject
-        (
-            "nParticles",
-            mesh_.time().timeName(),
-            mesh_,
-            IOobject::NO_READ,
-            IOobject::NO_WRITE
-        ),
-        mesh_,
-        dimensionedScalar("nParticles", dimless, 1.0)
-    )
+    dsmcTimeStepModel(t, mesh, cloud, false)
 {}
 
+Foam::dsmcTimeStepModel::dsmcTimeStepModel
+(
+    Time&, const polyMesh& mesh, dsmcCloud&, bool scalarMode
+)
+:
+    mesh_(refCast<const fvMesh>(mesh)),
+    constantNParticles_(1),
+    nParticlesField_(nullptr)
+{
+    if (!scalarMode) materializeNParticles(false);
+}
+
+Foam::volScalarField& Foam::dsmcTimeStepModel::materializeNParticles(bool explicitRequest) const
+{
+    if (!nParticlesField_.valid())
+    {
+#ifdef _OPENMP
+        if (omp_in_parallel())
+            FatalErrorInFunction << "First nParticles field request requires a serial entry"
+                << exit(FatalError);
+#endif
+        nParticlesField_.reset(new volScalarField
+        (
+            IOobject("nParticles", mesh_.time().timeName(), mesh_,
+                IOobject::NO_READ, IOobject::NO_WRITE),
+            mesh_, dimensionedScalar("nParticles", dimless, constantNParticles_)
+        ));
+        if (!explicitRequest) return nParticlesField_();
+        Info<< "sec34_p3_4d1: materialized=1 reason=explicit_field" << endl;
+        // Match initialisenParticles on every patch type, including coupled patches.
+        auto& boundary = nParticlesField_().boundaryFieldRef();
+        forAll(boundary, patchi)
+            forAll(boundary[patchi], facei) boundary[patchi][facei] = constantNParticles_;
+    }
+    return nParticlesField_();
+}
 
 // * * * * * * * * * * * * * * * * Selector  * * * * * * * * * * * * * * * * //
 
