@@ -2,7 +2,7 @@
 
 - **交接日期**：2026-12-07
 - **配套总结报告**：`doc/worklog/v2506/endpoint/20261207-memory-optimization-summary-report.md`
-- **当前总状态**：**Section 29–36 全部目标已完成、原子部署至 `bjm8` 生产 `$D`、部署后独立生产冒烟全绿、本地主树已与线上精确同步、全部 5 个历史/临时 worktree 已清理完毕**。无运行中 Slurm 作业，无挂起后台任务。
+- **当前总状态**：**Section 29–36 全部目标已完成、原子部署至 `bjm8` 生产 `$D`、部署后独立生产冒烟全绿、5000w 终版同节点打包收口实测已完成（Job `6295073`，彻底补齐 §29–§36 完整 5000w 实测链路）、本地主树已与线上精确同步、全部 5 个历史/临时 worktree 已清理完毕**。无运行中 Slurm 作业，无挂起后台任务。
 
 ---
 
@@ -30,9 +30,12 @@
 >   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorCloudWriter.H \
 >   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.C \
 >   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.H \
+>   doc/worklog/v2506/plan/sec36/20261207-sec36-5000w-closure-plan.md \
+>   doc/worklog/v2506/report/sec36/20261207-sec36-dlb-mem-lite-report.md \
+>   doc/worklog/v2506/todo/memory_opt.md \
 >   doc/worklog/v2506/endpoint/20261207-memory-optimization-summary-report.md \
 >   doc/worklog/v2506/endpoint/20261207-memory-optimization-handover-report.md
-> git commit -m "V-1.13.1: add missing sec32/33 new headers/sources and endpoint summary/handover reports"
+> git commit -m "V-1.13.1: add missing sec32/33 new sources, 5000w closure results, and endpoint reports"
 > ```
 
 ---
@@ -216,4 +219,5 @@ replicatedMeshMigrateInterval               1;
 | Section 34 计划 / 报告 / 回执 / 放行台账 | `doc/worklog/v2506/plan/sec34/` · `doc/worklog/v2506/report/sec34/20261206-sec34-mem-opt-report.md` · `results/sec34-20261206/deploy-receipt.json` · `worklog/log/sec34/r3-closure/user-waivers.json` |
 | Section 35 计划 / 报告 / 回执 / 放行台账 | `doc/worklog/v2506/plan/sec35/` · `doc/worklog/v2506/report/sec35/20261207-sec35-mem-opt-report.md` · `results/sec35-20261207/deploy-receipt.json` · `worklog/log/sec35/user-waivers.json` |
 | Section 36 计划 / 报告 / 回执 / 放行台账 | `doc/worklog/v2506/plan/sec36/` · `doc/worklog/v2506/report/sec36/20261207-sec36-dlb-mem-lite-report.md` · `results/sec36-20261207/deploy-receipt.json` · `worklog/log/sec36/user-waivers.json` |
+| Section 36 5000w 打包收口实测（Job `6295073`） | `doc/worklog/v2506/plan/sec36/20261207-sec36-5000w-closure-plan.md` · `results/sec36-20261207/5000w-closure/{jobctl.py,compare.py}` · `worklog/log/sec36/5000w-closure/s36-5000w-20261207T233539Z-4654ad/{manifest.json,comparison.json,measured.txt}` |
 | 仓库运行与协作总规范 | `AGENTS.md` |
