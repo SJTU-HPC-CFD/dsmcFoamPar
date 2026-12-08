@@ -2,41 +2,15 @@
 
 - **交接日期**：2026-12-07
 - **配套总结报告**：`doc/worklog/v2506/endpoint/20261207-memory-optimization-summary-report.md`
-- **当前总状态**：**Section 29–36 全部目标已完成、原子部署至 `bjm8` 生产 `$D`、部署后独立生产冒烟全绿、5000w 终版同节点打包收口实测已完成（Job `6295073`，彻底补齐 §29–§36 完整 5000w 实测链路）、本地主树已与线上精确同步、全部 5 个历史/临时 worktree 已清理完毕**。无运行中 Slurm 作业，无挂起后台任务。
+- **当前总状态**：**Section 29–36 全部目标已完成、原子部署至 `bjm8` 生产 `$D`、部署后独立生产冒烟全绿、5000w 终版同节点打包收口实测已完成（Job `6295073`，彻底补齐 §29–§36 完整 5000w 实测链路）、源码与全部报告及 `.gitignore` 已提交并推送至 `origin/v1706-dlb`（`2e41f8a5`）、全部 5 个历史/临时 worktree 已清理完毕**。无运行中 Slurm 作业，无挂起后台任务，工作区洁净。
 
 ---
 
-## 1. 立即需关注事项（接手第一优先级）
+## 1. 仓库同步与收口状态（可直接接手）
 
-> **重要提醒：补提交 `V-1.13` 遗漏的 7 个新增源文件**
->
-> 当前本地分支 `v1706-dlb` 的最新提交 `99e7ea23`（`V-1.13`）已推送到 `origin/v1706-dlb`，但以下 **7 个新增源文件** 仍处于未跟踪（`??`）状态，尚未进入该提交：
-> - `src/lagrangian/basic/Cloud/cloudCellFaces.H`
-> - `src/lagrangian/basic/Cloud/cloudTetObservation.H`
-> - `src/lagrangian/dsmc/clouds/dsmcOwnedCellIndex.H`
-> - `src/lagrangian/dsmc/replicatedMesh/dsmcProcessorCloudWriter.C`
-> - `src/lagrangian/dsmc/replicatedMesh/dsmcProcessorCloudWriter.H`
-> - `src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.C`
-> - `src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.H`
->
-> 其中 `src/lagrangian/dsmc/Make/files` 已引用 `dsmcProcessorCloudWriter.C` 与 `dsmcProcessorMeshWriter.C`。若新环境仅从 `99e7ea23` 拉取代码编译将会失败。建议接手后第一时间将这 7 个文件与本目录两份 endpoint 报告补提交并推送：
-> ```bash
-> cd /home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb
-> git add \
->   src/lagrangian/basic/Cloud/cloudCellFaces.H \
->   src/lagrangian/basic/Cloud/cloudTetObservation.H \
->   src/lagrangian/dsmc/clouds/dsmcOwnedCellIndex.H \
->   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorCloudWriter.C \
->   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorCloudWriter.H \
->   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.C \
->   src/lagrangian/dsmc/replicatedMesh/dsmcProcessorMeshWriter.H \
->   doc/worklog/v2506/plan/sec36/20261207-sec36-5000w-closure-plan.md \
->   doc/worklog/v2506/report/sec36/20261207-sec36-dlb-mem-lite-report.md \
->   doc/worklog/v2506/todo/memory_opt.md \
->   doc/worklog/v2506/endpoint/20261207-memory-optimization-summary-report.md \
->   doc/worklog/v2506/endpoint/20261207-memory-optimization-handover-report.md
-> git commit -m "V-1.13.1: add missing sec32/33 new sources, 5000w closure results, and endpoint reports"
-> ```
+- **Git 远端已完全同步**：分支 `v1706-dlb` 最新提交 **`2e41f8a5`**（`V-1.13.1: add missing sec32/33 new sources, 5000w closure results, and endpoint reports`）已推送至 `origin/v1706-dlb`，本地与远端严格对齐。
+- **源码完整性已闭环**：此前 `V-1.13`（`99e7ea23`）遗漏的 **7 个新增源文件**（`cloudCellFaces.H`、`cloudTetObservation.H`、`dsmcOwnedCellIndex.H`、`dsmcProcessorCloudWriter.{H,C}`、`dsmcProcessorMeshWriter.{H,C}`）已全部补齐入库，新环境直接拉取 `origin/v1706-dlb` 即可完整编译，并与 `bjm8` 生产 `$D`（Sec36 r2）逐字节一致。
+- **工作区与 `.gitignore` 已收口**：已补充 `.gitignore` 忽略 `results/`、`worklog/`、`debug/`、`package/bkp-*`、`.worktrees/`、`.claude/`、`**/__pycache__/` 等大体积实验与临时目录，未跟踪文件已由 `82,579` 个降至仅余 2 处无关本地杂项（`package/scripts/`、`todo.md`），零待处理阻断项。
 
 ---
 
@@ -46,7 +20,7 @@
 
 | 角色 | 路径 | 权限与约束 |
 |---|---|---|
-| 本地主开发仓库 | `/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb` | 工作主树（分支 `v1706-dlb`）；与线上 Sec36 r2 源码逐字节一致 |
+| 本地主开发仓库 | `/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb` | 工作主树（`v1706-dlb` @ `2e41f8a5`，已推送 `origin/v1706-dlb`）；与线上 Sec36 r2 源码逐字节一致 |
 | 远端生产 `$D`（`bjm8`） | `/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new` | **未经用户显式批准禁止直接改动** |
 | 远端只读算例模板 | `50wcell-1500wparticle-scale/template`、`500wcell-1.5yiparticle-scale/template` | **只读，严禁修改** |
 | 本地参考代码仓 | `/home/superxcx/code/DSMC/dsmcFoam++/hyStrath_xcx` | **永久只读，严禁修改** |
@@ -187,6 +161,7 @@ replicatedMeshMigrateInterval               1;
   - `.worktrees/sec35`
   - `.worktrees/sec36`
 - 空目录 `.worktrees/`、`.claude/`、`tmp/` 均已清理；已合入 `HEAD` 的 `claude/beautiful-bell-488603`、`claude/blissful-jackson-4ced9a` 两个本地分支已安全 `git branch -d` 删除。目前 `git worktree list` 仅剩主树本身。
+- **`.gitignore` 已精简收口**：已将 `results/`、`worklog/`、`debug/`、`package/bkp-*`、`.worktrees/`、`.claude/`、`**/__pycache__/` 等纳入忽略并提交推送，避免数万个实验产物干扰 Git 与 IDE。
 
 ### 5.2 留待用户自主决定的可选清理项（未擅自删除）
 1. **未合入历史本地分支引用 `claude/project-overview-0c5054`（`d06a5371`）**：不占工作目录空间，其源码功能均已超集整合进 `V-1.13`（§28–§36）；确认不再需要查阅该历史提交树后，可手动执行 `git branch -D claude/project-overview-0c5054`。

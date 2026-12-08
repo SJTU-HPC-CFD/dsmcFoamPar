@@ -2,7 +2,7 @@
 
 - **日期**：2026-12-07
 - **适用仓库与生产基线**：
-  - 本地主仓库：`/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb`（分支 `v1706-dlb`，已同步至线上 **Section 36 r2**；基线提交 `99e7ea23` `V-1.13`，另含 7 个待补提交的新增源文件，详见配套交接报告）
+  - 本地主仓库：`/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb`（分支 `v1706-dlb` @ `2e41f8a5` `V-1.13.1`，已完整提交并推送至 `origin/v1706-dlb`，与线上 **Section 36 r2** 源码逐字节一致）
   - 远端生产目录（`bjm8`）：`$D = /publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new`
   - 线上最新部署冻结：`bjm8:$D/frozen/deploy-sec36-20261207-sKIR5R`（Job `6291254`，`published.sha256` **6/6 OK**，`published-full.sha256` **66/66 OK**，`sources.sha256` **1/1 OK**，部署后独立冒烟 Job `6291675` 全绿）
   - 严格红线遵守情况：全程**零修改**外部 `../OpenFOAM-v1706` 公共库与只读参考仓 `/home/superxcx/code/DSMC/dsmcFoam++/hyStrath_xcx`，全部改动均为纯本仓实现。
