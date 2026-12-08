@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "/public1/soft/oneapi/2022.1.0.106/mpi/2021.5.0//bin/mpiicpc",
+    "-std=c++11",
+    "-O2",
+    "-DTPDS_TAP",
+    "-Wl,--export-dynamic",
+    "-I/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/include",
+    "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/tpds-dlb-20261207/runs/j12-50w-all-r2/parmetis_remap_replay.cpp",
+    "-L/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/lib",
+    "-Wl,-rpath,/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/lib",
+    "-lparmetis",
+    "-lmetis",
+    "-lGKlib",
+    "-ldl",
+    "-o",
+    "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/tpds-dlb-20261207/cand/platforms/linux64IccDPInt32Opt/bin/parmetis_remap_replay"
+  ],
+  "compiler": "/public1/soft/oneapi/2022.1.0.106/mpi/2021.5.0//bin/mpiicpc",
+  "installed_sha256": "c46112f2d131ea541b48b7203a525991767119981b4cee6ad943e59e92152f4f",
+  "metis_header": "471eb2a4207b62b362e36431d3def68b4cc0bdde94eb1f5f3fb23ecb2252ca63",
+  "parmetis_header": "d2967f82c91d19c9a0c0fa01de8ec72083cb04bba7d6bcb59a23bbf856006ae8",
+  "prefix": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install",
+  "source_sha256": "7b27afa9e77709025af6334127aea1fdb8af2026e1ea4713769ab71d4edd3ecd",
+  "tap_source": "embedded",
+  "widths": {
+    "IDXTYPEWIDTH": 32,
+    "REALTYPEWIDTH": 64
+  }
+}

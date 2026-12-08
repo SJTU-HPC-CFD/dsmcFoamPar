@@ -6902,11 +6902,17 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
 
         if (replicatedMesh_->autoRebalanceCount() > prevRebalances)
         {
+            const label event = replicatedMesh_->autoRebalanceCount();
+            const label version = event + replicatedMesh_->rebalanceCount();
+            const scalar occWait = replicatedMesh_->traceWaitSnapshot();
+            const auto occStart = steadyWallClock::now();
             if (!hasMoveOrderedParcels())
             {
                 clearMoveOrderedParcels();
             }
             buildCellOccupancy();
+            replicatedMesh_->reportCost(event, version, dsmcReplicatedMesh::postOcc,
+                std::chrono::duration<scalar>(steadyWallClock::now()-occStart).count(), occWait);
             if (replicatedMesh_->dlbMigVerify())
             {
                 verifyFlatOccupancy("after the post-rebalance buildCellOccupancy");
@@ -6925,7 +6931,11 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
                 // Executed once per executed DLB, never per step.
                 if (arenaCompactEnabled)
                 {
+                    const scalar compactWait = replicatedMesh_->traceWaitSnapshot();
+                    const auto compactStart = steadyWallClock::now();
                     compactParcelArena(arenaTrimRetain, arenaCompactVerify);
+                    replicatedMesh_->reportCost(event, version, dsmcReplicatedMesh::postCompact,
+                        std::chrono::duration<scalar>(steadyWallClock::now()-compactStart).count(), compactWait);
                     if (dsmcMemProfile::enabled())
                     {
                         memMark("DLB: after arena compaction (before trim)");

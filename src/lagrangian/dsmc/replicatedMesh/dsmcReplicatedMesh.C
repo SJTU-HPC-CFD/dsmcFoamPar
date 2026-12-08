@@ -2366,6 +2366,14 @@ void dsmcReplicatedMesh::initialize()
         mesh_.time().controlDict().lookupOrDefault<bool>
         ("replicatedMeshAutoDLB", false);
 
+    const dictionary& ctl = mesh_.time().controlDict();
+    stepTrace_ = ctl.lookupOrDefault<bool>("replicatedMeshDLBStepTrace", false);
+    dumpInputs_ = ctl.lookupOrDefault<bool>("replicatedMeshDLBParMetisDump", false);
+    includeFullCost_ = ctl.lookupOrDefault<bool>("replicatedMeshDLBAcceptIncludeFullCost", true);
+    diagCosts_ = ctl.lookupOrDefault<bool>("replicatedMeshDLBProfile", false);
+    measureEvents_ = stepTrace_ || diagCosts_ ||
+        (includeFullCost_ && ctl.lookupOrDefault<bool>("replicatedMeshDLBAcceptCheck", false));
+
     // ---- Wall-time trigger metric (§5.6) ----
     triggerWallTime_ =
         mesh_.time().controlDict().lookupOrDefault<bool>
@@ -3697,6 +3705,15 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         ).count()
     );
 
+    const bool dumpThis = dumpInputs_ && dumpsWritten_ < mesh_.time().controlDict()
+        .lookupOrDefault<label>("replicatedMeshDLBParMetisDumpMaxEvents", 8);
+    List<idx_t> rawParticles;
+    if (dumpThis && dsmcSmoothWeightEnabled_)
+    {
+        rawParticles.setSize(myN);
+        std::copy_n(globalCellParticles.data() + myStart, myN, rawParticles.data());
+    }
+
     // §15.5: EMA smoothing of per-cell particle counts.  The smoothed
     // field replaces the instantaneous globalCellParticles for vwgt
     // construction, giving ParMETIS a stable weight field that captures
@@ -3872,7 +3889,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     {
         workFeedbackKR = trendK_;   // §44: 趋势更新器维护的 per-rank k
     }
-    else if (workFeedbackK && dsmcLastDLBWallCum_.size() == nProcs_)
+    else if (workFeedbackK && (dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_))
     {
         double myWallCum = dsmcStepWallCum_;
         double myWaitCum = dsmcStepWaitCum_;
@@ -3933,14 +3950,16 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     // The §20 lesson is encoded in the acceptance test: the predicted
     // MAX work must drop (a tighter spread with a larger total is
     // rejected), not the spread itself.
-    // §26: production default ON.  3x3 A/B on the magazine+scratch
-    // binary: accON 598.1 +-13 s vs accOFF 639.2 +-27 s (total_loop
-    // max) — -6.4%, non-overlapping distributions, mechanism verified
-    // (2 skipped migrations x ~20 s storm cost).  See worklog §26.4.
+    // 2026-12-08 (tpds-dlb): production default OFF.  After decoupling
+    // the work baseline from needPostDiag, pal-phd 3,000-step 3x3 A/B
+    // showed the linear predictor rejecting 6-9 consecutive proposals
+    // with negative predicted gain (+23.58% rank-max real starvation),
+    // and 50w rejected a beneficial rebalance (+4.3%).  Keep opt-in via
+    // replicatedMeshDLBAcceptCheck true for large high-migration cases.
     const bool acceptCheck = mesh_.time().controlDict().lookupOrDefault<bool>
     (
         "replicatedMeshDLBAcceptCheck",
-        true
+        false
     );
     const scalar accCoeffA = mesh_.time().controlDict().lookupOrDefault<scalar>
     (
@@ -4013,7 +4032,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         dsmcAccCandLastTotal_ = candTotal;
         dsmcAccCandLastTimeIdx_ = label(mesh_.time().timeIndex());
 
-        if (dsmcLastDLBWallCum_.size() == nProcs_ && accWindowSteps > 0)
+        if ((dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_) && accWindowSteps > 0)
         {
             // One serial pass: window-sum_c N_c^2 (for beta) + current
             // per-partition counts.  Serial by choice — 13M simple
@@ -4366,6 +4385,57 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     );
     dsmcMemProfile::mark("DLB: before ParMETIS call (graph + weights + vsize built)", cloud_.size());
 
+    if (dumpThis && !interveneNow)
+    {
+        const fileName base = mesh_.time().path()/mesh_.time().controlDict()
+            .lookupOrDefault<fileName>("replicatedMeshDLBParMetisDumpDir", "parmetisInput");
+        const fileName dir = base/("e" + name(autoRebalanceTriggeredChecks_));
+        mkDir(dir);
+        const fileName prefix = dir/("r" + name(myRank_));
+        const int hdr[] = {0x504D4831, int(sizeof(idx_t)), nProcs_, myRank_, myN,
+            int(adjncy.size()), ncon, nparts, wgtflag, numflag,
+            options[0], options[1], options[2], options[3], int(usePartKway),
+            stepCounter_, autoRebalanceTriggeredChecks_};
+        const double values[] = {ubvec[0], itr, checkImbalance};
+        std::ofstream f((prefix + ".bin").c_str(), std::ios::binary);
+        f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        f.write(reinterpret_cast<const char*>(values), sizeof(values));
+        auto put = [&](const idx_t* a, label count)
+        {
+            f.write(reinterpret_cast<const char*>(a), sizeof(idx_t)*count);
+        };
+        put(vtxdist.data(), vtxdist.size()); put(xadj.data(), xadj.size());
+        put(adjncy.data(), adjncy.size()); put(vwgt.data(), vwgt.size());
+        put(vsize.data(), myN); put(part.data(), myN);
+        put(globalCellParticles.data() + myStart, myN);
+        f.close();
+        bool ok = bool(f);
+        if (dsmcSmoothWeightEnabled_)
+        {
+            std::ofstream raw((prefix + ".raw_npart.bin").c_str(), std::ios::binary);
+            raw.write(reinterpret_cast<const char*>(rawParticles.data()), sizeof(idx_t)*myN);
+            raw.close();
+            ok = ok && bool(raw);
+        }
+        if (!myRank_)
+        {
+            std::ofstream meta((dir/"event.meta").c_str());
+            meta.precision(17);
+            meta << "smooth " << int(dsmcSmoothWeightEnabled_) << '\n'
+                 << "remapPartW " << mesh_.time().controlDict().lookupOrDefault<scalar>
+                    ("replicatedMeshDLBRemapParticleWeight", 1.0) << '\n';
+            meta.close();
+            ok = ok && bool(meta);
+        }
+        int allOk = ok;
+        MPI_Allreduce(MPI_IN_PLACE, &allOk, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if (!allOk) FatalErrorInFunction << "Incomplete ParMETIS dump " << dir << exit(FatalError);
+        ++dumpsWritten_;
+        if (!myRank_) Info<< "dlb_dump event=" << autoRebalanceTriggeredChecks_
+            << " usePartKway=" << int(usePartKway) << " dir=" << dir << endl;
+    }
+    if (dumpInputs_ && interveneNow && !myRank_)
+        Info<< "dlb_dump nonLibrary=1 event=" << autoRebalanceTriggeredChecks_ << endl;
     if (interveneNow)
     {
         cellCostInterveneDone_ = true;
@@ -5052,8 +5122,10 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
             autoRebalanceMigrationWallTime_
           / max(autoRebalanceCount_, label(1))
           + dsmcRebuildLastWall_;
-        scalar tMigPerEvent = tMigLocal;
-        scalar tMigLocalMin = tMigLocal;
+        const scalar gateCost = includeFullCost_ && completedFullCostEvents_
+            ? autoRebalanceFullAcceptCostSum_/completedFullCostEvents_ : tMigLocal;
+        scalar tMigPerEvent = gateCost;
+        scalar tMigLocalMin = gateCost;
         MPI_Allreduce
         (
             MPI_IN_PLACE, &tMigPerEvent, 1, MPI_DOUBLE,
@@ -5102,6 +5174,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         }
         if (!proposalAccepted)
         {
+            if (measureEvents_) eventType_ = "reject_accept";
             Info<< "Phase C ParMETIS proposal rejected — keeping the"
                 << " current partition (predicted max gain does not"
                 << " pay back the migration cost)" << endl;
@@ -5349,7 +5422,7 @@ void dsmcReplicatedMesh::dumpCellCostWindow
     for (label r = 0; r < nProcs_; ++r)
     {
         scalar work = -1.0, wait = -1.0;
-        if (dsmcLastDLBWallCum_.size() == nProcs_)
+        if ((dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_))
         {
             work = max
             (
@@ -5558,10 +5631,93 @@ void dsmcReplicatedMesh::trendRankKUpdate(const label currentStep)
 }
 
 
+void dsmcReplicatedMesh::reportCost
+(
+    label event, label version, CostTerm term, scalar wall, scalar waitStart
+) const
+{
+    if (!activeCostEvent(event, version)) return;
+    if (stepTrace_) traceEventWork_ += wall - (traceWaitSnapshot() - waitStart);
+    eventCosts_[term] += wall;
+    executed_[term] = true;
+}
+
+
+void dsmcReplicatedMesh::finishDLBStep(const scalar work)
+{
+    const bool accepted = eventNumber_ >= 0;
+    scalar marginal = 0, full = 0;
+    if (executed_[repart])
+    {
+        for (int j = collState; j < nCostTerms; ++j) marginal += eventCosts_[j];
+        full = eventCosts_[repart] + marginal - eventCosts_[rebuildCells];
+    }
+    scalar peaks[2+nCostTerms*2] = {marginal, full};
+    if (executed_[repart])
+    {
+        for (int j=0; j<nCostTerms; ++j)
+        {
+            peaks[2+j] = eventCosts_[j];
+            peaks[2+nCostTerms+j] = executed_[j];
+        }
+        MPI_Allreduce(MPI_IN_PLACE, peaks, 2+2*nCostTerms, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if (accepted)
+        {
+            autoRebalanceFullAcceptCostSum_ += peaks[0];
+            ++completedFullCostEvents_;
+        }
+        const char* names[] = {"repart","collState","particleMig","rebuildMyCells","postOcc","postCompact","accMig"};
+        for (int j=0; j<nCostTerms; ++j)
+        {
+            peakSums_[j] += peaks[2+j];
+            executionCounts_[j] += label(peaks[2+nCostTerms+j]);
+            if ((diagCosts_ || stepTrace_) && !myRank_)
+                Info<< "dlb_cost step=" << stepCounter_ << " event=" << eventNumber_
+                    << " ownerVersion=" << eventOwnerVersion_ << " term=" << names[j]
+                    << " wall=" << peaks[2+j] << " executed=" << label(peaks[2+nCostTerms+j]) << endl;
+        }
+    }
+    if (stepTrace_)
+    {
+        scalarList works(myRank_ == 0 ? nProcs_ : 0);
+        const scalar regularWork = executed_[repart] ? max(scalar(0), work - traceEventWork_) : work;
+        traceEventWork_ = 0;
+        MPI_Gather(&regularWork, 1, MPI_DOUBLE, works.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        long long migrated = 0;
+        MPI_Reduce(&eventMigrated_, &migrated, 1, MPI_LONG_LONG_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (!myRank_)
+        {
+            std::ofstream f((mesh_.time().path()/"dlb_step_trace.csv").c_str(),
+                traceStarted_ ? std::ios::app : std::ios::out);
+            if (!traceStarted_)
+            {
+                f << "step,isEventStep,eventType,nChanged,migParticles,fullEventCostWall,marginalAcceptCostWall";
+                for (label i=0; i<nProcs_; ++i) f << ",work_r" << i;
+                f << '\n';
+            }
+            f.precision(17);
+            f << stepCounter_ << ',' << int(executed_[repart]) << ',' << (eventType_ ? eventType_ : "none")
+              << ',' << eventChanged_ << ',' << migrated << ',' << peaks[1] << ',' << peaks[0];
+            forAll(works, i) f << ',' << works[i];
+            f << '\n';
+            f.close();
+            if (!f) FatalErrorInFunction << "Cannot write dlb_step_trace.csv" << exit(FatalError);
+        }
+        traceStarted_ = true;
+    }
+    std::fill_n(eventCosts_, int(nCostTerms), scalar(0));
+    std::fill_n(executed_, int(nCostTerms), false);
+    eventNumber_ = eventOwnerVersion_ = -1;
+    eventType_ = nullptr;
+    eventChanged_ = eventMigrated_ = 0;
+}
+
+
 void dsmcReplicatedMesh::autoRebalance()
 {
     if (!autoDLBEnabled_ || !active_ || nProcs_ < 2) return;
 
+    const scalar traceWaitStart = traceWaitSnapshot();
     const auto tAuto0 = std::chrono::steady_clock::now();
     ++autoRebalanceChecks_;
 
@@ -6086,6 +6242,7 @@ void dsmcReplicatedMesh::autoRebalance()
                     << " lastChangedRatio=" << lastExecChangedRatio_
                     << nl;
             }
+            if (stepTrace_) eventType_ = "skip_backoff";
             --backOffRemaining_;
             if (backOffRemaining_ == 0)
             {
@@ -6158,6 +6315,7 @@ void dsmcReplicatedMesh::autoRebalance()
     }
 
     ++autoRebalanceTriggeredChecks_;
+    if (measureEvents_) eventType_ = "no_change";
 
     // Time the decomposition for cost accounting
     const auto tDecStart = std::chrono::steady_clock::now();
@@ -6194,21 +6352,43 @@ void dsmcReplicatedMesh::autoRebalance()
     autoRebalanceRepartWallTime_ +=
         std::chrono::duration<scalar>(tRepartEnd - tDecStart).count();
 
+    if (measureEvents_)
+    {
+        eventCosts_[repart] = std::chrono::duration<scalar>(tRepartEnd - tDecStart).count();
+        executed_[repart] = true;
+        eventChanged_ = nChanged;
+    }
+
     // Skip migration if partition unchanged
     if (nChanged > 0)
     {
         // memory_opt.md 27.3: nChanged is identical on every rank, so every
         // rank reaches this collective together.
+        const auto tColl = std::chrono::steady_clock::now();
         migrateCollisionState(collStateOldOwned, "ParMETIS DLB");
+        if (measureEvents_ && dsmcCollisionStateWanted(mesh_.time()))
+        {
+            eventCosts_[collState] = std::chrono::duration<scalar>
+                (std::chrono::steady_clock::now() - tColl).count();
+            executed_[collState] = true;
+        }
 
         dsmcMemProfile::mark("DLB: before particle migration", cloud_.size());
         const auto tMigrate0 = std::chrono::steady_clock::now();
         const label oldMigrationContext = migrationProfileContext_;
+        const long long beforeMig = totalParcelsMigrated_;
         setMigrationProfileContext(migrationProfileDLB);
         migrateParticlesByCellOwner();
         updateParticleCounts();
         setMigrationProfileContext(oldMigrationContext);
         const auto tMigrate1 = std::chrono::steady_clock::now();
+        if (measureEvents_)
+        {
+            eventCosts_[particleMig] = std::chrono::duration<scalar>(tMigrate1 - tMigrate0).count();
+            eventCosts_[rebuildCells] = dsmcRebuildLastWall_;
+            executed_[particleMig] = executed_[rebuildCells] = true;
+            eventMigrated_ = static_cast<long long>(totalParcelsMigrated_) - beforeMig;
+        }
         dsmcMemProfile::mark("DLB: after particle migration + updateParticleCounts", cloud_.size());
         autoRebalanceMigrationWallTime_ +=
             std::chrono::duration<scalar>(tMigrate1 - tMigrate0).count();
@@ -6267,6 +6447,12 @@ void dsmcReplicatedMesh::autoRebalance()
     {
         lastAutoRebalanceStep_ = currentStep;
         ++autoRebalanceCount_;
+        if (measureEvents_)
+        {
+            eventType_ = "rebalanced";
+            eventNumber_ = autoRebalanceCount_;
+            eventOwnerVersion_ = rebalanceCount_ + autoRebalanceCount_;
+        }
 
         // §44 Route A: 重分区执行步的样本含迁移风暴 → 剔除；
         // owner 变更比例超限时重置趋势历史与累积 k（§44.3），
@@ -6320,6 +6506,13 @@ void dsmcReplicatedMesh::autoRebalance()
         const bool skipPostDiag = mesh_.time().controlDict()
             .lookupOrDefault<bool>("replicatedMeshDLBSkipPostDiag", false);
         const bool needPostDiag = dlbProfile || adaptiveAlpha_ || !skipPostDiag;
+        const bool needWorkBaseline = needPostDiag || (workFeedbackK_ && trendMode_ == "off")
+            || cellCostMode_ == "observe" || mesh_.time().controlDict()
+                .lookupOrDefault<bool>("replicatedMeshDLBAcceptCheck", false);
+        if ((diagCosts_ || stepTrace_) && !myRank_)
+            Info<< "dlb_baseline needWorkBaseline=" << int(needWorkBaseline)
+                << " needPostDiag=" << int(needPostDiag)
+                << " zeroSample=" << int(!completedFullCostEvents_) << endl;
         scalarList allMoveT, allCollT;
         scalarList allWallCum, allWaitCum;
         if (needPostDiag)
@@ -6333,6 +6526,12 @@ void dsmcReplicatedMesh::autoRebalance()
                           allMoveT.data(), 1, MPI_DOUBLE, MPI_COMM_WORLD);
             MPI_Allgather(&myCollT, 1, MPI_DOUBLE,
                           allCollT.data(), 1, MPI_DOUBLE, MPI_COMM_WORLD);
+            addAutoRebalanceCommTime(std::chrono::duration<scalar>
+                (std::chrono::steady_clock::now() - tPostDiagComm0).count());
+        }
+        if (needWorkBaseline)
+        {
+            const auto tPostDiagComm0 = std::chrono::steady_clock::now();
             // §19.1: per-rank cumulative step wall / comm wait for the
             // Inter-DLB actual-load table (wall - comm wait).
             double myWallCum = dsmcStepWallCum_;
@@ -6351,7 +6550,7 @@ void dsmcReplicatedMesh::autoRebalance()
                 ).count()
             );
         }
-        if (dlbProfile && dsmcLastDLBWallCum_.size() == nProcs_)
+        if (dlbProfile && (dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_))
         {
             // §19.1: redefined as wall - collective wait over the window
             // since the last rebalance — the same definition as "Phase C
@@ -6470,8 +6669,6 @@ void dsmcReplicatedMesh::autoRebalance()
             lastDLBCollT_ = allCollT;
             // §19.1: wall/wait cumulative baselines for the Inter-DLB
             // actual-load table (wall - comm wait).
-            dsmcLastDLBWallCum_ = allWallCum;
-            dsmcLastDLBWaitCum_ = allWaitCum;
             postDLBSnapshotCountdown_ = mesh_.time().controlDict().lookupOrDefault<label>
                 ("replicatedMeshDLBProfileSteps", 5);
 
@@ -6502,12 +6699,17 @@ void dsmcReplicatedMesh::autoRebalance()
             lastDLBMoveT_.clear();
             lastDLBCollT_.clear();
             dsmcLastDLBLabels_.clear();
-            dsmcLastDLBWallCum_.clear();
-            dsmcLastDLBWaitCum_.clear();
             postDLBSnapshotCountdown_ = 0;
         }
+        dsmcLastDLBWallCum_.transfer(allWallCum);
+        dsmcLastDLBWaitCum_.transfer(allWaitCum);
     }
     const auto tAutoEnd = std::chrono::steady_clock::now();
+    if (stepTrace_)
+    {
+        traceEventWork_ += std::chrono::duration<scalar>(tAutoEnd - tAuto0).count()
+            - (traceWaitSnapshot() - traceWaitStart);
+    }
     autoRebalancePostDiagWallTime_ +=
         std::chrono::duration<scalar>(tAutoEnd - tPostDiag0).count();
     autoRebalanceWallTime_ +=
@@ -12437,6 +12639,13 @@ void dsmcReplicatedMesh::report() const
             << nl
             << "    DLB post-diagnostic max [s]  = "
             << profileValues[21] << nl;
+        if (diagCosts_ || stepTrace_)
+        {
+            const char* names[] = {"repart","collState","particleMig","rebuildMyCells","postOcc","postCompact","accMig"};
+            for (int j=0; j<nCostTerms; ++j)
+                Info<< "dlb_cost_summary term=" << names[j] << " peakWallSum=" << peakSums_[j]
+                    << " executed=" << executionCounts_[j] << nl;
+        }
         if (adaptiveAlpha_)
         {
             Info<< "    DLB adaptive alpha final     = " << dlbAlpha_ << nl

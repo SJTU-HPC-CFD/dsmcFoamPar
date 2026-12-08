@@ -1,0 +1,61 @@
+{
+  "suite": "j3a-500w-g0-trace",
+  "run_dir": "worklog/log/tpds-dlb/j3a-500w-g0-trace-r1",
+  "archive": "worklog/log/tpds-dlb/j3a-500w-g0-trace-r1/evidence/archive",
+  "status": "pass",
+  "counts": {
+    "pass": 5,
+    "fail": 0,
+    "skip": 3,
+    "unverified": 0
+  },
+  "checks": {
+    "identity_abi_batch": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/G0-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "trace/G0-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "funnel/G0-trace": {
+      "status": "pass",
+      "details": {
+        "no_change": 0,
+        "reject_accept": 0,
+        "rebalanced": 0,
+        "skip_backoff": 0,
+        "proposals": 0,
+        "natural_triggers": 0,
+        "recovery_probes": 0,
+        "autoRebalance_checks": 0,
+        "eligible_checks": 0,
+        "near_end_skips": 0,
+        "raw_natural_triggers": 0
+      }
+    },
+    "T1_replay": {
+      "status": "skip",
+      "reason": "requires the dedicated dump and validated step trace"
+    },
+    "500w_physics/G0-reference": {
+      "status": "pass",
+      "details": {
+        "Number of DSMC particles": 162806616.0,
+        "Total energy": 7611.720755
+      }
+    },
+    "clean_timing": {
+      "status": "skip",
+      "reason": "independent trace suite"
+    },
+    "offline": {
+      "status": "skip",
+      "reason": "cross-suite offline analysis is produced separately by jobctl offline-500w"
+    }
+  }
+}

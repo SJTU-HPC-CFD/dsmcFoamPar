@@ -1,0 +1,207 @@
+{
+  "C_full": 0.28701731799999997,
+  "accepted_cost_samples": [
+    0.31776574900000004,
+    0.28701731799999997
+  ],
+  "residual": 0.015248803875000022,
+  "window": 100,
+  "threshold": 0.05,
+  "steps": 500,
+  "first_step": 1,
+  "last_step": 500,
+  "assumptions": "Seconds; unit right-endpoint sums; work_r is event-net local work. u=max(work)-mean(work). Observed event costs are never added to work. Decisions take effect next step. Initial u is observed. At a cut before s, u(i)=max(0,u_post+observed_u(i)-observed_u(s)); mean work remains observed. One fixed C_full per decision. DP minimizes modeled time with hindsight, an upper bound on achievable savings only within this reset model. Zhai uses a fresh evaluation window after each cut and the preceding trigger slope for the next Menon interval; initial placement is given.",
+  "no_trigger_wall": 183.50124605300002,
+  "results": [
+    {
+      "model": "complete",
+      "u_post": 0.0,
+      "policy": "A060",
+      "triggers": [
+        27,
+        55,
+        97,
+        138,
+        183,
+        322,
+        391,
+        494
+      ],
+      "reasons": [
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14"
+      ],
+      "imbalance_plus_cost": 3.3732333396250045,
+      "predicted_wall": 177.53668702450003
+    },
+    {
+      "model": "complete",
+      "u_post": 0.0,
+      "policy": "SAR",
+      "triggers": [
+        27,
+        55,
+        97,
+        138,
+        183,
+        322,
+        391,
+        494
+      ],
+      "reasons": [
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise"
+      ],
+      "imbalance_plus_cost": 3.3732333396250045,
+      "predicted_wall": 177.53668702450003
+    },
+    {
+      "model": "complete",
+      "u_post": 0.0,
+      "policy": "Zhai",
+      "triggers": [
+        101,
+        202,
+        324,
+        425
+      ],
+      "reasons": [
+        "initial_threshold",
+        "Menon_interval",
+        "cumulative_degradation",
+        "Menon_interval"
+      ],
+      "imbalance_plus_cost": 3.7498942052499986,
+      "predicted_wall": 177.913347890125
+    },
+    {
+      "model": "complete",
+      "u_post": 0.0,
+      "policy": "DP",
+      "triggers": [
+        26
+      ],
+      "reasons": [
+        "optimal_cut"
+      ],
+      "imbalance_plus_cost": 0.8491816800000036,
+      "predicted_wall": 175.01263536487502
+    },
+    {
+      "model": "residual",
+      "u_post": 0.015248803875000022,
+      "policy": "A060",
+      "triggers": [
+        27,
+        55,
+        83,
+        131,
+        183,
+        261,
+        311,
+        322,
+        391,
+        459
+      ],
+      "reasons": [
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14",
+        "eq14"
+      ],
+      "imbalance_plus_cost": 10.440801881875025,
+      "predicted_wall": 184.60425556675003
+    },
+    {
+      "model": "residual",
+      "u_post": 0.015248803875000022,
+      "policy": "SAR",
+      "triggers": [
+        27,
+        55,
+        83,
+        131,
+        183,
+        261,
+        311,
+        322,
+        391,
+        459
+      ],
+      "reasons": [
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise",
+        "first_rise"
+      ],
+      "imbalance_plus_cost": 10.440801881875025,
+      "predicted_wall": 184.60425556675003
+    },
+    {
+      "model": "residual",
+      "u_post": 0.015248803875000022,
+      "policy": "Zhai",
+      "triggers": [
+        101,
+        202,
+        322,
+        423
+      ],
+      "reasons": [
+        "initial_threshold",
+        "Menon_interval",
+        "cumulative_degradation",
+        "Menon_interval"
+      ],
+      "imbalance_plus_cost": 9.123982617625012,
+      "predicted_wall": 183.28743630250003
+    },
+    {
+      "model": "residual",
+      "u_post": 0.015248803875000022,
+      "policy": "DP",
+      "triggers": [
+        33,
+        137,
+        321
+      ],
+      "reasons": [
+        "optimal_cut",
+        "optimal_cut",
+        "optimal_cut"
+      ],
+      "imbalance_plus_cost": 2.826842497750004,
+      "predicted_wall": 176.990296182625
+    }
+  ],
+  "trace": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/tpds-dlb-20261207/runs/j12-50w-all-r2/archive/G1-trace/dlb_step_trace.csv",
+  "cost_source": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/tpds-dlb-20261207/runs/j12-50w-all-r2/archive/G1-trace/dlb_step_trace.csv",
+  "calibration_samples": [
+    0.31776574900000004,
+    0.28701731799999997
+  ]
+}

@@ -46,7 +46,29 @@ public:
         migrationProfileInitial = 5
     };
 
+    enum CostTerm { repart, collState, particleMig, rebuildCells, postOcc, postCompact, accMig, nCostTerms };
+
 private:
+    bool stepTrace_ = false;
+    bool includeFullCost_ = true;
+    bool diagCosts_ = false;
+    bool measureEvents_ = false;
+    bool dumpInputs_ = false;
+    label dumpsWritten_ = 0;
+    label eventNumber_ = -1, eventOwnerVersion_ = -1;
+    label eventChanged_ = 0;
+    const char* eventType_ = nullptr;
+    mutable scalar eventCosts_[nCostTerms] = {};
+    mutable bool executed_[nCostTerms] = {};
+    scalar peakSums_[nCostTerms] = {};
+    label executionCounts_[nCostTerms] = {};
+    long long eventMigrated_ = 0;
+    scalar autoRebalanceFullAcceptCostSum_ = 0;
+    label completedFullCostEvents_ = 0;
+    mutable scalar traceEventWork_ = 0;
+    bool traceStarted_ = false;
+    void finishDLBStep(scalar work);
+
     dsmcCloud& cloud_;
     const fvMesh& mesh_;
     labelList cellFaceOffsets_, cellFaceIndices_;
@@ -536,6 +558,18 @@ public:
     {
         migrationProfileContext_ = context;
     }
+    bool activeCostEvent(label event, label version) const
+    {
+        return eventNumber_ >= 0 && eventNumber_ == event && eventOwnerVersion_ == version
+            && event == autoRebalanceCount_ && version == rebalanceCount_ + autoRebalanceCount_;
+    }
+    // Same cumulative counters as the paired end-of-step wait delta.
+    scalar traceWaitSnapshot() const
+    {
+        return stepTrace_ ? migrationSizeExchangeWallTime_ + migrationWaitWallTime_
+            + updateParticleCountsWallTime_ : 0;
+    }
+    void reportCost(label event, label version, CostTerm term, scalar wall, scalar waitStart) const;
     inline void setLastStepWallTime(const scalar t)
     {
         lastStepWallTime_ = t;
@@ -554,6 +588,7 @@ public:
         lastSizeExchangeWall_ = migrationSizeExchangeWallTime_;
         lastWaitWall_ = migrationWaitWallTime_;
         lastUpcWall_ = updateParticleCountsWallTime_;
+        if (stepTrace_ || eventType_) finishDLBStep(t - lastStepWait_);
         // §44 Route A: 趋势窗口采样（事件步——本步内执行过重分区——整步剔除，
         // 样本数一并扣除，§44.2）。wall/wait 配对与 §17.5 相同（一步滞后）。
         if (trendMode_ == "rankK")

@@ -6493,6 +6493,12 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
     // cellwindow: an owner change (or a first owned allocation) is not the
     // same as the pending resume read of the first sampling call, which
     // re-allocates the (still empty) arrays at the same owner version
+    const label event = replMesh.autoRebalanceCount();
+    const bool timeRealloc = ownedStorageActive_ && cumStorageAllocated_
+        && ownedStorageOwnerVersion_ != ownerVersion && !(applyResume && pendingResumeReadIn_)
+        && replMesh.activeCostEvent(event, ownerVersion);
+    const scalar allocWait = replMesh.traceWaitSnapshot();
+    const auto allocStart = std::chrono::steady_clock::now();
     const bool wasOwned = ownedStorageActive_;
     const bool ownerChanged =
         ownedStorageOwnerVersion_ != ownerVersion
@@ -6741,6 +6747,10 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
             ownedCellsLayout_[i] = myCells[i];
         }
     }
+
+    if (timeRealloc)
+        replMesh.reportCost(event, ownerVersion, dsmcReplicatedMesh::accMig,
+            std::chrono::duration<scalar>(std::chrono::steady_clock::now() - allocStart).count(), allocWait);
 
     // cellwindow: one summary line per owner change (collective)
     if (wasOwned && ownerChanged)

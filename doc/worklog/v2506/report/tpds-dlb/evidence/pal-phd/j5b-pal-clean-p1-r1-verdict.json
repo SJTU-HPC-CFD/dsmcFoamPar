@@ -1,0 +1,1984 @@
+{
+  "suite": "j5b-pal-clean-p1",
+  "run_dir": "worklog/log/tpds-dlb/j5b-pal-clean-p1-r1",
+  "archive": "worklog/log/tpds-dlb/j5b-pal-clean-p1-r1/evidence/archive",
+  "status": "unverified",
+  "counts": {
+    "pass": 7,
+    "fail": 0,
+    "skip": 0,
+    "unverified": 2
+  },
+  "checks": {
+    "identity_abi_batch": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-off-clean-1": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-bo-clean-1": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-both-clean-1": {
+      "status": "pass",
+      "details": null
+    },
+    "pal_physics/P-bo-clean-1": {
+      "status": "pass",
+      "details": {
+        "Number of DSMC particles": {
+          "baseline": 8355621.0,
+          "actual": 8358682.0,
+          "absolute_delta": 3061.0,
+          "relative_delta": 0.0003663402157661292
+        },
+        "Total energy": {
+          "baseline": 43.78500885,
+          "actual": 43.78726906,
+          "absolute_delta": 0.00226021,
+          "relative_delta": 5.162063590630061e-05
+        }
+      }
+    },
+    "pal_collisions/P-bo-clean-1": {
+      "status": "unverified",
+      "reason": "global collision totals lack one reduced counter per step",
+      "details": {
+        "actual": {
+          "samples": 300,
+          "steps": 3000,
+          "observed_total": 11135198,
+          "last_reported": 54823,
+          "reduction_skips": 300
+        },
+        "baseline": {
+          "samples": 300,
+          "steps": 3000,
+          "observed_total": 10892268,
+          "last_reported": 55374,
+          "reduction_skips": 300
+        }
+      }
+    },
+    "pal_physics/P-both-clean-1": {
+      "status": "pass",
+      "details": {
+        "Number of DSMC particles": {
+          "baseline": 8355621.0,
+          "actual": 8356622.0,
+          "absolute_delta": 1001.0,
+          "relative_delta": 0.00011979959359094914
+        },
+        "Total energy": {
+          "baseline": 43.78500885,
+          "actual": 43.79099143,
+          "absolute_delta": 0.00598258,
+          "relative_delta": 0.00013663534979507032
+        }
+      }
+    },
+    "pal_collisions/P-both-clean-1": {
+      "status": "unverified",
+      "reason": "global collision totals lack one reduced counter per step",
+      "details": {
+        "actual": {
+          "samples": 300,
+          "steps": 3000,
+          "observed_total": 16144307,
+          "last_reported": 87732,
+          "reduction_skips": 300
+        },
+        "baseline": {
+          "samples": 300,
+          "steps": 3000,
+          "observed_total": 10892268,
+          "last_reported": 55374,
+          "reduction_skips": 300
+        }
+      }
+    },
+    "clean_timing": {
+      "status": "pass",
+      "details": {
+        "P-off": {
+          "full evolve max": {
+            "n": 1,
+            "min": 327.221681,
+            "median": 327.221681,
+            "max": 327.221681,
+            "range": 0.0
+          },
+          "move+collide max": {
+            "n": 1,
+            "min": 302.4137383,
+            "median": 302.4137383,
+            "max": 302.4137383,
+            "range": 0.0
+          },
+          "move max": {
+            "n": 1,
+            "min": 190.6879101,
+            "median": 190.6879101,
+            "max": 190.6879101,
+            "range": 0.0
+          },
+          "build_occupancy max": {
+            "n": 1,
+            "min": 27.82152912,
+            "median": 27.82152912,
+            "max": 27.82152912,
+            "range": 0.0
+          },
+          "build_occupancy reset max": {
+            "n": 1,
+            "min": 0.331504455,
+            "median": 0.331504455,
+            "max": 0.331504455,
+            "range": 0.0
+          },
+          "build_occupancy count max": {
+            "n": 1,
+            "min": 11.90220812,
+            "median": 11.90220812,
+            "max": 11.90220812,
+            "range": 0.0
+          },
+          "build_occupancy reduce max": {
+            "n": 1,
+            "min": 0.95019385,
+            "median": 0.95019385,
+            "max": 0.95019385,
+            "range": 0.0
+          },
+          "build_occupancy fill max": {
+            "n": 1,
+            "min": 14.37451684,
+            "median": 14.37451684,
+            "max": 14.37451684,
+            "range": 0.0
+          },
+          "coll max": {
+            "n": 1,
+            "min": 66.10791942,
+            "median": 66.10791942,
+            "max": 66.10791942,
+            "range": 0.0
+          },
+          "post max": {
+            "n": 1,
+            "min": 54.7560807,
+            "median": 54.7560807,
+            "max": 54.7560807,
+            "range": 0.0
+          },
+          "core phase sum": {
+            "n": 1,
+            "min": 339.3734394,
+            "median": 339.3734394,
+            "max": 339.3734394,
+            "range": 0.0
+          },
+          "evolve residual (per-rank max)": {
+            "n": 1,
+            "min": 70.78412449,
+            "median": 70.78412449,
+            "max": 70.78412449,
+            "range": 0.0
+          },
+          "residual: model info update (max)": {
+            "n": 1,
+            "min": 0.00950151,
+            "median": 0.00950151,
+            "max": 0.00950151,
+            "range": 0.0
+          },
+          "residual: coordSystem evolve (max)": {
+            "n": 1,
+            "min": 0.002545506,
+            "median": 0.002545506,
+            "max": 0.002545506,
+            "range": 0.0
+          },
+          "residual: controlBeforeCollisions (max)": {
+            "n": 1,
+            "min": 0.005604117,
+            "median": 0.005604117,
+            "max": 0.005604117,
+            "range": 0.0
+          },
+          "residual: updateParticleCounts (max)": {
+            "n": 1,
+            "min": 2.062842849,
+            "median": 2.062842849,
+            "max": 2.062842849,
+            "range": 0.0
+          },
+          "post reactions": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field calculate": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field write": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post controllers": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundaries": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post tracking clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post cell meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post subphase sum": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post residual": {
+            "n": 1,
+            "min": 54.7560807,
+            "median": 54.7560807,
+            "max": 54.7560807,
+            "range": 0.0
+          },
+          "comm total max": {
+            "n": 1,
+            "min": 5.235631161,
+            "median": 5.235631161,
+            "max": 5.235631161,
+            "range": 0.0
+          },
+          "comm_regular_migration": {
+            "n": 1,
+            "min": 4.425140694,
+            "median": 4.425140694,
+            "max": 4.425140694,
+            "range": 0.0
+          },
+          "comm_dlb": {
+            "n": 1,
+            "min": 1.24503632,
+            "median": 1.24503632,
+            "max": 1.24503632,
+            "range": 0.0
+          },
+          "comm_output": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_manual_rebalance": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_initial_distribution": {
+            "n": 1,
+            "min": 0.01071301,
+            "median": 0.01071301,
+            "max": 0.01071301,
+            "range": 0.0
+          },
+          "comm_other": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_profile_report local": {
+            "n": 1,
+            "min": 6.816e-06,
+            "median": 6.816e-06,
+            "max": 6.816e-06,
+            "range": 0.0
+          },
+          "migration wall max": {
+            "n": 1,
+            "min": 63.09184274,
+            "median": 63.09184274,
+            "max": 63.09184274,
+            "range": 0.0
+          },
+          "migration comm max": {
+            "n": 1,
+            "min": 4.528963228,
+            "median": 4.528963228,
+            "max": 4.528963228,
+            "range": 0.0
+          },
+          "updateParticleCounts max": {
+            "n": 1,
+            "min": 2.062842849,
+            "median": 2.062842849,
+            "max": 2.062842849,
+            "range": 0.0
+          },
+          "regular migration wall": {
+            "n": 1,
+            "min": 62.9823298,
+            "median": 62.9823298,
+            "max": 62.9823298,
+            "range": 0.0
+          },
+          "migration pack max": {
+            "n": 1,
+            "min": 58.29857271,
+            "median": 58.29857271,
+            "max": 58.29857271,
+            "range": 0.0
+          },
+          "migration local prep max": {
+            "n": 1,
+            "min": 1.313674423,
+            "median": 1.313674423,
+            "max": 1.313674423,
+            "range": 0.0
+          },
+          "migration size exchange": {
+            "n": 1,
+            "min": 2.146408266,
+            "median": 2.146408266,
+            "max": 2.146408266,
+            "range": 0.0
+          },
+          "migration request post": {
+            "n": 1,
+            "min": 0.228677359,
+            "median": 0.228677359,
+            "max": 0.228677359,
+            "range": 0.0
+          },
+          "migration wait max": {
+            "n": 1,
+            "min": 0.776744483,
+            "median": 0.776744483,
+            "max": 0.776744483,
+            "range": 0.0
+          },
+          "migration deserialize": {
+            "n": 1,
+            "min": 2.317243486,
+            "median": 2.317243486,
+            "max": 2.317243486,
+            "range": 0.0
+          },
+          "migration post max": {
+            "n": 1,
+            "min": 0.814082133,
+            "median": 0.814082133,
+            "max": 0.814082133,
+            "range": 0.0
+          },
+          "migration candidate gather": {
+            "n": 1,
+            "min": 0.011106193,
+            "median": 0.011106193,
+            "max": 0.011106193,
+            "range": 0.0
+          },
+          "DLB migration wall": {
+            "n": 1,
+            "min": 0.132766127,
+            "median": 0.132766127,
+            "max": 0.132766127,
+            "range": 0.0
+          },
+          "output migration wall": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "DLB wall max": {
+            "n": 1,
+            "min": 1.535282638,
+            "median": 1.535282638,
+            "max": 1.535282638,
+            "range": 0.0
+          },
+          "DLB noncomm max": {
+            "n": 1,
+            "min": 0.326592023,
+            "median": 0.326592023,
+            "max": 0.326592023,
+            "range": 0.0
+          },
+          "DLB explicit comm max": {
+            "n": 1,
+            "min": 1.154326541,
+            "median": 1.154326541,
+            "max": 1.154326541,
+            "range": 0.0
+          },
+          "DLB check max": {
+            "n": 1,
+            "min": 0.923935012,
+            "median": 0.923935012,
+            "max": 0.923935012,
+            "range": 0.0
+          },
+          "DLB ParMETIS/repart max": {
+            "n": 1,
+            "min": 0.428284596,
+            "median": 0.428284596,
+            "max": 0.428284596,
+            "range": 0.0
+          },
+          "DLB migration total max": {
+            "n": 1,
+            "min": 0.168888559,
+            "median": 0.168888559,
+            "max": 0.168888559,
+            "range": 0.0
+          },
+          "DLB post-diagnostic max": {
+            "n": 1,
+            "min": 0.000106701,
+            "median": 0.000106701,
+            "max": 0.000106701,
+            "range": 0.0
+          },
+          "total_loop max": {
+            "n": 1,
+            "min": 333.5542533,
+            "median": 333.5542533,
+            "max": 333.5542533,
+            "range": 0.0
+          },
+          "comm max": {
+            "n": 1,
+            "min": 5.235631161,
+            "median": 5.235631161,
+            "max": 5.235631161,
+            "range": 0.0
+          },
+          "dlb_noncomm max": {
+            "n": 1,
+            "min": 0.326592023,
+            "median": 0.326592023,
+            "max": 0.326592023,
+            "range": 0.0
+          },
+          "io_info max": {
+            "n": 1,
+            "min": 8.147978561,
+            "median": 8.147978561,
+            "max": 8.147978561,
+            "range": 0.0
+          },
+          "profile_report max": {
+            "n": 1,
+            "min": 0.00237333,
+            "median": 0.00237333,
+            "max": 0.00237333,
+            "range": 0.0
+          },
+          "accounted max": {
+            "n": 1,
+            "min": 302.3948173,
+            "median": 302.3948173,
+            "max": 302.3948173,
+            "range": 0.0
+          },
+          "other_residual max": {
+            "n": 1,
+            "min": 66.707043,
+            "median": 66.707043,
+            "max": 66.707043,
+            "range": 0.0
+          },
+          "loop wall max": {
+            "n": 1,
+            "min": 333.5542533,
+            "median": 333.5542533,
+            "max": 333.5542533,
+            "range": 0.0
+          },
+          "time banner max": {
+            "n": 1,
+            "min": 0.004144029,
+            "median": 0.004144029,
+            "max": 0.004144029,
+            "range": 0.0
+          },
+          "dsmc.evolve max": {
+            "n": 1,
+            "min": 327.227004,
+            "median": 327.227004,
+            "max": 327.227004,
+            "range": 0.0
+          },
+          "dsmc.info max": {
+            "n": 1,
+            "min": 8.137106235,
+            "median": 8.137106235,
+            "max": 8.137106235,
+            "range": 0.0
+          },
+          "AMR max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "async finish max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_output max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output cellOwner max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output owner-align max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output gather max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output migrate-back max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "serial runTime.write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "iteration accounting max": {
+            "n": 1,
+            "min": 0.003304419,
+            "median": 0.003304419,
+            "max": 0.003304419,
+            "range": 0.0
+          },
+          "stage print max": {
+            "n": 1,
+            "min": 0.00492304,
+            "median": 0.00492304,
+            "max": 0.00492304,
+            "range": 0.0
+          },
+          "loadBalanceCheck max": {
+            "n": 1,
+            "min": 0.002787232,
+            "median": 0.002787232,
+            "max": 0.002787232,
+            "range": 0.0
+          },
+          "loop accounted local max": {
+            "n": 1,
+            "min": 333.5483615,
+            "median": 333.5483615,
+            "max": 333.5483615,
+            "range": 0.0
+          },
+          "loop residual local max": {
+            "n": 1,
+            "min": 0.006851827,
+            "median": 0.006851827,
+            "max": 0.006851827,
+            "range": 0.0
+          },
+          "loop component max sum": {
+            "n": 1,
+            "min": 335.3816423,
+            "median": 335.3816423,
+            "max": 335.3816423,
+            "range": 0.0
+          },
+          "solver real max": {
+            "n": 1,
+            "min": 342.52,
+            "median": 342.52,
+            "max": 342.52,
+            "range": 0.0
+          },
+          "solver user sum": {
+            "n": 1,
+            "min": 20985.829999999998,
+            "median": 20985.829999999998,
+            "max": 20985.829999999998,
+            "range": 0.0
+          },
+          "solver sys sum": {
+            "n": 1,
+            "min": 383.54,
+            "median": 383.54,
+            "max": 383.54,
+            "range": 0.0
+          },
+          "real": {
+            "n": 1,
+            "min": 343.07,
+            "median": 343.07,
+            "max": 343.07,
+            "range": 0.0
+          },
+          "user": {
+            "n": 1,
+            "min": 20986.71,
+            "median": 20986.71,
+            "max": 20986.71,
+            "range": 0.0
+          },
+          "sys": {
+            "n": 1,
+            "min": 385.85,
+            "median": 385.85,
+            "max": 385.85,
+            "range": 0.0
+          }
+        },
+        "P-bo": {
+          "full evolve max": {
+            "n": 1,
+            "min": 322.2212919,
+            "median": 322.2212919,
+            "max": 322.2212919,
+            "range": 0.0
+          },
+          "move+collide max": {
+            "n": 1,
+            "min": 295.7416482,
+            "median": 295.7416482,
+            "max": 295.7416482,
+            "range": 0.0
+          },
+          "move max": {
+            "n": 1,
+            "min": 187.6802201,
+            "median": 187.6802201,
+            "max": 187.6802201,
+            "range": 0.0
+          },
+          "build_occupancy max": {
+            "n": 1,
+            "min": 40.00526475,
+            "median": 40.00526475,
+            "max": 40.00526475,
+            "range": 0.0
+          },
+          "build_occupancy reset max": {
+            "n": 1,
+            "min": 0.328126525,
+            "median": 0.328126525,
+            "max": 0.328126525,
+            "range": 0.0
+          },
+          "build_occupancy count max": {
+            "n": 1,
+            "min": 25.31706156,
+            "median": 25.31706156,
+            "max": 25.31706156,
+            "range": 0.0
+          },
+          "build_occupancy reduce max": {
+            "n": 1,
+            "min": 0.984549688,
+            "median": 0.984549688,
+            "max": 0.984549688,
+            "range": 0.0
+          },
+          "build_occupancy fill max": {
+            "n": 1,
+            "min": 14.26584306,
+            "median": 14.26584306,
+            "max": 14.26584306,
+            "range": 0.0
+          },
+          "coll max": {
+            "n": 1,
+            "min": 61.54125188,
+            "median": 61.54125188,
+            "max": 61.54125188,
+            "range": 0.0
+          },
+          "post max": {
+            "n": 1,
+            "min": 56.35124643,
+            "median": 56.35124643,
+            "max": 56.35124643,
+            "range": 0.0
+          },
+          "core phase sum": {
+            "n": 1,
+            "min": 345.5779832,
+            "median": 345.5779832,
+            "max": 345.5779832,
+            "range": 0.0
+          },
+          "evolve residual (per-rank max)": {
+            "n": 1,
+            "min": 64.57562022,
+            "median": 64.57562022,
+            "max": 64.57562022,
+            "range": 0.0
+          },
+          "residual: model info update (max)": {
+            "n": 1,
+            "min": 0.009775764,
+            "median": 0.009775764,
+            "max": 0.009775764,
+            "range": 0.0
+          },
+          "residual: coordSystem evolve (max)": {
+            "n": 1,
+            "min": 0.002504866,
+            "median": 0.002504866,
+            "max": 0.002504866,
+            "range": 0.0
+          },
+          "residual: controlBeforeCollisions (max)": {
+            "n": 1,
+            "min": 0.005292453,
+            "median": 0.005292453,
+            "max": 0.005292453,
+            "range": 0.0
+          },
+          "residual: updateParticleCounts (max)": {
+            "n": 1,
+            "min": 2.130497091,
+            "median": 2.130497091,
+            "max": 2.130497091,
+            "range": 0.0
+          },
+          "post reactions": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field calculate": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field write": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post controllers": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundaries": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post tracking clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post cell meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post subphase sum": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post residual": {
+            "n": 1,
+            "min": 56.35124643,
+            "median": 56.35124643,
+            "max": 56.35124643,
+            "range": 0.0
+          },
+          "comm total max": {
+            "n": 1,
+            "min": 5.013331086,
+            "median": 5.013331086,
+            "max": 5.013331086,
+            "range": 0.0
+          },
+          "comm_regular_migration": {
+            "n": 1,
+            "min": 4.536526092,
+            "median": 4.536526092,
+            "max": 4.536526092,
+            "range": 0.0
+          },
+          "comm_dlb": {
+            "n": 1,
+            "min": 1.271212273,
+            "median": 1.271212273,
+            "max": 1.271212273,
+            "range": 0.0
+          },
+          "comm_output": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_manual_rebalance": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_initial_distribution": {
+            "n": 1,
+            "min": 0.006725457,
+            "median": 0.006725457,
+            "max": 0.006725457,
+            "range": 0.0
+          },
+          "comm_other": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_profile_report local": {
+            "n": 1,
+            "min": 6.324e-06,
+            "median": 6.324e-06,
+            "max": 6.324e-06,
+            "range": 0.0
+          },
+          "migration wall max": {
+            "n": 1,
+            "min": 56.59615947,
+            "median": 56.59615947,
+            "max": 56.59615947,
+            "range": 0.0
+          },
+          "migration comm max": {
+            "n": 1,
+            "min": 4.719483766,
+            "median": 4.719483766,
+            "max": 4.719483766,
+            "range": 0.0
+          },
+          "updateParticleCounts max": {
+            "n": 1,
+            "min": 2.130497091,
+            "median": 2.130497091,
+            "max": 2.130497091,
+            "range": 0.0
+          },
+          "regular migration wall": {
+            "n": 1,
+            "min": 56.47840624,
+            "median": 56.47840624,
+            "max": 56.47840624,
+            "range": 0.0
+          },
+          "migration pack max": {
+            "n": 1,
+            "min": 51.94418836,
+            "median": 51.94418836,
+            "max": 51.94418836,
+            "range": 0.0
+          },
+          "migration local prep max": {
+            "n": 1,
+            "min": 1.250087151,
+            "median": 1.250087151,
+            "max": 1.250087151,
+            "range": 0.0
+          },
+          "migration size exchange": {
+            "n": 1,
+            "min": 1.992086758,
+            "median": 1.992086758,
+            "max": 1.992086758,
+            "range": 0.0
+          },
+          "migration request post": {
+            "n": 1,
+            "min": 0.239187288,
+            "median": 0.239187288,
+            "max": 0.239187288,
+            "range": 0.0
+          },
+          "migration wait max": {
+            "n": 1,
+            "min": 0.657447171,
+            "median": 0.657447171,
+            "max": 0.657447171,
+            "range": 0.0
+          },
+          "migration deserialize": {
+            "n": 1,
+            "min": 2.350055742,
+            "median": 2.350055742,
+            "max": 2.350055742,
+            "range": 0.0
+          },
+          "migration post max": {
+            "n": 1,
+            "min": 0.827019566,
+            "median": 0.827019566,
+            "max": 0.827019566,
+            "range": 0.0
+          },
+          "migration candidate gather": {
+            "n": 1,
+            "min": 0.012242606,
+            "median": 0.012242606,
+            "max": 0.012242606,
+            "range": 0.0
+          },
+          "DLB migration wall": {
+            "n": 1,
+            "min": 0.180520186,
+            "median": 0.180520186,
+            "max": 0.180520186,
+            "range": 0.0
+          },
+          "output migration wall": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "DLB wall max": {
+            "n": 1,
+            "min": 1.631788927,
+            "median": 1.631788927,
+            "max": 1.631788927,
+            "range": 0.0
+          },
+          "DLB noncomm max": {
+            "n": 1,
+            "min": 0.381090865,
+            "median": 0.381090865,
+            "max": 0.381090865,
+            "range": 0.0
+          },
+          "DLB explicit comm max": {
+            "n": 1,
+            "min": 1.129839485,
+            "median": 1.129839485,
+            "max": 1.129839485,
+            "range": 0.0
+          },
+          "DLB check max": {
+            "n": 1,
+            "min": 0.8922795,
+            "median": 0.8922795,
+            "max": 0.8922795,
+            "range": 0.0
+          },
+          "DLB ParMETIS/repart max": {
+            "n": 1,
+            "min": 0.444868513,
+            "median": 0.444868513,
+            "max": 0.444868513,
+            "range": 0.0
+          },
+          "DLB migration total max": {
+            "n": 1,
+            "min": 0.276919728,
+            "median": 0.276919728,
+            "max": 0.276919728,
+            "range": 0.0
+          },
+          "DLB post-diagnostic max": {
+            "n": 1,
+            "min": 0.000126344,
+            "median": 0.000126344,
+            "max": 0.000126344,
+            "range": 0.0
+          },
+          "total_loop max": {
+            "n": 1,
+            "min": 328.5454558,
+            "median": 328.5454558,
+            "max": 328.5454558,
+            "range": 0.0
+          },
+          "comm max": {
+            "n": 1,
+            "min": 5.013331086,
+            "median": 5.013331086,
+            "max": 5.013331086,
+            "range": 0.0
+          },
+          "dlb_noncomm max": {
+            "n": 1,
+            "min": 0.381090865,
+            "median": 0.381090865,
+            "max": 0.381090865,
+            "range": 0.0
+          },
+          "io_info max": {
+            "n": 1,
+            "min": 8.07422233,
+            "median": 8.07422233,
+            "max": 8.07422233,
+            "range": 0.0
+          },
+          "profile_report max": {
+            "n": 1,
+            "min": 0.00225752,
+            "median": 0.00225752,
+            "max": 0.00225752,
+            "range": 0.0
+          },
+          "accounted max": {
+            "n": 1,
+            "min": 296.3895136,
+            "median": 296.3895136,
+            "max": 296.3895136,
+            "range": 0.0
+          },
+          "other_residual max": {
+            "n": 1,
+            "min": 60.38160683,
+            "median": 60.38160683,
+            "max": 60.38160683,
+            "range": 0.0
+          },
+          "loop wall max": {
+            "n": 1,
+            "min": 328.5454558,
+            "median": 328.5454558,
+            "max": 328.5454558,
+            "range": 0.0
+          },
+          "time banner max": {
+            "n": 1,
+            "min": 0.004732015,
+            "median": 0.004732015,
+            "max": 0.004732015,
+            "range": 0.0
+          },
+          "dsmc.evolve max": {
+            "n": 1,
+            "min": 322.2263589,
+            "median": 322.2263589,
+            "max": 322.2263589,
+            "range": 0.0
+          },
+          "dsmc.info max": {
+            "n": 1,
+            "min": 8.062832193,
+            "median": 8.062832193,
+            "max": 8.062832193,
+            "range": 0.0
+          },
+          "AMR max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "async finish max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_output max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output cellOwner max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output owner-align max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output gather max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output migrate-back max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "serial runTime.write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "iteration accounting max": {
+            "n": 1,
+            "min": 0.002988779,
+            "median": 0.002988779,
+            "max": 0.002988779,
+            "range": 0.0
+          },
+          "stage print max": {
+            "n": 1,
+            "min": 0.00545744,
+            "median": 0.00545744,
+            "max": 0.00545744,
+            "range": 0.0
+          },
+          "loadBalanceCheck max": {
+            "n": 1,
+            "min": 0.002889175,
+            "median": 0.002889175,
+            "max": 0.002889175,
+            "range": 0.0
+          },
+          "loop accounted local max": {
+            "n": 1,
+            "min": 328.5399253,
+            "median": 328.5399253,
+            "max": 328.5399253,
+            "range": 0.0
+          },
+          "loop residual local max": {
+            "n": 1,
+            "min": 0.006836558001,
+            "median": 0.006836558001,
+            "max": 0.006836558001,
+            "range": 0.0
+          },
+          "loop component max sum": {
+            "n": 1,
+            "min": 330.307516,
+            "median": 330.307516,
+            "max": 330.307516,
+            "range": 0.0
+          },
+          "solver real max": {
+            "n": 1,
+            "min": 337.32,
+            "median": 337.32,
+            "max": 337.32,
+            "range": 0.0
+          },
+          "solver user sum": {
+            "n": 1,
+            "min": 20689.61,
+            "median": 20689.61,
+            "max": 20689.61,
+            "range": 0.0
+          },
+          "solver sys sum": {
+            "n": 1,
+            "min": 362.01,
+            "median": 362.01,
+            "max": 362.01,
+            "range": 0.0
+          },
+          "real": {
+            "n": 1,
+            "min": 337.85,
+            "median": 337.85,
+            "max": 337.85,
+            "range": 0.0
+          },
+          "user": {
+            "n": 1,
+            "min": 20690.5,
+            "median": 20690.5,
+            "max": 20690.5,
+            "range": 0.0
+          },
+          "sys": {
+            "n": 1,
+            "min": 364.2,
+            "median": 364.2,
+            "max": 364.2,
+            "range": 0.0
+          }
+        },
+        "P-both": {
+          "full evolve max": {
+            "n": 1,
+            "min": 397.3984453,
+            "median": 397.3984453,
+            "max": 397.3984453,
+            "range": 0.0
+          },
+          "move+collide max": {
+            "n": 1,
+            "min": 369.780512,
+            "median": 369.780512,
+            "max": 369.780512,
+            "range": 0.0
+          },
+          "move max": {
+            "n": 1,
+            "min": 236.614373,
+            "median": 236.614373,
+            "max": 236.614373,
+            "range": 0.0
+          },
+          "build_occupancy max": {
+            "n": 1,
+            "min": 36.09658532,
+            "median": 36.09658532,
+            "max": 36.09658532,
+            "range": 0.0
+          },
+          "build_occupancy reset max": {
+            "n": 1,
+            "min": 0.296864406,
+            "median": 0.296864406,
+            "max": 0.296864406,
+            "range": 0.0
+          },
+          "build_occupancy count max": {
+            "n": 1,
+            "min": 15.19640281,
+            "median": 15.19640281,
+            "max": 15.19640281,
+            "range": 0.0
+          },
+          "build_occupancy reduce max": {
+            "n": 1,
+            "min": 0.895932596,
+            "median": 0.895932596,
+            "max": 0.895932596,
+            "range": 0.0
+          },
+          "build_occupancy fill max": {
+            "n": 1,
+            "min": 19.14722904,
+            "median": 19.14722904,
+            "max": 19.14722904,
+            "range": 0.0
+          },
+          "coll max": {
+            "n": 1,
+            "min": 75.76078905,
+            "median": 75.76078905,
+            "max": 75.76078905,
+            "range": 0.0
+          },
+          "post max": {
+            "n": 1,
+            "min": 59.51996153,
+            "median": 59.51996153,
+            "max": 59.51996153,
+            "range": 0.0
+          },
+          "core phase sum": {
+            "n": 1,
+            "min": 407.9917089,
+            "median": 407.9917089,
+            "max": 407.9917089,
+            "range": 0.0
+          },
+          "evolve residual (per-rank max)": {
+            "n": 1,
+            "min": 248.2225248,
+            "median": 248.2225248,
+            "max": 248.2225248,
+            "range": 0.0
+          },
+          "residual: model info update (max)": {
+            "n": 1,
+            "min": 0.010465046,
+            "median": 0.010465046,
+            "max": 0.010465046,
+            "range": 0.0
+          },
+          "residual: coordSystem evolve (max)": {
+            "n": 1,
+            "min": 0.002878177,
+            "median": 0.002878177,
+            "max": 0.002878177,
+            "range": 0.0
+          },
+          "residual: controlBeforeCollisions (max)": {
+            "n": 1,
+            "min": 0.005338108,
+            "median": 0.005338108,
+            "max": 0.005338108,
+            "range": 0.0
+          },
+          "residual: updateParticleCounts (max)": {
+            "n": 1,
+            "min": 2.766580424,
+            "median": 2.766580424,
+            "max": 2.766580424,
+            "range": 0.0
+          },
+          "post reactions": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field calculate": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post field write": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post controllers": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundaries": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post tracking clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post boundary meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post cell meas clean": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post subphase sum": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "post residual": {
+            "n": 1,
+            "min": 59.51996153,
+            "median": 59.51996153,
+            "max": 59.51996153,
+            "range": 0.0
+          },
+          "comm total max": {
+            "n": 1,
+            "min": 12.35433638,
+            "median": 12.35433638,
+            "max": 12.35433638,
+            "range": 0.0
+          },
+          "comm_regular_migration": {
+            "n": 1,
+            "min": 10.4127071,
+            "median": 10.4127071,
+            "max": 10.4127071,
+            "range": 0.0
+          },
+          "comm_dlb": {
+            "n": 1,
+            "min": 1.935419045,
+            "median": 1.935419045,
+            "max": 1.935419045,
+            "range": 0.0
+          },
+          "comm_output": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_manual_rebalance": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_initial_distribution": {
+            "n": 1,
+            "min": 0.007701247,
+            "median": 0.007701247,
+            "max": 0.007701247,
+            "range": 0.0
+          },
+          "comm_other": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_profile_report local": {
+            "n": 1,
+            "min": 6.024e-06,
+            "median": 6.024e-06,
+            "max": 6.024e-06,
+            "range": 0.0
+          },
+          "migration wall max": {
+            "n": 1,
+            "min": 236.9369411,
+            "median": 236.9369411,
+            "max": 236.9369411,
+            "range": 0.0
+          },
+          "migration comm max": {
+            "n": 1,
+            "min": 10.42740018,
+            "median": 10.42740018,
+            "max": 10.42740018,
+            "range": 0.0
+          },
+          "updateParticleCounts max": {
+            "n": 1,
+            "min": 2.766580424,
+            "median": 2.766580424,
+            "max": 2.766580424,
+            "range": 0.0
+          },
+          "regular migration wall": {
+            "n": 1,
+            "min": 236.9278908,
+            "median": 236.9278908,
+            "max": 236.9278908,
+            "range": 0.0
+          },
+          "migration pack max": {
+            "n": 1,
+            "min": 227.6222227,
+            "median": 227.6222227,
+            "max": 227.6222227,
+            "range": 0.0
+          },
+          "migration local prep max": {
+            "n": 1,
+            "min": 1.411442917,
+            "median": 1.411442917,
+            "max": 1.411442917,
+            "range": 0.0
+          },
+          "migration size exchange": {
+            "n": 1,
+            "min": 7.100341074,
+            "median": 7.100341074,
+            "max": 7.100341074,
+            "range": 0.0
+          },
+          "migration request post": {
+            "n": 1,
+            "min": 0.24175234,
+            "median": 0.24175234,
+            "max": 0.24175234,
+            "range": 0.0
+          },
+          "migration wait max": {
+            "n": 1,
+            "min": 0.970449644,
+            "median": 0.970449644,
+            "max": 0.970449644,
+            "range": 0.0
+          },
+          "migration deserialize": {
+            "n": 1,
+            "min": 2.546233131,
+            "median": 2.546233131,
+            "max": 2.546233131,
+            "range": 0.0
+          },
+          "migration post max": {
+            "n": 1,
+            "min": 0.860540569,
+            "median": 0.860540569,
+            "max": 0.860540569,
+            "range": 0.0
+          },
+          "migration candidate gather": {
+            "n": 1,
+            "min": 0.012260601,
+            "median": 0.012260601,
+            "max": 0.012260601,
+            "range": 0.0
+          },
+          "DLB migration wall": {
+            "n": 1,
+            "min": 0.016652962,
+            "median": 0.016652962,
+            "max": 0.016652962,
+            "range": 0.0
+          },
+          "output migration wall": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "DLB wall max": {
+            "n": 1,
+            "min": 2.100823788,
+            "median": 2.100823788,
+            "max": 2.100823788,
+            "range": 0.0
+          },
+          "DLB noncomm max": {
+            "n": 1,
+            "min": 0.190180155,
+            "median": 0.190180155,
+            "max": 0.190180155,
+            "range": 0.0
+          },
+          "DLB explicit comm max": {
+            "n": 1,
+            "min": 1.926936204,
+            "median": 1.926936204,
+            "max": 1.926936204,
+            "range": 0.0
+          },
+          "DLB check max": {
+            "n": 1,
+            "min": 1.767908471,
+            "median": 1.767908471,
+            "max": 1.767908471,
+            "range": 0.0
+          },
+          "DLB ParMETIS/repart max": {
+            "n": 1,
+            "min": 0.312377136,
+            "median": 0.312377136,
+            "max": 0.312377136,
+            "range": 0.0
+          },
+          "DLB migration total max": {
+            "n": 1,
+            "min": 0.016715728,
+            "median": 0.016715728,
+            "max": 0.016715728,
+            "range": 0.0
+          },
+          "DLB post-diagnostic max": {
+            "n": 1,
+            "min": 0.000148217,
+            "median": 0.000148217,
+            "max": 0.000148217,
+            "range": 0.0
+          },
+          "total_loop max": {
+            "n": 1,
+            "min": 404.0155251,
+            "median": 404.0155251,
+            "max": 404.0155251,
+            "range": 0.0
+          },
+          "comm max": {
+            "n": 1,
+            "min": 12.35433638,
+            "median": 12.35433638,
+            "max": 12.35433638,
+            "range": 0.0
+          },
+          "dlb_noncomm max": {
+            "n": 1,
+            "min": 0.190180155,
+            "median": 0.190180155,
+            "max": 0.190180155,
+            "range": 0.0
+          },
+          "io_info max": {
+            "n": 1,
+            "min": 14.71917976,
+            "median": 14.71917976,
+            "max": 14.71917976,
+            "range": 0.0
+          },
+          "profile_report max": {
+            "n": 1,
+            "min": 0.002216654,
+            "median": 0.002216654,
+            "max": 0.002216654,
+            "range": 0.0
+          },
+          "accounted max": {
+            "n": 1,
+            "min": 376.9460382,
+            "median": 376.9460382,
+            "max": 376.9460382,
+            "range": 0.0
+          },
+          "other_residual max": {
+            "n": 1,
+            "min": 235.7141811,
+            "median": 235.7141811,
+            "max": 235.7141811,
+            "range": 0.0
+          },
+          "loop wall max": {
+            "n": 1,
+            "min": 404.0155251,
+            "median": 404.0155251,
+            "max": 404.0155251,
+            "range": 0.0
+          },
+          "time banner max": {
+            "n": 1,
+            "min": 0.004872688,
+            "median": 0.004872688,
+            "max": 0.004872688,
+            "range": 0.0
+          },
+          "dsmc.evolve max": {
+            "n": 1,
+            "min": 397.4037736,
+            "median": 397.4037736,
+            "max": 397.4037736,
+            "range": 0.0
+          },
+          "dsmc.info max": {
+            "n": 1,
+            "min": 14.70680049,
+            "median": 14.70680049,
+            "max": 14.70680049,
+            "range": 0.0
+          },
+          "AMR max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "async finish max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "comm_output max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output cellOwner max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output owner-align max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output gather max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "output migrate-back max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "serial runTime.write max": {
+            "n": 1,
+            "min": 0.0,
+            "median": 0.0,
+            "max": 0.0,
+            "range": 0.0
+          },
+          "iteration accounting max": {
+            "n": 1,
+            "min": 0.003357187,
+            "median": 0.003357187,
+            "max": 0.003357187,
+            "range": 0.0
+          },
+          "stage print max": {
+            "n": 1,
+            "min": 0.005120575,
+            "median": 0.005120575,
+            "max": 0.005120575,
+            "range": 0.0
+          },
+          "loadBalanceCheck max": {
+            "n": 1,
+            "min": 0.002867103,
+            "median": 0.002867103,
+            "max": 0.002867103,
+            "range": 0.0
+          },
+          "loop accounted local max": {
+            "n": 1,
+            "min": 404.0100237,
+            "median": 404.0100237,
+            "max": 404.0100237,
+            "range": 0.0
+          },
+          "loop residual local max": {
+            "n": 1,
+            "min": 0.006869389,
+            "median": 0.006869389,
+            "max": 0.006869389,
+            "range": 0.0
+          },
+          "loop component max sum": {
+            "n": 1,
+            "min": 412.1290083,
+            "median": 412.1290083,
+            "max": 412.1290083,
+            "range": 0.0
+          },
+          "solver real max": {
+            "n": 1,
+            "min": 412.93,
+            "median": 412.93,
+            "max": 412.93,
+            "range": 0.0
+          },
+          "solver user sum": {
+            "n": 1,
+            "min": 25206.53,
+            "median": 25206.53,
+            "max": 25206.53,
+            "range": 0.0
+          },
+          "solver sys sum": {
+            "n": 1,
+            "min": 664.53,
+            "median": 664.53,
+            "max": 664.53,
+            "range": 0.0
+          },
+          "real": {
+            "n": 1,
+            "min": 413.46,
+            "median": 413.46,
+            "max": 413.46,
+            "range": 0.0
+          },
+          "user": {
+            "n": 1,
+            "min": 25207.44,
+            "median": 25207.44,
+            "max": 25207.44,
+            "range": 0.0
+          },
+          "sys": {
+            "n": 1,
+            "min": 666.83,
+            "median": 666.83,
+            "max": 666.83,
+            "range": 0.0
+          }
+        }
+      }
+    }
+  }
+}

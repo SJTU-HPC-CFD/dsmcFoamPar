@@ -1,0 +1,56 @@
+{
+  "externals": {
+    "libGKlib.so": {
+      "realpath": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/lib64/libGKlib.so.0.0.1",
+      "sha256": "4ea3d53b19a906e13d23953b24512d36f32178935ea6af2e6a956320407a83bd"
+    },
+    "libmetis.so": {
+      "realpath": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/lib64/libmetis.so",
+      "sha256": "90e379348a8d2656fe966abf116588116acaa5b1b76562dc0a217e551b40d708"
+    },
+    "libmpi.so": {
+      "realpath": "/public1/soft/oneapi/2022.1.0.106/mpi/2021.5.0/lib/release/libmpi.so.12.0.0",
+      "sha256": "a023f92414bcb851bc0986ce991845bdc2f11f1ddda83a9091a03f5f7c79ddd3"
+    },
+    "libparmetis.so": {
+      "realpath": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/software/parmetis/parmetis-install/lib64/libparmetis.so",
+      "sha256": "c46112f2d131ea541b48b7203a525991767119981b4cee6ad943e59e92152f4f"
+    },
+    "mpirun": {
+      "realpath": "/public1/soft/oneapi/2022.1.0.106/mpi/2021.5.0/bin/mpirun",
+      "sha256": "a780f7fb7c2cb72474515afe655e6d7fe759bb979d953c601d43d48fb5b06335"
+    }
+  },
+  "job_id": "6338435",
+  "patch": "ac1656b57d7abfcbd183c10bb5a598305d04efbe02c20708f2a531f6d60a3ee8",
+  "products": {
+    "platforms/linux64IccDPInt32Opt/bin/dsmcFoam+": "1d8fd91e4cc6f1c5cfe82bba201218bf1736f059a62b0f7aa549814ac65d2a09",
+    "platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+": "8a24810c231d8cd78c0709fba7ba44a393d2084db349f49dbd8fcfcc983c9c2c",
+    "platforms/linux64IccDPInt32Opt/bin/parmetis_remap_replay": "1e8af258a55c3c18ff67c989d4edec72758d4d00438643b12886351a4cd1b469",
+    "platforms/linux64IccDPInt32Opt/bin/reconstructPar": "cc8d7d2e43a9c1d90e4594a2becc970ad51081554a443f06df928ec5746bd706",
+    "platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so": "73e969659f5e9cfccb777f1417ffc2e6fae6642514d198d37466c13e34b9cf6d",
+    "platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so": "488f2e3060b8b709b2f10595e8a5378ac8104c9e39cd4f1c2c4cc19e19a3e255",
+    "platforms/linux64IccDPInt32Opt/lib/libreconstruct.so": "79232ec8166247600649a47bbefdace3dd06b710d0e07b4faa7211f75e293628"
+  },
+  "replay_source": "7b27afa9e77709025af6334127aea1fdb8af2026e1ea4713769ab71d4edd3ecd",
+  "reused_solver": true,
+  "solver_build_job_id": "6328198",
+  "sources": {
+    "src/lagrangian/dsmc/clouds/dsmcCloud.C": [
+      "ab71d12ae4b914295e1be0301d8b72a67d68a7bc39fda0c7c68b92c11bd48a31",
+      "aa7bf6672eea67eccd442d218f3a1fce3a5dfbec8bbc3b1a416a6b66c1c68b71"
+    ],
+    "src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C": [
+      "f034b11e81950a208f5bfa3c518a56fa63bc6af39839ff5d3d535369d085581f",
+      "abc0fab54bf9f8cd15bf9f4925335ed1c96599709a2c52161d406521b404086e"
+    ],
+    "src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C": [
+      "fcb90e0a8a3b57e81eba0a660183c8989ccb6ca79f4f8aedb3fc974d302be5f6",
+      "a604cf1d41140d61962056254cf44ed182ae37d41ba7a5e7b0f4f4112edf50e0"
+    ],
+    "src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H": [
+      "a6c99c69454c1240bfc96ccfc5ad9a29b8819880ab09b4228e501a7907b221db",
+      "bea7f3707e006dd867f8b2d10da84180632c694afe2fbc4d766a5e61ffd0f45a"
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "deployed_at": "2026-12-08T17:01:31.268174+00:00",
+  "freeze_dir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/deploy-tpds-dlb-20261208-r2-sngFJX",
+  "rollback_script": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/deploy-tpds-dlb-20261208-r2-sngFJX/scripts/rollback-deploy.sh",
+  "patch_sha256": "81aa86fd9e67050e3b620b6a3c706c3633e5059beae4b32d0aa48cc47a778068",
+  "build_job_id": "6357631",
+  "build_node": "m4cm0904.para.bscc",
+  "build_exit": 0,
+  "slurm": "6357631|COMPLETED|0:0",
+  "binaries_sha256": {
+    "platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so": "488f2e3060b8b709b2f10595e8a5378ac8104c9e39cd4f1c2c4cc19e19a3e255",
+    "platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so": "c33e273a3d633cbddede22a2af7feaa319c85b51ace42a67ffbac767c3a346ed",
+    "platforms/linux64IccDPInt32Opt/bin/dsmcFoam+": "39328fc2ccc01095a5da953c67714f8dba7df73a54196a65c5eddfae437755a0",
+    "platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+": "abd79f84a5ff339e08ddf9f3ca6ef6b5091fa9fdd91db5ef0f7b2740c756b746",
+    "platforms/linux64IccDPInt32Opt/lib/libreconstruct.so": "79232ec8166247600649a47bbefdace3dd06b710d0e07b4faa7211f75e293628",
+    "platforms/linux64IccDPInt32Opt/bin/reconstructPar": "cc8d7d2e43a9c1d90e4594a2becc970ad51081554a443f06df928ec5746bd706"
+  },
+  "binaries_md5": {
+    "platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so": "f3f7a09bbf1de1eee29fe75ab0dd6b9b",
+    "platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so": "b4fdb7d18b6e0d3ce7938e3dd60b4978",
+    "platforms/linux64IccDPInt32Opt/bin/dsmcFoam+": "59e5cd60fe4acf9344d9cb3fac548be3",
+    "platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+": "5ad82a04587d29dd450c36fc2828e664",
+    "platforms/linux64IccDPInt32Opt/lib/libreconstruct.so": "ab7759360c4714ba64200489653102e0",
+    "platforms/linux64IccDPInt32Opt/bin/reconstructPar": "ddebed049829eeb14ea10dc28922b282"
+  },
+  "sources_sha256": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/deploy-tpds-dlb-20261208-r2-sngFJX/sources.sha256",
+  "sources_sha256_count": 4,
+  "published_sha256_count": 6,
+  "published_full_sha256_count": 66,
+  "post_deploy_smoke": [
+    "smoke[default-off] OK (acc_lines=0)",
+    "smoke[explicit-on] OK (acc_lines=1)"
+  ]
+}

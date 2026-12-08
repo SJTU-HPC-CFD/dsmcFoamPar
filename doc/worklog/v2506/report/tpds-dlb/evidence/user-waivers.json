@@ -1,0 +1,21 @@
+{
+  "topic": "tpds-dlb",
+  "recorded_at": "2026-12-08",
+  "waivers": [
+    {
+      "waiver_id": "W-50W-G4-WINDOW",
+      "decision_card_id": "dc-20261208-tpds-dlb-500w-plan",
+      "run_id": "j12-50w-all-r2",
+      "job_id": "6338435",
+      "scope": "50w j12-50w-all-r2 G4 back-off/recovery probe window check & gate.json prerequisite",
+      "facts": "All 26/26 solver arms completed with exit=0 and stuck=0; V1 6/6 (225/225 physical artifacts cmp=0, prod-negative 0 vs cand-negative 1 acceptance line, all 4 post-costs executed=1), T1 2/2 (C_ISO_TAP_VERIFIED, bit-identical tap check, 47 rows each), G0-G4 15 clean + 5 trace + 5 offline A060/SAR/Zhai/DP verified by Sol. In the 500-step transient 50w template, natural SAR triggered only 2 times (steps 100 and 200/300/350/400), physically below back-off's futileRuns=2 + skip-window + recovery-probe requirement.",
+      "user_ruling": "Accept 50w实测 results as final without rerunning 26 arms; record the non-triggering of back-off in 500-step transient flow as an explicit empirical observation & protocol waiver; allow 500w runs to proceed using the verified candidate binaries from j12-50w-all-r2."
+    },
+    {
+      "waiver_id": "W-500W-250STEP-PARALLEL6",
+      "decision_card_id": "dc-20261208-tpds-dlb-500w-plan",
+      "scope": "500w step horizon tightened from 500 to 250 steps and split into 6 parallel 2-node jobs (budget 5 -> 9)",
+      "user_ruling": "Tighten 500w runs to 250 steps (halving node-hours while covering initial & second natural DLB triggers) and split into 3 parallel trace/T1 jobs (j3a/j3b/j3c) + 3 parallel same-node paired clean G1-vs-G4 jobs (j4a/j4b/j4c), keeping <=6 concurrent jobs on bjm8."
+    }
+  ]
+}

@@ -1,0 +1,235 @@
+{
+  "suite": "j5a-pal-trace",
+  "run_dir": "worklog/log/tpds-dlb/j5a-pal-trace-r1",
+  "archive": "worklog/log/tpds-dlb/j5a-pal-trace-r1/evidence/archive",
+  "status": "unverified",
+  "counts": {
+    "pass": 19,
+    "fail": 0,
+    "skip": 1,
+    "unverified": 1
+  },
+  "checks": {
+    "identity_abi_batch": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-off-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-bo-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "solver/P-both-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "pal_physics/P-bo-trace": {
+      "status": "pass",
+      "details": {
+        "Number of DSMC particles": {
+          "baseline": 8356524.0,
+          "actual": 8357177.0,
+          "absolute_delta": 653.0,
+          "relative_delta": 7.814253869192501e-05
+        },
+        "Total energy": {
+          "baseline": 43.7797482,
+          "actual": 43.78784898,
+          "absolute_delta": 0.00810078,
+          "relative_delta": 0.00018503486961581018
+        }
+      }
+    },
+    "pal_physics/P-both-trace": {
+      "status": "pass",
+      "details": {
+        "Number of DSMC particles": {
+          "baseline": 8356524.0,
+          "actual": 8358753.0,
+          "absolute_delta": 2229.0,
+          "relative_delta": 0.00026673770098667817
+        },
+        "Total energy": {
+          "baseline": 43.7797482,
+          "actual": 43.78777628,
+          "absolute_delta": 0.00802808,
+          "relative_delta": 0.00018337428445968084
+        }
+      }
+    },
+    "clean_timing": {
+      "status": "skip",
+      "reason": "independent trace suite"
+    },
+    "pal_gate": {
+      "status": "pass",
+      "details": {
+        "cost_trace": "P-bo-trace",
+        "funnels": {
+          "P-bo-trace": {
+            "autoRebalance_checks": 3000,
+            "backoff_skips": 0,
+            "dlb_wall_max_s": 1.658606032,
+            "eligible_checks": 60,
+            "natural_triggers": 9,
+            "no_change": 0,
+            "proposals": 9,
+            "rebalanced": 9,
+            "recovery_probes": 0,
+            "reject_accept": 0,
+            "scheduled_checks": 60,
+            "skip_backoff": 0
+          },
+          "P-both-trace": {
+            "autoRebalance_checks": 3000,
+            "backoff_skips": 45,
+            "dlb_wall_max_s": 2.977761799,
+            "eligible_checks": 60,
+            "natural_triggers": 55,
+            "no_change": 0,
+            "proposals": 10,
+            "rebalanced": 1,
+            "recovery_probes": 7,
+            "reject_accept": 9,
+            "scheduled_checks": 60,
+            "skip_backoff": 45
+          },
+          "P-off-trace": {
+            "autoRebalance_checks": 3000,
+            "backoff_skips": 0,
+            "dlb_wall_max_s": 1.581548703,
+            "eligible_checks": 60,
+            "natural_triggers": 9,
+            "no_change": 0,
+            "proposals": 9,
+            "rebalanced": 9,
+            "recovery_probes": 0,
+            "reject_accept": 0,
+            "scheduled_checks": 60,
+            "skip_backoff": 0
+          }
+        },
+        "job_id": "6352706",
+        "suite": "j5a-pal-trace",
+        "verdict": "pending_review",
+        "worker_checks": "passed"
+      }
+    },
+    "zero_dump/P-off-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "trace/P-off-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "funnel/P-off-trace": {
+      "status": "pass",
+      "details": {
+        "no_change": 0,
+        "reject_accept": 0,
+        "rebalanced": 9,
+        "skip_backoff": 0,
+        "proposals": 9,
+        "natural_triggers": 9,
+        "recovery_probes": 0,
+        "backoff_skips": 0,
+        "autoRebalance_checks": 3000,
+        "eligible_checks": 60,
+        "near_end_skips": 0,
+        "raw_natural_triggers": 9,
+        "dlb_wall_max_s": 1.581548703,
+        "scheduled_checks": 60
+      }
+    },
+    "zero_dump/P-bo-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "trace/P-bo-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "funnel/P-bo-trace": {
+      "status": "unverified",
+      "reason": "P-bo did not observe both a back-off skip and a recovery probe",
+      "details": {
+        "no_change": 0,
+        "reject_accept": 0,
+        "rebalanced": 9,
+        "skip_backoff": 0,
+        "proposals": 9,
+        "natural_triggers": 9,
+        "recovery_probes": 0,
+        "backoff_skips": 0,
+        "autoRebalance_checks": 3000,
+        "eligible_checks": 60,
+        "near_end_skips": 0,
+        "raw_natural_triggers": 9,
+        "dlb_wall_max_s": 1.658606032,
+        "scheduled_checks": 60
+      }
+    },
+    "zero_dump/P-both-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "trace/P-both-trace": {
+      "status": "pass",
+      "details": null
+    },
+    "funnel/P-both-trace": {
+      "status": "pass",
+      "details": {
+        "no_change": 0,
+        "reject_accept": 9,
+        "rebalanced": 1,
+        "skip_backoff": 45,
+        "proposals": 10,
+        "natural_triggers": 55,
+        "recovery_probes": 7,
+        "backoff_skips": 45,
+        "autoRebalance_checks": 3000,
+        "eligible_checks": 60,
+        "near_end_skips": 1,
+        "raw_natural_triggers": 56,
+        "dlb_wall_max_s": 2.977761799,
+        "scheduled_checks": 60
+      }
+    },
+    "pal_calibration": {
+      "status": "pass",
+      "details": null
+    },
+    "offline/P-off-trace": {
+      "status": "pass",
+      "details": {
+        "policies": 8,
+        "C_full": 0.09698926899999999,
+        "residual": 0.007413367999999997,
+        "cost_source": "P-bo-trace"
+      }
+    },
+    "offline/P-bo-trace": {
+      "status": "pass",
+      "details": {
+        "policies": 8,
+        "C_full": 0.09698926899999999,
+        "residual": 0.007413367999999997,
+        "cost_source": "P-bo-trace"
+      }
+    },
+    "offline/P-both-trace": {
+      "status": "pass",
+      "details": {
+        "policies": 8,
+        "C_full": 0.09698926899999999,
+        "residual": 0.007413367999999997,
+        "cost_source": "P-bo-trace"
+      }
+    }
+  }
+}
