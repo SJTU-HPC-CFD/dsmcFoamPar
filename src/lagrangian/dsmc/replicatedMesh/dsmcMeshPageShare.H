@@ -36,8 +36,7 @@ Description
          that the chunk header page and the tail page are never replaced;
       2. node rank 0 (publisher) creates a uniquely named POSIX shm object
          (/dsmcMeshShare.<jobid>.<publisher pid>.<n>.<array>) and fills it
-         (fill mode "publisher": the publisher writes everything; "split": the
-         object is only ftruncate'd and every node rank writes its own slice,
+         with the source data.
          so the pages are first-touched on different NUMA domains);
       3. every node rank opens the object; when ALL of them hold a descriptor
          the publisher shm_unlink's the name (the object lives on through the
@@ -69,8 +68,7 @@ namespace dsmcMeshPageShare
 {
 
 //- Collective over MPI_COMM_WORLD (all ranks must call it).  Reads
-//  replicatedMeshShareMeshPages (bool, false), replicatedMeshShareMeshPagesFill
-//  ("publisher" | "split", publisher) from controlDict.  No-op, without any
+//  replicatedMeshShareMeshPages (bool, false) from controlDict. No-op, without any
 //  collective call, when the switch is off.
 void shareCsr(const fvMesh&, const dictionary&);
 void shareObservedTet(const fvMesh& mesh, const dictionary& controlDict);

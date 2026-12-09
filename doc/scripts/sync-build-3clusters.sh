@@ -59,8 +59,8 @@ load_cluster_cfg() {
       C_DIR="/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new"
       C_OPT="linux64GccDPInt32Opt"
       C_ENV="source /work/home/acpovf0xmc/users/xiaochenxiang/software/scripts/env-dlb.sh"
-      C_SBATCH="-p tyhcnormal -N 1 -n 32"
-      C_J='${SLURM_NTASKS:-32}'
+      C_SBATCH="-p tyhcnormal -n 16"
+      C_J='${SLURM_NTASKS:-16}'
       C_EXTRA_LDD=""
       ;;
     sgwz)
@@ -68,8 +68,8 @@ load_cluster_cfg() {
       C_DIR="/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new"
       C_OPT="linux64GccDPInt32Opt"
       C_ENV="source /work/home/acpovf0xmc/users/xiaochenxiang/software/scripts/env-dlb.sh"
-      C_SBATCH="-p wzacnormal -N 1 -n 64"
-      C_J='${SLURM_NTASKS:-64}'
+      C_SBATCH="-p wzacnormal -n 16"
+      C_J='${SLURM_NTASKS:-16}'
       C_EXTRA_LDD=""
       ;;
     bja9)
@@ -134,7 +134,7 @@ build_job_script() {
   load_cluster_cfg "$c"
   cat <<EOF
 #!/bin/bash
-set -euo pipefail
+set -eo pipefail
 $C_ENV
 cd '$C_DIR'
 export WM_PROJECT_USER_DIR='$C_DIR'

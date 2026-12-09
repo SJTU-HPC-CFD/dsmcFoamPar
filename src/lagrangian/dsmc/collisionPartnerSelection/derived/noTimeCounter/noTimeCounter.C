@@ -233,22 +233,7 @@ void noTimeCounter::printReplicatedRankCollisionDetail
 
     // clean M13: cumulative counters can exceed int32 at scale (this build
     // has WM_LABEL_SIZE=32); gather them as doubles (exact for integers
-    // < 2^53) instead of MPI_INT.
-    //
-    // Verification hook (default 0): add a synthetic offset to the four
-    // local counts to exercise this aggregation path near/across 2^31
-    // without running billions of collisions.  The offset is applied to
-    // the GATHERED copy only — the real accumulators are untouched.
-    // Read as a double: a 32-bit label cannot even express 2^31, which is
-    // exactly the boundary this verification targets.
-    const double syntheticOffset =
-        cloud_.mesh().time().controlDict().lookupOrDefault<double>
-        (
-            "collisionDetailSyntheticOffset",
-            0.0
-        );
-    const double synthetic = syntheticOffset + double(myRank);
-
+    const double synthetic = double(myRank);
     double localValues[nLocalValues] =
     {
         double(localCollisions) + synthetic,
@@ -486,17 +471,7 @@ void noTimeCounter::collide()
             reactions.pairModelAddressing();
         volScalarField& sigmaTcRMaxField = cloud_.sigmaTcRMax();
         const label nCells = mesh.nCells();
-        const bool replicatedCollisionUseActiveCells =
-            cloud_.replicatedMeshActive()
-         && mesh.time().controlDict().lookupOrDefault<bool>
-            (
-                "replicatedMeshCollisionUseActiveCells",
-                false
-            );
-        const labelList& collisionCells =
-            replicatedCollisionUseActiveCells
-          ? cloud_.occupancyActiveCells()
-          : cloud_.occupancyOwnedCollisionCells();
+        const labelList& collisionCells = cloud_.occupancyOwnedCollisionCells();
         const label nCollisionCells = collisionCells.size();
 
         labelList& nCandidatesPerCell = cloud_.nCandidatesPerCell();
@@ -991,17 +966,7 @@ void noTimeCounter::collide()
         reactions.pairModelAddressing();
     volScalarField& sigmaTcRMaxField = cloud_.sigmaTcRMax();
 
-    const bool replicatedCollisionUseActiveCells =
-        cloud_.replicatedMeshActive()
-     && mesh.time().controlDict().lookupOrDefault<bool>
-        (
-            "replicatedMeshCollisionUseActiveCells",
-            false
-        );
-    const labelList& collisionCells =
-        replicatedCollisionUseActiveCells
-      ? cloud_.occupancyActiveCells()
-      : cloud_.occupancyOwnedCollisionCells();
+    const labelList& collisionCells = cloud_.occupancyOwnedCollisionCells();
 
     labelList& nCandidatesPerCell = cloud_.nCandidatesPerCell();
     const bool legacyNCandidates = !cloud_.ownedCollisionArrays();

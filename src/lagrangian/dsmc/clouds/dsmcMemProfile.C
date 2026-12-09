@@ -926,12 +926,6 @@ void Foam::dsmcCloud::memProfileInventory(const char* tag) const
         ownedCellIndex_.nOwned(), 0, std::int64_t(ownedCellIndex_.bytes()),
         "cloudarrays 3c: 0.25 B per cell instead of a 4 B/cell label map"
     );
-    inventoryRow
-    (
-        tag, "dsmcCloud", "occupancyOwnedIndex_ (bitmap + 64-cell prefix; thread counts)",
-        occupancyOwnedIndex_.nOwned(), 0, std::int64_t(occupancyOwnedIndex_.bytes()),
-        "cloudarrays 3d: same structure, separate copy (follows rebuildMyCells())"
-    );
     perCell("rhoNMeanElectron_", rhoNMeanElectron_.size(), 8, "scalarList, ~nCells");
     perCell("rhoMMeanElectron_", rhoMMeanElectron_.size(), 8, "scalarList, ~nCells");
     perCell("rhoMMean_", rhoMMean_.size(), 8, "scalarList, ~nCells");
@@ -940,8 +934,6 @@ void Foam::dsmcCloud::memProfileInventory(const char* tag) const
     perCell("linearKEMeanElectron_", linearKEMeanElectron_.size(), 8, "scalarList, ~nCells");
     perCell("electronTemperature_", electronTemperature_.size(), 8, "scalarList, ~nCells");
     perCell("cellVelocity_", cellVelocity_.size(), 24, "List<vector>, ~nCells");
-    perCell("offDist_", offDist_.size(), 8, "scalarField, only when offload observe/enable");
-    perCell("offSafeDist_", offSafeDist_.size(), 8, "scalarField, only when offload observe/enable");
 
     {
         std::int64_t nb = 0;
@@ -1134,7 +1126,7 @@ void Foam::dsmcCloud::memProfileInventory(const char* tag) const
             n, 8, n*8,
             trackingInfo_.allocated()
           ? "nFaces x nTypeIds x 2 arrays, allocated"
-          : "not allocated (no dsmcFluxSurface field, dsmcFaceTrackerAlwaysAllocate off)"
+          : "not allocated (no dsmcFluxSurface field)"
         );
     }
 
@@ -1529,14 +1521,11 @@ void Foam::dsmcCloud::memProfileVmaTags(const char* tag)
         &occupancyCollisionCells_, &occupancyOwnedCollisionCells_, &moveOrderedThreadOffsets_
     };
     for (auto a : indices) addBuffer(spans, occOtherCloud, a->cdata(), a->size());
-    for (const auto* threads : {&occupancyThreadForeignCells_, &occupancyThreadActiveCells_})
+    addBuffer(spans, occOtherCloud, occupancyThreadActiveCells_.cdata(), occupancyThreadActiveCells_.size());
+    forAll(occupancyThreadActiveCells_, t)
     {
-        addBuffer(spans, occOtherCloud, threads->cdata(), threads->size());
-        forAll(*threads, t)
-        {
-            const auto& a = (*threads)[t];
-            addBuffer(spans, occOtherCloud, a.cdata(), a.capacity());
-        }
+        const auto& cells = occupancyThreadActiveCells_[t];
+        addBuffer(spans, occOtherCloud, cells.cdata(), cells.capacity());
     }
     addBuffer(spans, occOtherCloud, cellOccupancy_.cdata(), cellOccupancy_.capacity());
     forAll(cellOccupancy_, c)

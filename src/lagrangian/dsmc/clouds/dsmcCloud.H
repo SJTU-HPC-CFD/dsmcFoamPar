@@ -137,20 +137,6 @@ private:
         //- Number of profiled evolve calls
         label profileSteps_;
 
-        //- Optional move hot-path diagnostics
-        label moveDetailParcels_;
-        label moveDetailTrackCalls_;
-        label moveDetailSameTetNoFaceHits_;
-        label moveDetailInternalTetNoFaceHits_;
-        label moveDetailFaceHits_;
-        label moveDetailProcessorHits_;
-        label moveDetailCyclicHits_;
-        label moveDetailPatchHits_;
-        label moveDetailStuckHits_;
-        scalar moveDetailTrackWallTime_;
-        scalar moveDetailTrackerWallTime_;
-        scalar moveDetailBoundaryWallTime_;
-
         //- OpenMP controls
         bool openmpEnabled_;
         bool openmpMoveEnabled_;
@@ -160,67 +146,6 @@ private:
         label openmpCollisionChunk_;
         word openmpMoveSchedule_;
         label openmpMoveChunk_;
-
-        // --- dlb_offload.md P0/P1 probe (controlDict-gated, default off) ---
-
-        //- P0: per-step timestamp line (controlDict: offloadProbe)
-        bool offloadProbe_;
-
-        //- P1: observe-only move-work counters (controlDict: offloadObserve)
-        bool offloadObserve_;
-
-        //- P1 bisect lever: build the boundary-clearance map (default
-        //  true).  false keeps the P/T/B counters but treats every cell
-        //  as unsafe — isolates clearance-map crashes from counting.
-        bool offloadObserveDistMap_;
-
-        //- P2-P5: enable per-step move offload (controlDict:
-        //  offloadEnable); the replicated mesh owns the protocol, the
-        //  cloud only triggers probe init (clock/clearance map)
-        bool offloadEnable_;
-
-        //- Probe initialisation done (epoch captured, tables built)
-        bool offloadProbeInited_;
-
-        //- MPI_COMM_WORLD rank (OF runs "serial" per process in
-        //  replicated-mesh mode, so Pstream::myProcNo is useless here)
-        label offloadProbeRank_;
-
-        //- Common probe clock epoch (steady-clock seconds, captured after
-        //  an MPI_Barrier so same-node ranks share the reference)
-        double offloadProbeEpoch_;
-
-        // Per-step timestamps, seconds relative to offloadProbeEpoch_
-        double tsMoveStart_;
-        double tsMoveEnd_;
-        double tsMigEnter_;
-        double tsOccEnd_;
-        double tsCollEnd_;
-        double tsPostEnd_;
-
-
-        // Per-step observe totals (merged from trackingData after move)
-        label offHistP_[12];
-        label offHistT_[12];
-        label offHistB_[12];
-        label offSafeP_;
-        label offSafeT_;
-        label offSafeB_;
-        scalar offMaxSpeed_;
-
-        //- One-time boundary clearance table (observe only): offSafeDist_
-        //  is a conservative lower bound on the clearance of any point of
-        //  the cell from any boundary face; buckets are linear in offDist_
-        //  with width offDistRef_
-        bool offDistBuilt_;
-        scalar offDistRef_;
-        scalarField offDist_;
-        scalarField offSafeDist_;
-        double offDistBuildWall_;
-
-        //- Per-rank probe CSV (per-rank Info does not reach the job
-        //  stdout in replicated-mesh mode, so the probe writes files)
-        std::ofstream offloadProbeFile_;
 
         //- cloudarrays 3c (memory_opt.md 27.6): cloudOwnedCollisionArrays
         //  (default true).  Master switch of the owned-sized run-time
@@ -310,36 +235,6 @@ private:
         //- owner version (rebalanceCount + autoRebalanceCount) seen by the
         //  last threaded build; a change makes the next build drop all pages
         label occupancyCountsOwnerVersion_;
-        //- occupancyThreadCountsValidate: check the arrays are all zero
-        //  after the reset phase of every build (touches every page)
-        bool occupancyCountsValidate_;
-        //- cloudarrays 3d (memory_opt.md 27.6): cloudOwnedOccupancyCounts
-        //  (default false since release5, memory_opt.md 27.9; true switches it on
-        //  on meshes of >= cloudOwnedOccupancyMinCells cells).  The per-thread
-        //  count arrays above are sized by
-        //  the cells this rank OWNS (position in the replicated mesh's
-        //  ascending myCells_, through occupancyOwnedIndex_) instead of by
-        //  nCells, so a thread array no longer holds one 4 KiB page per page
-        //  of global cell numbers that contains an owned cell.  Parcels in a
-        //  cell the rank does not own (not expected after a migration; kept
-        //  correct) are counted through occupancyThreadForeignCells_ and the
-        //  full-mesh totals.  occupancyThreadActiveCells_ then holds owned
-        //  positions, not global cells.
-        bool ownedOccupancyCounts_;
-        //- cloudOwnedOccupancyMinCells (default 2000000): the owned-indexed
-        //  arrays are used only on meshes with at least this many cells.  On
-        //  small meshes the arrays are small anyway and the extra owned-cell
-        //  lookup per parcel is a measurable cost (pal-phd, 104151 cells:
-        //  build_occupancy 2-4 x), see results/cloudarrays-20261204.
-        label ownedOccupancyMinCells_;
-        bool occupancyOwnedVerify_;
-        dsmcOwnedCellIndex occupancyOwnedIndex_;
-        //- incremented whenever occupancyOwnedIndex_ is rebuilt (owner change)
-        label occupancyOwnedGeneration_;
-        //- generation / mode seen by the last threaded build
-        label occupancyCountsGeneration_;
-        bool occupancyCountsOwnedMode_;
-        List<DynamicList<label>> occupancyThreadForeignCells_;
         List<DynamicList<label>> occupancyThreadActiveCells_;
         labelList occupancyTotalCounts_;
         // §46 P1 reverted: the sparse-clear/parallel-classification trial
@@ -500,15 +395,6 @@ private:
         //- Materialize DynamicList cell occupancy from the flat view
         void materializeCellOccupancy();
 
-        //- reactionOccupancyAppendValidate: compare the flat view with an
-        //  independent reference computed from the cloud (FatalError on
-        //  the first difference)
-        void validateReactionOccupancy
-        (
-            const char* outcome,
-            const label appendedSizeBefore
-        );
-
         //- When mesh changed, relocate the patch/face of stuck parcels
         void relocateStuckParcels();
 
@@ -516,7 +402,7 @@ private:
         //  blocks into free slots of the other blocks (cloud list order and
         //  every holder of dsmcParcel* preserved), so that the following
         //  arenaTrim can return the emptied blocks.  Serial point only.
-        void compactParcelArena(const double retainFraction, const bool verify);
+        void compactParcelArena(const double retainFraction);
 
         //- When mesh has changed, changed the size of cellOccupancy_
         void buildCellOccupancyFromScratch();
@@ -705,10 +591,6 @@ public:
         //  first.  No-op unless the replicated mesh is active and supports it.
         //  A later owner change goes through setOwnedCollisionRemainder().
         void adoptOwnedCollisionRemainder(const bool log = true);
-
-        //- cloudarrays 3d: the replicated mesh rebuilt its owned-cell list
-        //  (called at the end of rebuildMyCells(), ascending list)
-        void noteOwnedCellsChanged(const labelList& ownedAscending);
 
         //- cloudarrays 3c: install the remainder of a NEW owned set (values
         //  ordered like the ascending list); rebuilds ownedCellIndex_.  Only
@@ -989,8 +871,7 @@ public:
             //- Print cloud information
             void info();
 
-            //- comm_further_opt.md §15.4: cumulative move-detail counters
-            //  (0 = moveParcels, 1 = trackCalls; file-static backed)
+            //- Baseline move-counter values for the per-rank profile columns.
             double moveDetailCumulative(const label idx) const;
 
             //- §15.4: cumulative collision/candidate counters (hooked from
@@ -1008,18 +889,6 @@ public:
 
             double cumulativeCollisionCandidates() const;
 
-            //- comm_further_opt.md §2.3: incremental occupancy append after
-            //  the async migration finish.  Requires a valid flat view from
-            //  a gap-time build over the kept parcels.  Returns false when
-            //  it fell back to a full buildCellOccupancy() instead
-            //  (received fraction over threshold or gap build missing).
-            bool appendReceivedToOccupancy(const List<dsmcParcel*>& received);
-
-            //- Shared incremental-append core (validation, threshold test,
-            //  shift/place/offsets/derived lists).  Returns false with the
-            //  flat state untouched when the threshold is exceeded; sets no
-            //  validity flag and no dsmcOverlapOccCurrent_.  Used by
-            //  appendReceivedToOccupancy() and the post-reaction path.
             bool appendParcelsToOccupancy
             (
                 const UList<dsmcParcel*>& parcels,
@@ -1044,30 +913,6 @@ public:
 
             //- Count a flat-view invalidation after controlAfterCollisions
             void noteReactionOccupancyLateInvalidate();
-
-            //- H4: cumulative wall time of the incremental-occupancy
-            //  validation (advanced only while the debug validation is on)
-            double occupancyValidationWall() const;
-
-            //- H4 coverage counters for the incremental occupancy append:
-            //  empty receive, one affected cell, several affected cells,
-            //  and a receive touching the last cell index.
-            void occupancyAppendCoverage
-            (
-                double& nEmpty,
-                double& nSingleCell,
-                double& nMultiCell,
-                double& nLastCell
-            ) const;
-
-            //- H4 self-test: real incremental append on synthetic inputs
-            //  (empty / singleCell / lastCell); see dsmcCloud.C.
-            bool occupancySelfTest
-            (
-                const word& mode,
-                label& nScratch,
-                label& nErrors
-            );
 
              //- Check if load balance is required
             void loadBalanceCheck();
@@ -1488,11 +1333,6 @@ public:
                 return occupancyOrderedParcels_;
             }
 
-            //- mem24 S3 verify mode: recount the parcels per cell by walking
-            //  the cloud list and compare with the flat occupancy view
-            //  (offsets and cell of every entry); aborts on a mismatch
-            void verifyFlatOccupancy(const char* where) const;
-
             inline const labelList& occupancyCellOffsets() const
             {
                 return occupancyCellOffsets_;
@@ -1537,60 +1377,6 @@ public:
             {
                 return profileDetail_;
             }
-
-            //- dlb_offload.md P0/P1 probe switches (SFINAE-probed by Cloud.C)
-            inline bool offloadProbeEnabled() const
-            {
-                return offloadProbe_;
-            }
-
-            inline bool offloadObserveEnabled() const
-            {
-                return offloadObserve_;
-            }
-
-            //- Common probe clock epoch; the replicated mesh uses it to
-            //  print its own migration timestamps on the same reference
-            inline double offloadProbeEpoch() const
-            {
-                return offloadProbeEpoch_;
-            }
-
-            //- Seconds since the probe epoch on this rank
-            double offloadProbeNow() const;
-
-            //- Distance bucket of a cell for the observe histogram
-            inline label offloadDistBucket(label celli) const
-            {
-                if (!offDistBuilt_ || celli < 0 || celli >= offDist_.size())
-                {
-                    return 0;
-                }
-                label b = label(offDist_[celli]/offDistRef_);
-                return min(b, label(11));
-            }
-
-            //- Conservative clearance lower bound of a cell; -1 if absent
-            inline scalar offloadCellClearance(label celli) const
-            {
-                if (!offDistBuilt_ || celli < 0)
-                {
-                    return -1;
-                }
-                if (celli >= offSafeDist_.size())
-                {
-                    return -1;
-                }
-                return offSafeDist_[celli];
-            }
-
-            //- One-time probe init: MPI rank/barrier, common epoch,
-            //  boundary clearance tables when observing
-            void offloadProbeInit();
-
-            //- Per-step probe line: move/occupancy/coll/post/step stamps
-            //  plus observe counters when enabled
-            void offloadProbeEmit();
 
             inline bool profileSummaryEnabled() const
             {

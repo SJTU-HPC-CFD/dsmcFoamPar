@@ -84,14 +84,6 @@ class dsmcLazyZeroLabelArray
 
 public:
 
-    //- memory_opt.md 22b.D: occupancyThreadCountsNoHugePage — madvise
-    //  (MADV_NOHUGEPAGE) every newly mapped array (default off)
-    static bool& noHugePage()
-    {
-        static bool v = false;
-        return v;
-    }
-
     dsmcLazyZeroLabelArray()
     :
         data_(nullptr),
@@ -149,11 +141,6 @@ public:
         // cloudarrays 3b: the guard page keeps neighbouring arrays in
         // separate VMAs so that smapsRssBytes() reports exactly one array
         (void)mprotect(static_cast<char*>(p) + len, ps, PROT_NONE);
-
-        if (noHugePage())
-        {
-            (void)madvise(p, len, MADV_NOHUGEPAGE);
-        }
 
         data_ = static_cast<label*>(p);
         size_ = n;
@@ -284,18 +271,6 @@ public:
 //  arbitrary trivially copyable element type whose all-zero bit pattern is
 //  the value zero: scalar (IEEE-754 +0.0 is 0x0000000000000000) and vector
 //  (three such scalars, 24 bytes, no padding; vector::zero == (0 0 0)).
-//- memory_opt.md 22.12: madvise(MADV_NOHUGEPAGE) for the lazy sample-cache
-//  arrays (default on: with THP=always one scattered write would otherwise
-//  fault a whole 2 MiB page).  controlDict dsmcVolFieldsLazySampleCacheNoHugePage.
-struct dsmcLazyZeroArrayConfig
-{
-    static bool& noHuge()
-    {
-        static bool v = true;
-        return v;
-    }
-};
-
 template<class Type>
 class dsmcLazyZeroArray
 {
@@ -378,10 +353,7 @@ public:
             static_cast<char*>(p) + len, ps, PROT_NONE
         );
 
-        if (dsmcLazyZeroArrayConfig::noHuge() || dsmcLazyZeroLabelArray::noHugePage())
-        {
-            (void)madvise(p, len, MADV_NOHUGEPAGE);
-        }
+        (void)madvise(p, len, MADV_NOHUGEPAGE);
 
         data_ = static_cast<Type*>(p);
         size_ = n;

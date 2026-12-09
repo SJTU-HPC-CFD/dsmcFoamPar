@@ -127,7 +127,7 @@ protected:
             }
         };
 
-        enum class OwnedMode { fallback, wallOnly, full };
+        enum class OwnedMode { fallback, full };
         OwnedMode ownedMode_ = OwnedMode::fallback;
         label ownedVersion_ = -1;
         Map<scalar> interfaceDsmcN_;
@@ -371,20 +371,6 @@ protected:
         //  layout, -1 = not read); consumed by readResumeOwned()
         scalarField resumeCellSteps_;
 
-        //- cellwindow diagnostic (controlDict dsmcVolFieldsWindowDiag,
-        //  default false): shadow bookkeeping that is independent of the
-        //  per-cell windows.  diagShadow_[g] = parcels sampled in cell g by
-        //  the rank owning it at the time (full mesh, never remapped,
-        //  summed over the ranks it is the whole-window history of the
-        //  cell); diagBase_[g] = the global value of diagShadow_[g] when the
-        //  cell arrived on this rank (so that dsmcNCum_ must equal
-        //  global(diagShadow_) - diagBase_ for every owned cell)
-        bool windowDiag_;
-        scalarField diagShadow_;
-        scalarField diagBase_;
-        scalarField diagBefore_;
-        DynamicList<scalar> diagStepSampled_;
-        scalar diagDropped_;
 
         //- avgfix: value of the time instance a per-rank resume file was read
         //  from (0 if none); compared across ranks in resumeCheck()
@@ -398,19 +384,10 @@ protected:
         //- avgfix: instance the last resume read took its file from
         word resumeUsedInstance_;
 
-        //- outfields (memory_opt.md 27.4): when true (default; controlDict
-        //  dsmcVolFieldsResidentOutputFields false) the full-mesh output
-        //  GeoFields exist only for an output step: they are built at the
-        //  start of the output-step calculateField() call, written by the
-        //  solver (processor decomposition / runTime.write()), and released
-        //  by releaseOutputFields().  false restores the old behaviour
-        //  (all built once in createField() and resident for the whole run).
+        //- Allocate output fields on write steps unless function objects need them resident.
         bool lazyOutputFields_;
 
-        //- outfields: Tov_ is kept resident for the whole run (it backs
-        //  overallT(), read by the binary collision model during the run)
-        //  when the collision model formulation needs it
-        //  (inverseZvFormulation 2008) or dsmcVolFieldsKeepTovResident is on
+        //- Keep Tov resident for function objects or the 2008 collision formulation.
         bool tovResident_;
 
         bool keepDeadCumArrays() const
@@ -471,13 +448,7 @@ protected:
         }
 
         //- cellwindow: one summary line (and, with
-        //  dsmcVolFieldsWindowHist / dsmcVolFieldsWindowDiag, the histogram
-        //  and the shadow check) at an output step; collective
         void windowReport(const char* phase);
-
-        //- cellwindow diagnostic: the global shadow history of the cells
-        //  (collective): G[g] = sum over the ranks of diagShadow_[g]
-        void windowDiagGlobalShadow(scalarField& G) const;
 
         //- Allocate the cumulative arrays at owned-cell size (or full size in
         //  legacy modes) and rebuild the global-to-owned mapping.  A version
@@ -667,9 +638,7 @@ public:
           if (!Ttra_.valid())
           {
               FatalErrorInFunction
-                  << "Ttra_ is not resident (dsmcVolFieldsResidentOutputFields"
-                  << " false builds the output fields only at output steps)."
-                  << " Set dsmcVolFieldsResidentOutputFields true."
+                  << "Ttra_ was requested outside its output-field lifetime."
                   << exit(FatalError);
           }
           return Ttra_()[cellI];
@@ -682,8 +651,6 @@ public:
               FatalErrorInFunction
                   << "Tov_ is not resident but overallT() was called"
                   << " (collision model reads the macroscopic temperature)."
-                  << " Set dsmcVolFieldsKeepTovResident true or"
-                  << " dsmcVolFieldsResidentOutputFields true."
                   << exit(FatalError);
           }
           return Tov_()[cellI];

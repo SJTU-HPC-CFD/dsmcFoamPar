@@ -116,7 +116,6 @@ private:
     label outputMoveAuditStep_ = -1;
     bool outputMoveSkipped_ = false;
     std::uint64_t outputMoveOrder_ = 0;
-    labelList rebalanceSteps_;
     label rebalanceCount_;
     label totalCellsChanged_;
     label totalParcelsMigrated_;
@@ -159,74 +158,6 @@ private:
 
     // Particle-count exponent for the DLB proxy: w = N^alpha
     scalar dlbAlpha_;
-    bool adaptiveAlpha_;
-    scalar adaptiveAlphaMin_;
-    scalar adaptiveAlphaMax_;
-    scalar adaptiveAlphaGain_;
-    scalar adaptiveAlphaMaxStep_;
-    scalar adaptiveAlphaWorsenTol_;
-    scalar adaptiveAlphaLastImbalance_;
-    scalar adaptiveAlphaLastStep_;
-
-    // ---- Cached per-rank candidate counts (updated during migration) ----
-    labelList allProcCandidates_;
-
-    // ---- dlb_offload.md P2-P5: per-step move offload (default off) ----
-    // One rank plays at most one role (donor, helper or idle) per step;
-    // results are inserted into the helper's cloud before the regular
-    // migration, which routes them to their post-move cell owners — no
-    // dedicated result protocol.  Roles: offloadPlanMode = off | dumpOnly
-    // | singlePairSync | fixedPairs | greedy.
-    bool offloadEnabled_;
-    word offloadPlanMode_;
-    label offloadMaxPairs_;
-    label offloadPairBytesCap_;
-    label offloadChunkParcels_;
-    scalar offloadMinGain_;
-    bool offloadSkipDLBSteps_;
-    label offloadStateDumpStep_;
-    bool offloadDumpDone_;
-    bool offloadControlsRead_;
-    label offloadPlanId_;
-    label offloadLastRebalanceCount_;
-    bool offloadPairsFileOpen_;
-    std::ofstream offloadPairsFile_;
-
-    // Owned buffers: one send stream (donor role) and one receive
-    // stream (helper role); reused across steps, sized to the plan cap
-    List<double> offloadSendBuf_;
-    List<double> offloadRecvBuf_;
-    List<double> offloadHdrBuf_;
-    List<dsmcParcel*> offloadDumpTaskPtrs_;
-    MPI_Request offloadHdrSendReq_;
-    List<MPI_Request> offloadChunkSendReqs_;
-    MPI_Request offloadHdrRecvReq_;
-    List<MPI_Request> offloadChunkRecvReqs_;
-    bool offloadSendsPending_;
-
-    //- Donor-side EMA of dispatch seconds per selected parcel, fed into
-    //  the planner so tasks are only priced when net-positive
-    double offloadDispatchRate_;
-
-    // Per-step pair view of THIS rank (0 or 1 donor-role + 0 or 1
-    // helper-role pair; roles are exclusive per the revised §4).
-    bool offloadIAmDonor_;
-    bool offloadIAmHelper_;
-    label offloadPairDonor_;
-    label offloadPairHelper_;
-    label offloadPlanNPairs_;
-    label offloadPlanReject_;
-    label offloadNSelected_;
-    label offloadNRecv_;
-    label offloadNExecViolation_;
-    label offloadNInserted_;
-    label offloadPlanBytes_;
-    label offloadNTotal_;      // header: actual parcels in this task
-    label offloadNChunks_;     // header: actual chunk count
-
-    scalar offloadTDispatch_, offloadTSendDone_, offloadTRecvHeader_;
-    scalar offloadTRecvDone_, offloadTExecDone_, offloadTInsertDone_;
-
     // ---- Async migration state ----
     bool asyncMigrationPending_;
     List<char> asyncSendBuf_;          // kept alive until Waitall
@@ -239,20 +170,11 @@ private:
     labelList asyncRecvSizes_;
     DynamicList<MPI_Request> asyncReqs_;
 
-    // ---- Phase 2: per-peer predicted receive buffers (no Alltoall) ----
-    labelList prevRecvSizes_;             // previous step's recv bytes per peer
-    labelList perPeerRecvCapacity_;       // allocated capacity per peer
-    List<List<char>> perPeerRecvBuf_;     // per-peer receive buffers
-    bool useNoAlltoall_;                  // controlDict flag
     bool useFlatTransfer_;                // flat POD buffer serialization
     // mem24 S3 option A: bounded-batch DLB migration (see
     // migrateParticlesBatched); 0 bytes = today's code path
     label dlbMigBatchBytes_;              // bytes per destination per round
-    label dlbMigBatchRecordsTest_;        // test only: records per destination per round
-    bool dlbMigVerify_;                   // run-time invariants of the batched protocol
     label transferChunkBytes_;            // maximum bytes per MPI transfer chunk
-    bool gatherCandidates_;               // gather per-rank collision candidates
-    bool overlapSizeExchange_;            // overlap Alltoall sizes with local prep
     // §36 A/B switches (default true = the §36 behaviour).  Both default
     // on; set false in controlDict to emulate the pre-§36 code path so the
     // same binary can measure each item against its own control.
@@ -301,25 +223,7 @@ private:
     List<scalar> cellCostP_;              // 事件帧 per-cell 粒子快照（诊断）
     List<label> cellCostQtouched_;        // 触及过的 cell（掩码去重后追加）
     List<bool> cellCostTouchedMask_;      // 本窗口触及掩码（防列表无界增长）
-    // ---- §44 Route A: trend-aware rank-k (worklog §44) ----
-    word trendMode_;                      // off | rankK（cellParticles 路线已回退，§44.14）
-    label trendWindowSteps_;              // 观测窗口步数
-    label trendHorizonSteps_;             // 外推步数 H
-    scalar trendTheta_;                   // rank 相对工作 EMA 系数
-    scalar trendGainGd_;                  // 趋势增益 Gd
-    scalar trendRelaxation_;              // k 更新阻尼 lambda
-    scalar trendMaxDeltaK_;               // 每窗口最大 k 改变量
-    scalar trendResetChangedRatio_;       // owner 变更超过该比例才重置趋势历史
-    bool rankKActive_;                    // 权重构造是否使用 per-rank k
-    scalar trendWorkSum_;                 // 本窗口有效工作（事件步除外）
-    label trendSamples_;                  // 本窗口有效样本数
-    label trendLastWindowStep_;           // 上次窗口端点步号
-    bool trendSkipSample_;                // 事件步标记：跳过本步样本
-    bool trendPrevBarEValid_;             // bar_e 历史有效（趋势项就绪条件之一）
-        // 重置后完成的窗口数
-    List<scalar> trendPrevBarE_;          // 上一窗口 bar_e
-    List<scalar> trendK_;                 // 当前 per-rank k（跨窗口持续）
-    bool workFeedbackK_;                  // §20 比例反馈（TrendMode=off 时生效）
+    bool workFeedbackK_;
     label cellWeightK_;                   // 基础 cell 权重 k（§17/§42）
 
     // (Phase B) construct myCells_ from cellOwner_
@@ -355,20 +259,8 @@ public:
     inline bool active() const { return active_; }
     inline label myRank() const { return myRank_; }
     inline label nProcs() const { return nProcs_; }
-    inline const labelList& allProcCandidates() const { return allProcCandidates_; }
 
     void initialize();
-
-    // comm_further_opt.md §2: flat-path async migration overlap
-    //- Whether the flat POD transfer path is active (production default)
-    inline bool asyncOverlapCapable() const { return useFlatTransfer_; }
-    //- Whether the async begin/gap-build/finish split is enabled
-    //  (controlDict "replicatedMeshAsyncMigration", default false).
-    //  Non-inline, state cached in a file-static: no data member added.
-    bool asyncOverlapEnabled() const;
-    //- Mark that the caller completed the gap-time occupancy build between
-    //  migrateBegin() and migrateFinish() (enables the incremental append)
-    void markAsyncOverlapGapBuild();
 
     // Phase A: static cellOwner decomposition
     void computeCellOwnerScotch();
@@ -396,18 +288,10 @@ public:
     void migrateBegin();
     // Phase A: async migration — finish (Waitall + deserialize + append)
     void migrateFinish();
-    // comm_further_opt.md §2: flat-path async overlap halves (private)
-    void flatMigrateBegin();
-    void flatMigrateFinish();
     // Phase A: particle count sync
     void updateParticleCounts();
 
     inline bool asyncMigrationPending() const { return asyncMigrationPending_; }
-    inline bool dlbMigVerify() const { return dlbMigVerify_; }
-
-    // Phase B: manual cellOwner reassignment (block/reverse-block)
-    void reassignCellOwner();
-
     // memory_opt.md 27.3: owner-only collision state (sigmaTcRMax_ and
     // collisionSelectionRemainder_ of dsmcCloud) of the cells that changed
     // owner is sent from the old owner to the new owner.  oldOwnedCells is
@@ -415,23 +299,14 @@ public:
     // Collective over MPI_COMM_WORLD; call it on every rank, right after
     // an owner-map change that left myCells_ rebuilt.  Controls (controlDict):
     //   replicatedMeshCollisionStateMigrate  (default true)  fix on/off
-    //   replicatedMeshCollisionStateAllreduce (default false) debug: full-mesh
-    //                                          MAX allreduce instead of the exchange
-    //   replicatedMeshCollisionStateDiag     (default false) statistics + per-step
-    //                                          global collision counts
     void migrateCollisionState
     (
         const labelList& oldOwnedCells,
         const char* context
     );
 
-    // memory_opt.md 27.3: per-step global collision / candidate counts
-    // (only when replicatedMeshCollisionStateDiag is on; collective then)
-    void collisionStateStepDiag();
-
     // Phase C: automatic DLB — called once per step; checks trigger & executes
     void autoRebalance();
-    void trendRankKUpdate(const label currentStep);   // §44 Route A
     void accumulateCellCostCandidates(const labelList& cells, const labelList& counts);   // §45 P0; cloudarrays 3c: parallel (cell, count) lists
     void dumpCellCostWindow
     (
@@ -451,69 +326,6 @@ public:
     inline label stepCounter() const { return stepCounter_; }
     inline void advanceStepCounter() { ++stepCounter_; }
 
-    // dlb_offload.md P0: per-step migration stamps for the cloud probe
-    // file — seconds relative to the cloud probe epoch (cloud epoch is
-    // shared so cloud- and migration-side stamps join), set in
-    // migrateParticlesByCellOwner when the probe is enabled.  Written by
-    // the cloud into its per-rank CSV; public data to keep the probe out
-    // of the mesh's hot-path call graph.
-
-    double offPrep1_;
-    double offSx1_;
-    double offMig1_;
-    label offSent_;
-    label offRecv_;
-    double offSentB_;
-    double offRecvB_;
-
-    // ---- dlb_offload.md P2-P5 methods ----
-
-    //- Predicted own work of this rank for planning (last step wall
-    //  minus collective wait), seconds
-    inline scalar offloadPredictWork() const
-    {
-        return max(lastStepWallTime_ - lastStepWait_, scalar(0));
-    }
-
-    //- Read offload* controlDict keys (lazily on first access; the
-    //  cloud-side hooks gate on this, so it must self-initialise)
-    inline bool offloadEnabled()
-    {
-        if (!offloadControlsRead_)
-        {
-            offloadReadControls();
-        }
-        return offloadEnabled_;
-    }
-
-    void offloadReadControls();
-
-    //- Planning + front dispatch (donor packs/sends/deletes; helper
-    //  posts receives; singlePairSync completes transfer here)
-    void offloadDispatch();
-
-    //- Helper side: wait for task data, execute the task move with the
-    //  OMP team, insert results into the cloud before the regular
-    //  migration; donor/reference side dumps as configured
-    void offloadExecuteAndInsert();
-
-    //- Per-rank order-independent particle-multiset checksum at the
-    //  dump step (P2 off/on comparison), written to a per-rank file
-    void offloadDumpChecksum();
-
-    //- Seconds relative to the cloud probe epoch (shared clock)
-    double offloadRelNow() const;
-
-    //- One per-rank per-step line of the §6 offload CSV
-    void offloadPairsCsvLine
-    (
-        const label step,
-        const char* role,
-        const double tDispatch,
-        const double tSendDone
-    );
-
-    inline const labelList& rebalanceSteps() const { return rebalanceSteps_; }
     inline label rebalanceCount() const { return rebalanceCount_; }
     inline void addEvolveTime(scalar dt) { evolveStepTime_ += dt; ++evolveTimeSteps_; }
     inline bool autoDLBEnabled() const { return autoDLBEnabled_; }
@@ -589,20 +401,6 @@ public:
         lastWaitWall_ = migrationWaitWallTime_;
         lastUpcWall_ = updateParticleCountsWallTime_;
         if (stepTrace_ || eventType_) finishDLBStep(t - lastStepWait_);
-        // §44 Route A: 趋势窗口采样（事件步——本步内执行过重分区——整步剔除，
-        // 样本数一并扣除，§44.2）。wall/wait 配对与 §17.5 相同（一步滞后）。
-        if (trendMode_ == "rankK")
-        {
-            if (trendSkipSample_)
-            {
-                trendSkipSample_ = false;
-            }
-            else
-            {
-                trendWorkSum_ += max(t - lastStepWait_, scalar(0));
-                ++trendSamples_;
-            }
-        }
     }
     inline void addOutputGatherCommTime(const scalar dt)
     {

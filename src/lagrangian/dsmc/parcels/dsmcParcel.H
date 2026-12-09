@@ -1220,88 +1220,6 @@ public:
 
         dsmcFastRng moveRng;
         bool fastRng;
-        bool moveDetailProfile;
-        label moveParcels;
-        label moveTrackCalls;
-        label moveSameTetNoFaceHits;
-        label moveInternalTetNoFaceHits;
-        label moveFaceHits;
-        label moveProcessorHits;
-        label moveCyclicHits;
-        label movePatchHits;
-        label moveStuckHits;
-        scalar moveTrackWallTime;
-        scalar moveTrackerWallTime;
-        scalar moveBoundaryWallTime;
-
-        // Worklog dlb_further_opt.md §11.6: per-track accounting split by
-        // whether the parcel's cell touches a boundary face (nearWall) or
-        // is interior.  Isolates the "near-wall trackToFace calls are more
-        // expensive" mechanism from the crossing-rate mechanism.  The
-        // nearWall flag table lives in dsmcCloud.C (file-static, lazily
-        // built) and is passed as a pointer; null disables the split.
-        const boolList* nearWallCells;
-        label moveWallCellTrackCalls;
-        label moveInteriorTrackCalls;
-        scalar moveWallCellTrackWallTime;
-        scalar moveInteriorTrackWallTime;
-
-        // dlb_offload.md P0/P1 observe-only probe.  Per-thread counters
-        // attributing each particle's whole move work (trackToFace calls,
-        // boundary events) to its starting-cell distance bucket, plus an
-        // exact per-particle safety screen against boundary reachability.
-        // All zero-cost when offloadProbeOn is false.  Buckets are linear
-        // in the per-cell conservative clearance (dist - circumradius);
-        // the safe decision itself is exact per particle:
-        // safeDist > 2*|U|*dt (squared comparison, no sqrt).
-        static const label offloadNBuckets;
-        bool offloadProbeOn;
-        label offloadCurBucket;
-        bool offloadCurSafe;
-        label offHistP[12];
-        label offHistT[12];
-        label offHistB[12];
-        label offSafeP;
-        label offSafeT;
-        label offSafeB;
-        scalar offMaxMagSqrU;
-
-        //- Zero probe counters and arm/disarm per-thread collection
-        void offloadProbeInit(bool observeOn);
-
-        //- Attribute the particle being moved: distance bucket of its
-        //  starting cell, exact per-particle safe screen, speed max
-        void offloadBeginParticle(label celli, scalar magSqrU, scalar dtCell);
-
-        //- One trackToFace call charged to the starting bucket
-        inline void offloadTrackEvent()
-        {
-            if (offloadProbeOn)
-            {
-                ++offHistT[offloadCurBucket];
-                if (offloadCurSafe)
-                {
-                    ++offSafeT;
-                }
-            }
-        }
-
-        //- One boundary-model event charged to the starting bucket
-        inline void offloadBoundaryEvent()
-        {
-            if (offloadProbeOn)
-            {
-                ++offHistB[offloadCurBucket];
-                if (offloadCurSafe)
-                {
-                    ++offSafeB;
-                }
-            }
-        }
-
-        //- Merge a thread-local trackingData into the master one
-        void offloadProbeAccumulate(const trackingData& other);
-
         // Constructors
 
             //- Construct from components
@@ -1309,35 +1227,7 @@ public:
             :
                 particle::TrackingData<dsmcCloud>(cloud),
                 moveRng(1),
-                fastRng(false),
-                moveDetailProfile(false),
-                moveParcels(0),
-                moveTrackCalls(0),
-                moveSameTetNoFaceHits(0),
-                moveInternalTetNoFaceHits(0),
-                moveFaceHits(0),
-                moveProcessorHits(0),
-                moveCyclicHits(0),
-                movePatchHits(0),
-                moveStuckHits(0),
-                moveTrackWallTime(0.0),
-                moveTrackerWallTime(0.0),
-                moveBoundaryWallTime(0.0),
-                nearWallCells(nullptr),
-                moveWallCellTrackCalls(0),
-                moveInteriorTrackCalls(0),
-                moveWallCellTrackWallTime(0.0),
-                moveInteriorTrackWallTime(0.0),
-                offloadProbeOn(false),
-                offloadCurBucket(-1),
-                offloadCurSafe(false),
-                offHistP(),
-                offHistT(),
-                offHistB(),
-                offSafeP(0),
-                offSafeT(0),
-                offSafeB(0),
-                offMaxMagSqrU(0.0)
+                fastRng(false)
             {}
 
     };
@@ -1790,41 +1680,6 @@ public:
             (
                 const polyMesh& mesh,
                 const TransferData& td
-            );
-
-            // H6: field-by-field verification of the flat transfer record.
-            // When enabled, the first `limit` packTransfer() calls on this
-            // rank immediately unpack the record and compare every carried
-            // field; a mismatch is a fatal error naming the first field
-            // that differs.  This is a verification switch (default off):
-            // it costs one parcel construction per checked record.
-            static void verifyTransferRoundTrip
-            (
-                const bool enabled,
-                const label limit
-            );
-
-            //- Per-rank counters for the H6 round-trip verification.
-            static void transferRoundTripStats
-            (
-                label& nVerified,
-                label& nMismatch
-            );
-
-            //- Compare every field a transfer is required to preserve
-            //  (topology, velocity, weights, internal energy, species,
-            //  vibrational state, stuck/tracked state).  Returns the number
-            //  of differences and fills the first mismatching field name
-            //  and values.  Quantities that TransferData does not carry
-            //  (origProc_/origId_) are excluded — they are re-assigned when
-            //  the parcel is inserted (see the state contract).
-            static label compareTransferFields
-            (
-                const dsmcParcel& a,
-                const dsmcParcel& b,
-                const char*& firstName,
-                scalar& firstA,
-                scalar& firstB
             );
 
             // §36.3/§36.4: real allocation counters for the unpack/rebuild

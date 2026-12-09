@@ -53,7 +53,6 @@ dsmcFaceTracker::dsmcFaceTracker
 :
     mesh_(refCast<const fvMesh>(mesh)),
     cloud_(cloud),
-    alwaysAllocate_(false),
     allocated_(false)
 {}
 
@@ -70,23 +69,8 @@ dsmcFaceTracker::dsmcFaceTracker
     cloud_(cloud),
     parcelIdFlux_(cloud_.typeIdList().size()),
     massIdFlux_(cloud_.typeIdList().size()),
-    alwaysAllocate_
-    (
-        mesh.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcFaceTrackerAlwaysAllocate",
-            false
-        )
-    ),
     allocated_(false)
 {
-    // memory_opt.md 22b.B: with the default (false) nothing is allocated
-    // here; dsmcCloud::refreshTrackerUsage() allocates the arrays as soon
-    // as a dsmcFluxSurface field is configured.
-    if (alwaysAllocate_)
-    {
-        allocateFields();
-    }
 }
 
 
@@ -104,11 +88,6 @@ void dsmcFaceTracker::allocateFields()
 
 void dsmcFaceTracker::setActive(const bool active)
 {
-    if (alwaysAllocate_)
-    {
-        return;
-    }
-
     if (active && !allocated_)
     {
         allocateFields();

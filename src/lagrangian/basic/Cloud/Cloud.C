@@ -197,66 +197,6 @@ inline bool fastRngEnabled(const TrackCloudType&, long)
     return false;
 }
 
-// dlb_offload.md P0/P1 observe-only probe: SFINAE so generic clouds
-// without the probe members compile unchanged.
-template<class TrackCloudType>
-inline auto offloadProbeActive(const TrackCloudType& cloud, int)
--> decltype(cloud.offloadProbeEnabled(), bool())
-{
-    return cloud.offloadProbeEnabled();
-}
-
-template<class TrackCloudType>
-inline bool offloadProbeActive(const TrackCloudType&, long)
-{
-    return false;
-}
-
-template<class TrackCloudType>
-inline auto offloadObserveActive(const TrackCloudType& cloud, int)
--> decltype(cloud.offloadObserveEnabled(), bool())
-{
-    return cloud.offloadObserveEnabled();
-}
-
-template<class TrackCloudType>
-inline bool offloadObserveActive(const TrackCloudType&, long)
-{
-    return false;
-}
-
-template<class TrackData>
-inline auto initOffloadProbe
-(
-    TrackData& td,
-    const bool observeOn,
-    int
-)
--> decltype(td.offloadProbeInit(observeOn), void())
-{
-    td.offloadProbeInit(observeOn);
-}
-
-template<class TrackData>
-inline void initOffloadProbe(TrackData&, const bool, long)
-{}
-
-template<class TrackData>
-inline auto accumulateOffloadProbe
-(
-    TrackData& td,
-    const TrackData& localTd,
-    int
-)
--> decltype(td.offloadProbeAccumulate(localTd), void())
-{
-    td.offloadProbeAccumulate(localTd);
-}
-
-template<class TrackData>
-inline void accumulateOffloadProbe(TrackData&, const TrackData&, long)
-{}
-
 template<class TrackData>
 inline auto setFastRng(TrackData& td, const bool enabled, int)
 -> decltype(td.fastRng = enabled, void())
@@ -304,81 +244,6 @@ inline bool replicatedMeshActive(const TrackCloudType&, long)
 {
     return false;
 }
-
-template<class TrackData>
-inline auto copyMoveDetailProfile(TrackData& dst, const TrackData& src, int)
--> decltype
-(
-    dst.moveDetailProfile = src.moveDetailProfile,
-    dst.nearWallCells = src.nearWallCells,
-    void()
-)
-{
-    dst.moveDetailProfile = src.moveDetailProfile;
-    dst.nearWallCells = src.nearWallCells;
-}
-
-template<class TrackData>
-inline void copyMoveDetailProfile(TrackData&, const TrackData&, long)
-{}
-
-template<class TrackData>
-inline auto moveDetailEnabled(const TrackData& td, int)
--> decltype(td.moveDetailProfile, bool())
-{
-    return td.moveDetailProfile;
-}
-
-template<class TrackData>
-inline bool moveDetailEnabled(const TrackData&, long)
-{
-    return false;
-}
-
-template<class TrackData>
-inline auto accumulateMoveDetailProfile(TrackData& dst, const TrackData& src, int)
--> decltype
-(
-    dst.moveParcels += src.moveParcels,
-    dst.moveTrackCalls += src.moveTrackCalls,
-    dst.moveSameTetNoFaceHits += src.moveSameTetNoFaceHits,
-    dst.moveInternalTetNoFaceHits += src.moveInternalTetNoFaceHits,
-    dst.moveFaceHits += src.moveFaceHits,
-    dst.moveProcessorHits += src.moveProcessorHits,
-    dst.moveCyclicHits += src.moveCyclicHits,
-    dst.movePatchHits += src.movePatchHits,
-    dst.moveStuckHits += src.moveStuckHits,
-    dst.moveTrackWallTime += src.moveTrackWallTime,
-    dst.moveTrackerWallTime += src.moveTrackerWallTime,
-    dst.moveBoundaryWallTime += src.moveBoundaryWallTime,
-    dst.moveWallCellTrackCalls += src.moveWallCellTrackCalls,
-    dst.moveInteriorTrackCalls += src.moveInteriorTrackCalls,
-    dst.moveWallCellTrackWallTime += src.moveWallCellTrackWallTime,
-    dst.moveInteriorTrackWallTime += src.moveInteriorTrackWallTime,
-    void()
-)
-{
-    dst.moveParcels += src.moveParcels;
-    dst.moveTrackCalls += src.moveTrackCalls;
-    dst.moveSameTetNoFaceHits += src.moveSameTetNoFaceHits;
-    dst.moveInternalTetNoFaceHits += src.moveInternalTetNoFaceHits;
-    dst.moveFaceHits += src.moveFaceHits;
-    dst.moveProcessorHits += src.moveProcessorHits;
-    dst.moveCyclicHits += src.moveCyclicHits;
-    dst.movePatchHits += src.movePatchHits;
-    dst.moveStuckHits += src.moveStuckHits;
-    dst.moveTrackWallTime += src.moveTrackWallTime;
-    dst.moveTrackerWallTime += src.moveTrackerWallTime;
-    dst.moveBoundaryWallTime += src.moveBoundaryWallTime;
-    dst.moveWallCellTrackCalls += src.moveWallCellTrackCalls;
-    dst.moveInteriorTrackCalls += src.moveInteriorTrackCalls;
-    dst.moveWallCellTrackWallTime += src.moveWallCellTrackWallTime;
-    dst.moveInteriorTrackWallTime += src.moveInteriorTrackWallTime;
-}
-
-template<class TrackData>
-inline void accumulateMoveDetailProfile(TrackData&, const TrackData&, long)
-{}
 
 template<class TrackCloudType>
 inline auto clearGenericMoveCache(TrackCloudType& cloud, int)
@@ -905,8 +770,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             max(label(1), cloudOpenMP::moveChunk(td.cloud(), 0));
         const bool moveOrderedReuse =
             cloudOpenMP::moveOrderedReuseEnabled(td.cloud(), 0);
-        const bool collectMoveDetail =
-            cloudOpenMP::moveDetailEnabled(td, 0);
 
         if (useProcessorPatchTransfer)
         {
@@ -973,11 +836,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 const bool inlineReset = resetPending;
                 const bool fastRng =
                     cloudOpenMP::fastRngEnabled(td.cloud(), 0);
-                const bool offloadProbeOn =
-                    cloudOpenMP::offloadProbeActive(td.cloud(), 0);
-                const bool offloadObserveOn =
-                    offloadProbeOn
-                 && cloudOpenMP::offloadObserveActive(td.cloud(), 0);
                 resetPending = false;
 
                 omp_sched_t sched = omp_sched_static;
@@ -994,8 +852,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 #pragma omp parallel num_threads(moveThreads)
                 {
                     TrackData localTd(td.cloud());
-                    cloudOpenMP::copyMoveDetailProfile(localTd, td, 0);
-                    cloudOpenMP::initOffloadProbe(localTd, offloadObserveOn, 0);
                     cloudOpenMP::setFastRng(localTd, fastRng, 0);
                     cloudOpenMP::setMoveSeed
                     (
@@ -1020,31 +876,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                             localTd.switchProcessor ? 1 : 0;
                     }
 
-                    if (offloadObserveOn)
-                    {
-                        #pragma omp critical(dsmcOffloadProbe)
-                        {
-                            cloudOpenMP::accumulateOffloadProbe
-                            (
-                                td,
-                                localTd,
-                                0
-                            );
-                        }
-                    }
-
-                    if (collectMoveDetail)
-                    {
-                        #pragma omp critical(dsmcMoveDetailProfile)
-                        {
-                            cloudOpenMP::accumulateMoveDetailProfile
-                            (
-                                td,
-                                localTd,
-                                0
-                            );
-                        }
-                    }
                 }
 
                 labelList survivorCounts(moveThreads, 0);
@@ -1384,11 +1215,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         );
         const bool inlineReset = true;
         const bool fastRng = cloudOpenMP::fastRngEnabled(td.cloud(), 0);
-        const bool offloadProbeOn =
-            cloudOpenMP::offloadProbeActive(td.cloud(), 0);
-        const bool offloadObserveOn =
-            offloadProbeOn
-         && cloudOpenMP::offloadObserveActive(td.cloud(), 0);
         label deletedParticleCount = 0;
 
         omp_sched_t sched = omp_sched_static;
@@ -1410,8 +1236,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         #pragma omp parallel num_threads(moveThreads) reduction(+:deletedParticleCount,wrongDispatch)
         {
             TrackData localTd(td.cloud());
-            cloudOpenMP::copyMoveDetailProfile(localTd, td, 0);
-            cloudOpenMP::initOffloadProbe(localTd, offloadObserveOn, 0);
             cloudOpenMP::setFastRng(localTd, fastRng, 0);
             cloudOpenMP::setMoveSeed(localTd, omp_get_thread_num(), 0);
 
@@ -1446,26 +1270,6 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
             if (audit.rank >= 0) dispatched[tid] = visits;
 
-            if (offloadObserveOn)
-            {
-                #pragma omp critical(dsmcOffloadProbe)
-                {
-                    cloudOpenMP::accumulateOffloadProbe(td, localTd, 0);
-                }
-            }
-
-            if (collectMoveDetail)
-            {
-                #pragma omp critical(dsmcMoveDetailProfile)
-                {
-                    cloudOpenMP::accumulateMoveDetailProfile
-                    (
-                        td,
-                        localTd,
-                        0
-                    );
-                }
-            }
         }
 
         if (audit.rank >= 0)

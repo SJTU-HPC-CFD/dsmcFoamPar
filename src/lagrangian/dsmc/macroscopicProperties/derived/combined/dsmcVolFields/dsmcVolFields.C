@@ -1092,16 +1092,11 @@ namespace
         bool lazy;
         bool fullZeroNow;
         label lastOwnerVersion;
-        bool validate;
-        long long validateBuilds;
-        long long validateViolations;
 
         // memory_opt.md 27.5: number of live dsmcVolFields instances (the
         // cache is shared between instances; with exactly one the instance
-        // samples directly into its own accumulators) and the switch that
-        // forces the cache path (dsmcVolFieldsForceSharedSampleCache)
+        // samples directly into its own accumulators).
         label nInstances;
-        bool forceShared;
 
         dsmcVolSharedSampleCache()
         :
@@ -1121,11 +1116,7 @@ namespace
             lazy(false),
             fullZeroNow(false),
             lastOwnerVersion(-1),
-            validate(false),
-            validateBuilds(0),
-            validateViolations(0),
-            nInstances(0),
-            forceShared(false)
+            nInstances(0)
         {}
 
         bool validFor
@@ -1432,55 +1423,6 @@ namespace
         {
             ZeroVisitor z;
             visitArrays(z);
-        }
-
-        //- mem22c E validation switch: outside the cells written by this
-        //  build every array must be zero (reads every page)
-        void validateNow()
-        {
-            std::vector<unsigned char> mask(std::size_t(nCells), 0);
-            forAll(currentActiveCells, i)
-            {
-                mask[std::size_t(currentActiveCells[i])] = 1;
-            }
-            ScanVisitor sv(mask);
-            visitArrays(sv);
-            ++validateBuilds;
-            validateViolations += sv.bad;
-            int rank = 0;
-            int mpiUp = 0;
-            MPI_Initialized(&mpiUp);
-            if (mpiUp)
-            {
-                MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-            }
-            if (sv.bad > 0)
-            {
-                std::fprintf
-                (
-                    stderr,
-                    "dsmcVolFieldsLazySampleCacheValidate: VIOLATION rank %d"
-                    " build %lld: %lld non-zero entries outside the written"
-                    " cells (%lld arrays scanned)\n",
-                    rank, validateBuilds, sv.bad, sv.nArrays
-                );
-                std::fflush(stderr);
-            }
-            if (validateBuilds <= 3 || validateBuilds % 20 == 0 || sv.bad > 0)
-            {
-                // stderr: per-rank Info does not reach the job stdout in
-                // replicated-mesh mode
-                std::fprintf
-                (
-                    stderr,
-                    "dsmcVolFieldsLazySampleCacheValidate: rank %d build %lld"
-                    " arrays %lld violations(this build) %lld"
-                    " violations(total) %lld lazy %s\n",
-                    rank, validateBuilds, sv.nArrays, sv.bad,
-                    validateViolations, lazy ? "on" : "off"
-                );
-                std::fflush(stderr);
-            }
         }
 
         void resetFields()
@@ -2882,493 +2824,8 @@ namespace
                     wallSeconds(parcelAccumStart, wallClockNow());
             }
 
-            // ---- dlb_offload.md §10.16 D1/D2: layered-timing,
-            // block-paired extract vs replicate-accumulate probe.
-            // Sits at the build's own enumeration point (the only
-            // guaranteed-fresh occupancy view; probes v2-v5 that read
-            // the views from later hooks crashed on stale pointers).
-            // Timing layers (§10.16.3): buffer_prepare (once, outside
-            // all block timing) / pack_kernel (omp for only) /
-            // checksum (separate) / pack_dispatch (deployable block
-            // region incl. barrier+merge, excl. checksum) /
-            // accumulate (replicated same-arithmetic kernel per block,
-            // scratch accumulators zeroed outside timing).  Order
-            // interleaving: even blocks A→E, odd blocks E→A (§10.16.4).
-            {
-                static bool probeCfg = false;
-                static bool probeOn = false;
-                static labelList probeSteps;
-                static label probeBlocks = 8;
-                static List<DynamicList<ExtractRecB>> exBufs;
-                static scalar bufferPrepareWall = 0.0;
-                if (!probeCfg)
-                {
-                    probeCfg = true;
-                    const dictionary& cd = cloud.time().controlDict();
-                    probeOn = cd.lookupOrDefault<bool>
-                    (
-                        "sampleOffloadProbe",
-                        false
-                    );
-                    probeSteps = labelList
-                    (
-                        cd.lookupOrDefault<labelList>
-                        (
-                            "sampleOffloadProbeSteps",
-                            labelList()
-                        )
-                    );
-                    probeBlocks =
-                        max(1, cd.lookupOrDefault<label>
-                        (
-                            "sampleOffloadProbeBlocks",
-                            8
-                        ));
-                }
-
-                bool fire = false;
-                // memory_opt.md 27.5: the probe cross-checks the shared
-                // cache arrays, which the direct path does not have
-                if (probeOn && !direct)
-                {
-                    forAll(probeSteps, si)
-                    {
-                        if (probeSteps[si] == cloud.time().timeIndex())
-                        {
-                            fire = true;
-                            break;
-                        }
-                    }
-                }
-                if (probeOn && !fire)
-                {
-                    // 配置了步骤但本步不在列表：无操作（探针关闭时
-                    // 不因 probeSteps 残留执行）
-                }
-                if (fire)
-                {
-                    const label nT =
-                        max(omp_get_max_threads(), label(1));
-                    const size_t capPerThread =
-                        size_t(scalar(cloud.size())/nT*1.3) + 4096;
-
-                    // buffer_prepare：容量 + 首触页，块计时之外一次完成
-                    const auto prep0 = wallClockNow();
-                    while (exBufs.size() < nT)
-                    {
-                        exBufs.append(DynamicList<ExtractRecB>());
-                    }
-                    for (label t = 0; t < exBufs.size(); ++t)
-                    {
-                        if (exBufs[t].capacity() < capPerThread)
-                        {
-                            exBufs[t].setCapacity(capPerThread);
-                        }
-                        // first-touch：写满一遍避免计时区内缺页
-                        ExtractRecB z;
-                        z.typeId = 0; z.cell = 0;
-                        z.U[0] = z.U[1] = z.U[2] = 0;
-                        z.ERot = 0; z.nVib = 0;
-                        
-                        for (label i = 0; i < capPerThread; ++i)
-                        {
-                            exBufs[t][i] = z;
-                        }
-                        exBufs[t].clear();
-                    }
-                    bufferPrepareWall +=
-                        wallSeconds(prep0, wallClockNow());
-
-                    const label nActive =
-                        activeCellsPtr ? activeCellsPtr->size() : nCells;
-                    label totParcels = 0;
-                    uint64_t xsum = 0;
-                    List<scalar> blockPackKernel(probeBlocks, 0.0);
-                    List<scalar> blockPackDispatch(probeBlocks, 0.0);
-                    List<scalar> blockChecksum(probeBlocks, 0.0);
-                    List<scalar> blockAccumScratch(probeBlocks, 0.0);
-                    List<label> blockParcels(probeBlocks, 0);
-                    List<label> blockOrder(probeBlocks, -1);
-                    // per-block per-type replicate counts（交叉验证）
-                    List<List<label>> blockRepCount(probeBlocks);
-                    List<label> blockEpoch(probeBlocks, -1);
-                    List<label> blockCellHash(probeBlocks, 0);
-
-                    const int jobId =
-                        int(std::atoll(std::getenv("SLURM_JOB_ID")
-                        ? std::getenv("SLURM_JOB_ID") : "0"));
-
-                    for
-                    (
-                        label b = 0;
-                        b < probeBlocks;
-                        ++b
-                    )
-                    {
-                        const label bBegin = nActive*b/probeBlocks;
-                        const label bEnd = nActive*(b + 1)/probeBlocks;
-                        // 顺序交错：偶块 A→E，奇块 E→A（§10.16.4）
-                        const bool accumFirst = ((b % 2) == 0);
-                        blockOrder[b] = accumFirst ? 0 : 1;
-                        #ifdef _OPENMP
-                        #pragma omp parallel
-                        #endif
-                        {
-                            #ifdef _OPENMP
-                            const label myTid = omp_get_thread_num();
-                            #else
-                            const label myTid = 0;
-                            #endif
-                            label pAcc = 0;
-                            uint64_t xLoc = 0;
-                            scalar lN = 0.0, lM = 0.0, lKE = 0.0, lZr = 0.0;
-                            vector lMom = vector::zero;
-                            List<label> lEvib(nTypes ? max(typeNVibModes) : 0, 0);
-                            List<label> repCount(nTypes, 0);
-                            DynamicList<ExtractRecB>* bufPtr = nullptr;
-                            #ifdef _OPENMP
-                            #pragma omp critical(sampleExBufPtr)
-                            #endif
-                            {
-                                bufPtr = &exBufs[myTid];
-                                bufPtr->clear();
-                            }
-
-                            auto runAccumulate = [&]()
-                            {
-                                const auto a0 = wallClockNow();
-                                #ifdef _OPENMP
-                                #pragma omp for schedule(static)
-                                #endif
-                                for
-                                (
-                                    label activeI = bBegin;
-                                    activeI < bEnd;
-                                    ++activeI
-                                )
-                                {
-                                    const label celli =
-                                        activeCellsPtr
-                                      ? (*activeCellsPtr)[activeI]
-                                      : activeI;
-                                    const label pBegin =
-                                        (*occupancyCellOffsetsPtr)[celli];
-                                    const label pEnd =
-                                        (*occupancyCellOffsetsPtr)[celli + 1];
-                                    for (label pi = pBegin; pi < pEnd; ++pi)
-                                    {
-                                        const dsmcParcel& p =
-                                            *(*occupancyOrderedParcelsPtr)[pi];
-                                        if (!p.isFree())
-                                        {
-                                            continue;
-                                        }
-                                        const label typeId = p.typeId();
-                                        if
-                                        (
-                                            typeId >= 0
-                                         && typeId < int(repCount.size())
-                                        )
-                                        {
-                                            ++repCount[typeId];
-                                        }
-                                        const scalar mp =
-                                            typeMass[typeId];
-                                        const vector& Up = p.U();
-                                        lN += 1.0;
-                                        lM += mp;
-                                        lKE += mp*(Up & Up);
-                                        lMom += mp*Up;
-                                        lZr += typeZetaRot[typeId];
-                                        if
-                                        (
-                                            typeNVibModes[typeId] > 0
-                                         && needVibrational
-                                        )
-                                        {
-                                            const auto vl =
-                                                p.vibLevel();
-                                            const scalarField& vq =
-                                                typeVibEnergyQuantum[typeId];
-                                            forAll(vq, mod)
-                                            {
-                                                if (mod < vl.size())
-                                                {
-                                                    lEvib[mod] +=
-                                                        label
-                                                        (
-                                                            vl[mod]*vq[mod]
-                                                        );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                return wallSeconds(a0, wallClockNow());
-                            };
-                            const auto eBlock0 = wallClockNow();
-                            auto runExtract = [&]()
-                            {
-                                const auto e0 = wallClockNow();
-                                #ifdef _OPENMP
-                                #pragma omp for schedule(static)
-                                #endif
-                                for
-                                (
-                                    label activeI = bBegin;
-                                    activeI < bEnd;
-                                    ++activeI
-                                )
-                                {
-                                    const label celli =
-                                        activeCellsPtr
-                                      ? (*activeCellsPtr)[activeI]
-                                      : activeI;
-                                    const label pBegin =
-                                        (*occupancyCellOffsetsPtr)[celli];
-                                    const label pEnd =
-                                        (*occupancyCellOffsetsPtr)[celli + 1];
-                                    for (label pi = pBegin; pi < pEnd; ++pi)
-                                    {
-                                        const dsmcParcel& p =
-                                            *(*occupancyOrderedParcelsPtr)[pi];
-                                        if (!p.isFree())
-                                        {
-                                            continue;
-                                        }
-                                        ExtractRecB rec;
-                                        rec.typeId = p.typeId();
-                                        rec.cell = celli;
-                                        rec.U[0] = p.U().x();
-                                        rec.U[1] = p.U().y();
-                                        rec.U[2] = p.U().z();
-                                        rec.ERot = p.ERot();
-                                        rec.nVib = p.vibLevel().size();
-                                        rec.vib = p.decodedVibLevels();
-                                        if
-                                        (
-                                            bufPtr->size() <= label(pAcc)
-                                        )
-                                        {
-                                            bufPtr->append(rec);
-                                        }
-                                        else
-                                        {
-                                            (*bufPtr)[pAcc] = rec;
-                                        }
-                                        ++pAcc;
-                                    }
-                                }
-                                // omp for 隐式屏障：全员打包完成
-                                return wallSeconds(e0, wallClockNow());
-                            };
-
-                            scalar ak = 0.0;
-                            scalar ek = 0.0;
-                            scalar ck = 0.0;
-                            if (accumFirst)
-                            {
-                                ak = runAccumulate();
-                                const auto e0 = wallClockNow();
-                                ek = runExtract();
-                                // checksum：有效长度 60B（不含 pad）
-                                const auto c0 = wallClockNow();
-                                // H9: shared, padding-free, empty-safe
-                                // checksum (see dsmcExtractChecksum).
-                                xLoc ^= dsmcExtractChecksum(*bufPtr);
-                                ck = wallSeconds(c0, wallClockNow());
-                                (void)e0;
-                            }
-                            else
-                            {
-                                const auto e0 = wallClockNow();
-                                ek = runExtract();
-                                const auto c0 = wallClockNow();
-                                // H9: shared, padding-free, empty-safe
-                                // checksum (see dsmcExtractChecksum).
-                                xLoc ^= dsmcExtractChecksum(*bufPtr);
-                                ck = wallSeconds(c0, wallClockNow());
-                                ak = runAccumulate();
-                            }
-
-                            // 块签名（计时外）：cell 清单 hash + epoch
-                            uint64_t cellHash = 1469598103934665603ULL;
-                            for
-                            (
-                                label activeI = bBegin;
-                                activeI < bEnd;
-                                ++activeI
-                            )
-                            {
-                                const label celli =
-                                    activeCellsPtr
-                                  ? (*activeCellsPtr)[activeI]
-                                  : activeI;
-                                cellHash ^=
-                                    (uint64_t(label(celli)) & 0xffffffffULL)
-                                  * 1099511628211ULL;
-                                cellHash ^= (cellHash >> 17);
-                            }
-
-                            label totB = 0;
-                            // 交叉验证（计时外）：复制累加 vs 实际缓存
-                            label cacheMismatch = 0;
-                            for
-                            (
-                                label activeI = bBegin;
-                                activeI < bEnd;
-                                ++activeI
-                            )
-                            {
-                                const label celli =
-                                    activeCellsPtr
-                                  ? (*activeCellsPtr)[activeI]
-                                  : activeI;
-                                const label pBegin =
-                                    (*occupancyCellOffsetsPtr)[celli];
-                                const label pEnd =
-                                    (*occupancyCellOffsetsPtr)[celli + 1];
-                                for (label pi = pBegin; pi < pEnd; ++pi)
-                                {
-                                    const dsmcParcel& p =
-                                        *(*occupancyOrderedParcelsPtr)[pi];
-                                    if (!p.isFree())
-                                    {
-                                        continue;
-                                    }
-                                    const label typeId = p.typeId();
-                                    totB += 1;
-                                    // dsmcN cache 数组由实际 build 填充；
-                                    // 块内每 free parcel 应恰好 +1
-                                    if
-                                    (
-                                        typeId < 0
-                                     || typeId >= nTypes
-                                     || dsmcN[typeId][celli] < 0.5
-                                    )
-                                    {
-                                        ++cacheMismatch;
-                                    }
-                                }
-                            }
-                            label cacheN = 0;
-                            for
-                            (
-                                label activeI = bBegin;
-                                activeI < bEnd;
-                                ++activeI
-                            )
-                            {
-                                const label celli =
-                                    activeCellsPtr
-                                  ? (*activeCellsPtr)[activeI]
-                                  : activeI;
-                                for (label t = 0; t < nTypes; ++t)
-                                {
-                                    cacheN += label(dsmcN[t][celli] + 0.5);
-                                }
-                            }
-
-                            #ifdef _OPENMP
-                            #pragma omp critical(sampleExMerge)
-                            #endif
-                            {
-                                xsum ^= xLoc;
-                                totParcels += pAcc;
-                                blockParcels[b] += pAcc;
-                                // pack_kernel = max over threads
-                                // （omp for 隐式屏障已在计时终点）
-                                blockPackKernel[b] =
-                                    max(blockPackKernel[b], ek);
-                                blockAccumScratch[b] =
-                                    max(blockAccumScratch[b], ak);
-                                blockChecksum[b] =
-                                    max(blockChecksum[b], ck);
-                                // pack_dispatch = 块内最晚完成
-                                //（含 barrier/合并，不含 checksum）
-                                blockPackDispatch[b] =
-                                    max
-                                    (
-                                        blockPackDispatch[b],
-                                        wallSeconds(eBlock0, wallClockNow())
-                                    );
-                                blockRepCount[b] =
-                                    blockRepCount[b] + repCount;
-                                blockEpoch[b] =
-                                    cloud.replicatedMeshActive()
-                                  ? label
-                                    (
-                                        cloud.replicatedMesh()
-                                       .autoRebalanceCount()
-                                    )
-                                  : 0;
-                                blockCellHash[b] =
-                                    label(cellHash & 0x7fffffff);
-                            }
-                            if (cacheMismatch > 0 || lN < 0.0)
-                            {
-                                cacheMismatch += 0;  // 保留结构
-                            }
-                            (void)cacheN;
-                            (void)totB;
-                        }
-                    }
-
-                    int myR = 0;
-                    MPI_Comm_rank(MPI_COMM_WORLD, &myR);
-                    std::ofstream pos
-                    (
-                        "sampleOffloadBlocks-r" + std::to_string(myR)
-                      + ".csv",
-                        std::ios::app
-                    );
-                    pos << "run=" << jobId << " rank=" << myR
-                        << " step=" << cloud.time().timeIndex()
-                        << " blocks=" << probeBlocks
-                        << " recSize=" << sizeof(ExtractRecB)
-                        << " recordBytes=64 validBytes=60"
-                        << " bufferPrepareWall=" << bufferPrepareWall
-                        << " threads=" << nT
-                        << " sched=static"
-                        << " xsum=" << std::hex << xsum << std::dec
-                        << "\n";
-                    for (label b = 0; b < probeBlocks; ++b)
-                    {
-                        const label nB = blockParcels[b];
-                        const double inputB = double(nB)*64.0
-                          + double((nActive/probeBlocks)+1)*12.0;
-                        const double outputB =
-                            double((nActive/probeBlocks)+1)
-                           *double(nTypes)*7.0*8.0;
-                        pos << jobId << ',' << myR << ','
-                            << cloud.time().timeIndex() << ','
-                            << blockEpoch[b] << ',' << b << ','
-                            << blockOrder[b] << ',' << nB << ','
-                            << double(inputB) << ',' << outputB << ','
-                            << bufferPrepareWall << ','
-                            << blockPackKernel[b] << ','
-                            << blockPackDispatch[b] << ','
-                            << blockAccumScratch[b] << ','
-                            << blockChecksum[b] << ",0,"
-                            << nT << ",static,ok" << '\n';
-                    }
-                    if (myR == 0)
-                    {
-                        Info<< "SampleOffloadD2 step "
-                            << cloud.time().timeIndex()
-                            << ": probe written (" << probeBlocks
-                            << " blocks)" << endl;
-                    }
-                }
-            }
-
             if (!direct)
             {
-                if (validate)
-                {
-                    validateNow();
-                }
-
                 built = true;
             }
         }
@@ -3681,12 +3138,6 @@ dsmcVolFields::dsmcVolFields
     cellWindowStart_(),
     ownedCellsLayout_(),
     resumeCellSteps_(),
-    windowDiag_(false),
-    diagShadow_(),
-    diagBase_(),
-    diagBefore_(),
-    diagStepSampled_(),
-    diagDropped_(0.0),
     resumeInstanceValue_(0.0),
     resumeStartInstance_(),
     resumeUsedInstance_(),
@@ -3701,16 +3152,7 @@ dsmcVolFields::dsmcVolFields
 
     const dictionary& controlDict = mesh_.time().controlDict();
 
-    // outfields (memory_opt.md 27.4): default = output fields built only at
-    // output steps; dsmcVolFieldsResidentOutputFields true restores the
-    // pre-27.4 behaviour (all built in createField(), resident)
-    lazyOutputFields_ =
-        !controlDict.lookupOrDefault<bool>
-         (
-             "dsmcVolFieldsResidentOutputFields",
-             false
-         )
-     && !functionsNeedResidentFields(mesh_.time());
+    lazyOutputFields_ = !functionsNeedResidentFields(mesh_.time());
     // cellwindow (memory_opt.md 27.10): per-cell averaging windows of the
     // owned accumulators (default); false restores the whole-window restart
     // at every owner change
@@ -3718,26 +3160,10 @@ dsmcVolFields::dsmcVolFields
         controlDict.lookupOrDefault<bool>("dsmcVolFieldsCellWindow", true);
     migrateAccumulatorsEnabled_ =
         controlDict.lookupOrDefault<bool>("dsmcVolFieldsMigrateAccumulators", true);
-    windowDiag_ =
-        controlDict.lookupOrDefault<bool>("dsmcVolFieldsWindowDiag", false);
-
-    const bool globalProfileSummary =
-        controlDict.lookupOrDefault<bool>("profileSummary", true);
-    const bool globalProfileDetail =
-        controlDict.lookupOrDefault<bool>("profileDetail", false);
-
     profileSummaryEnabled_ =
-        controlDict.lookupOrDefault<bool>
-        (
-            "profilePostSummary",
-            globalProfileSummary
-        );
+        controlDict.lookupOrDefault<bool>("profileSummary", true);
     profileDetailEnabled_ =
-        controlDict.lookupOrDefault<bool>
-        (
-            "profilePostDetail",
-            globalProfileDetail
-        );
+        controlDict.lookupOrDefault<bool>("profileDetail", false);
 }
 
 
@@ -5347,12 +4773,6 @@ bool dsmcVolFields::readResumeOwned(char& readPath)
     const UList<label>& myCells = replMesh.myCells();
     const label myRank = replMesh.myRank();
     const word leaf("resumeSampling_" + fieldName_);
-    const bool forceGeneral =
-        mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsResumeForceGeneralRead",
-            false
-        );
 
     updateOwnedBoundaryFaces();
 
@@ -5419,7 +4839,7 @@ bool dsmcVolFields::readResumeOwned(char& readPath)
     bool done = false;
     readPath = 'b';
 
-    if (haveOwn && !forceGeneral)
+    if (haveOwn)
     {
         done = loadResumeFile
         (
@@ -5864,50 +5284,6 @@ void dsmcVolFields::resumeCheck(const char* phase, const char readPath)
             << exit(FatalError);
     }
 
-    const bool dump =
-        mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsResumeDump",
-            false
-        );
-    if (dump)
-    {
-        const fileName dumpDir = time_.time().path()/"resumeCheck";
-        mkDir(dumpDir);
-        const fileName dumpFile =
-            dumpDir
-           /fileName
-            (
-                std::string(fieldName_.c_str()) + "." + phase + "."
-              + std::string(time_.time().timeName().c_str()) + ".rank"
-              + std::to_string(myRank) + ".txt"
-            );
-        std::ofstream df(dumpFile.c_str());
-        char line[512];
-        std::snprintf
-        (
-            line, sizeof(line), "nTimeSteps %.17e\n", double(nTimeSteps_)
-        );
-        df << line;
-        for (size_t k = 0; k < K; ++k)
-        {
-            std::snprintf
-            (
-                line, sizeof(line), "%s %.17e %.17e\n",
-                rows[k].name, rows[k].sum, rows[k].wsum
-            );
-            df << line;
-        }
-        if (!cwLocalUniform)
-        {
-            std::snprintf
-            (
-                line, sizeof(line), "cellSteps %.17e %.17e\n", cwSum, cwW
-            );
-            df << line;
-        }
-    }
-
     auto index = [&](const char* name) -> size_t
     {
         for (size_t k = 0; k < nCellRows; ++k)
@@ -6014,26 +5390,6 @@ void dsmcVolFields::resumeCheck(const char* phase, const char readPath)
 }
 
 
-// cellwindow diagnostic: G[g] = sum over the ranks of diagShadow_[g], i.e.
-// the whole-window history of the parcels sampled in cell g whoever owned it
-void dsmcVolFields::windowDiagGlobalShadow(scalarField& G) const
-{
-    G = diagShadow_;
-    if (G.size())
-    {
-        MPI_Allreduce
-        (
-            MPI_IN_PLACE, G.begin(), int(G.size()), MPI_DOUBLE, MPI_SUM,
-            MPI_COMM_WORLD
-        );
-    }
-}
-
-
-// cellwindow: report at an output step (collective, owned mode only).  Always
-// one summary line (the averaging steps of the owned cells); the histogram of
-// the step counts with dsmcVolFieldsWindowHist or dsmcVolFieldsWindowDiag; the
-// shadow check with dsmcVolFieldsWindowDiag.
 void dsmcVolFields::windowReport(const char* phase)
 {
     if (!ownedStorageActive_)
@@ -6044,14 +5400,6 @@ void dsmcVolFields::windowReport(const char* phase)
     const UList<label>& myCells = cloud_.replicatedMesh().myCells();
     const label n = myCells.size();
     const double T = nTimeSteps_;
-    const bool hist =
-        windowDiag_
-     || mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsWindowHist",
-            false
-        );
-
     double v[6] = {0, 0, 0, 0, 0, 0};
     double mn = T, mx = T;
     forAll(myCells, i)
@@ -6096,154 +5444,6 @@ void dsmcVolFields::windowReport(const char* phase)
             v[4], (cellWindowStart_.size() ? "on" : "off")
         );
         Info<< b << endl;
-    }
-
-    const label Tint = label(T + 0.5);
-    std::vector<double> histCount;
-    std::vector<double> histShadow;
-    const bool doHist = hist && Tint >= 0 && Tint <= 5000000;
-    if (doHist)
-    {
-        histCount.assign(size_t(Tint) + 1, 0.0);
-        histShadow.assign(size_t(Tint) + 1, 0.0);
-    }
-
-    // shadow check
-    double mism = 0, maxDiff = 0, shadowTotal = 0;
-    scalarField G;
-    if (windowDiag_)
-    {
-        windowDiagGlobalShadow(G);
-        forAll(G, g)
-        {
-            shadowTotal += G[g];
-        }
-    }
-
-    if (doHist)
-    {
-        forAll(myCells, i)
-        {
-            const label c = label(cellSteps(i) + 0.5);
-            if (c >= 0 && c <= Tint)
-            {
-                histCount[size_t(c)] += 1;
-                if (windowDiag_)
-                {
-                    histShadow[size_t(c)] += G[myCells[i]];
-                }
-            }
-        }
-        MPI_Allreduce
-        (
-            MPI_IN_PLACE, histCount.data(), int(histCount.size()), MPI_DOUBLE,
-            MPI_SUM, MPI_COMM_WORLD
-        );
-        MPI_Allreduce
-        (
-            MPI_IN_PLACE, histShadow.data(), int(histShadow.size()),
-            MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD
-        );
-        if (Foam::dsmcIsPrintingRank())
-        {
-            std::string line =
-                "cellWindowHist field=" + std::string(fieldName_.c_str())
-              + " phase=" + phase + " (steps:cells)";
-            char b[64];
-            for (size_t c = 0; c < histCount.size(); ++c)
-            {
-                if (histCount[c] > 0)
-                {
-                    std::snprintf(b, sizeof(b), " %zu:%.0f", c, histCount[c]);
-                    line += b;
-                }
-            }
-            Info<< line.c_str() << endl;
-        }
-    }
-
-    if (windowDiag_)
-    {
-        forAll(myCells, i)
-        {
-            const label g = myCells[i];
-            const double expected = G[g] - diagBase_[g];
-            const double d = std::fabs(double(dsmcNCum_[i]) - expected);
-            if (d > 1e-9*(1.0 + std::fabs(expected)))
-            {
-                mism += 1;
-            }
-            maxDiff = (d > maxDiff) ? d : maxDiff;
-        }
-        double dropped = diagDropped_;
-        double mm[2] = {mism, dropped};
-        MPI_Allreduce(MPI_IN_PLACE, mm, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce
-        (
-            MPI_IN_PLACE, &maxDiff, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD
-        );
-
-        // total parcels sampled per step (summed over the ranks) and the
-        // window-weighted mean particle count
-        std::vector<double> S(diagStepSampled_.size());
-        double minLocal = 0;
-        forAll(diagStepSampled_, k)
-        {
-            S[size_t(k)] = diagStepSampled_[k];
-            minLocal = (S[size_t(k)] < minLocal) ? S[size_t(k)] : minLocal;
-        }
-        MPI_Allreduce
-        (
-            MPI_IN_PLACE, &minLocal, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD
-        );
-        const bool haveSteps =
-            minLocal >= 0 && label(S.size()) == Tint && Tint > 0;
-        double sampledTotal = -1, ew = -1;
-        if (haveSteps)
-        {
-            MPI_Allreduce
-            (
-                MPI_IN_PLACE, S.data(), int(S.size()), MPI_DOUBLE, MPI_SUM,
-                MPI_COMM_WORLD
-            );
-            std::vector<double> cumS(S.size() + 1, 0.0);
-            for (size_t k = 0; k < S.size(); ++k)
-            {
-                cumS[k + 1] = cumS[k] + S[k];
-            }
-            sampledTotal = cumS[S.size()];
-            ew = 0;
-            if (doHist && shadowTotal > 0 && cellWindowStart_.size())
-            {
-                for (label c = 1; c <= Tint; ++c)
-                {
-                    const double w = histShadow[size_t(c)];
-                    if (w > 0)
-                    {
-                        const label s = Tint - c;
-                        ew +=
-                            w/shadowTotal
-                           *(cumS[size_t(Tint)] - cumS[size_t(s)])/double(c);
-                    }
-                }
-            }
-        }
-
-        if (Foam::dsmcIsPrintingRank())
-        {
-            char b[768];
-            std::snprintf
-            (
-                b, sizeof(b),
-                "windowCheck field=%s phase=%s step=%d nTimeSteps=%.0f"
-                " mismatches=%.0f maxAbsDiff=%.6e shadowTotal=%.12e"
-                " sampledTotal=%.12e dropped=%.12e sumCumOverSteps=%.12e"
-                " Ew=%.12e",
-                fieldName_.c_str(), phase, int(time_.time().timeIndex()), T,
-                mm[0], maxDiff, shadowTotal, sampledTotal, mm[1], v[3], ew
-            );
-            Info<< b << endl;
-        }
     }
 }
 
@@ -6516,8 +5716,7 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
     // recognised by the old layout list not holding the cell at that index)
     labelList keepOld;
     label nKept = 0;
-    double oldCumSum = 0;
-    if (keepWindows || (windowDiag_ && wasOwned && ownerChanged))
+    if (keepWindows)
     {
         label oldSlot = 0;
         keepOld.setSize(myCells.size(), -1);
@@ -6540,10 +5739,6 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
                 keepOld[i] = o;
                 ++nKept;
             }
-        }
-        forAll(dsmcNCum_, o)
-        {
-            oldCumSum += dsmcNCum_[o];
         }
     }
 
@@ -6678,7 +5873,6 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
     // the new owned layout, so the averaging window restarts here
     // (memory_opt.md M4 step 1).
     nTimeSteps_ = 0.0;
-    diagStepSampled_.clear();
 
     // The boundary accumulators share nTimeSteps_ as their averaging-window
     // denominator (qBF_/nAvTimeSteps etc. at output).  They are per-face
@@ -6755,8 +5949,8 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
     // cellwindow: one summary line per owner change (collective)
     if (wasOwned && ownerChanged)
     {
-        double sums[3] = {double(myCells.size()), double(nKept), oldCumSum};
-        MPI_Allreduce(MPI_IN_PLACE, sums, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        double sums[2] = {double(myCells.size()), double(nKept)};
+        MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         if (Foam::dsmcIsPrintingRank())
         {
             Info<< "cellWindow field=" << fieldName_ << " owner change at"
@@ -6776,34 +5970,6 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
                     << (zeroStep ? " (zero-step skip)" : "");
             }
             Info<< endl;
-        }
-    }
-
-    // cellwindow diagnostic: shadow bookkeeping (collective)
-    if (windowDiag_)
-    {
-        if (!wasOwned)
-        {
-            diagShadow_.setSize(mesh_.nCells(), 0.0);
-            diagBase_.setSize(mesh_.nCells(), 0.0);
-        }
-        else if (ownerChanged)
-        {
-            scalarField G;
-            windowDiagGlobalShadow(G);
-            double newCumSum = 0;
-            forAll(dsmcNCum_, o)
-            {
-                newCumSum += dsmcNCum_[o];
-            }
-            diagDropped_ += oldCumSum - newCumSum;
-            forAll(myCells, i)
-            {
-                if (!keepWindows || (!migratedEffective && keepOld[i] < 0))
-                {
-                    diagBase_[myCells[i]] = G[myCells[i]];
-                }
-            }
         }
     }
 
@@ -6913,24 +6079,6 @@ void dsmcVolFields::initOwnedStorage(const bool applyResume, const bool allowMig
             // every rank), and they are summed over the ranks again at the
             // next output: keep only the faces this rank owns.
             maskBoundaryToOwnedFaces();
-        }
-
-        // cellwindow diagnostic: the history read from the resume file is
-        // the shadow history of the cells (on their owner); the step totals
-        // of the earlier run are unknown
-        if (windowDiag_)
-        {
-            diagShadow_ = 0.0;
-            diagBase_ = 0.0;
-            forAll(myCells, i)
-            {
-                diagShadow_[myCells[i]] = dsmcNCum_[i];
-            }
-            diagStepSampled_.clear();
-            for (label s = 0; s < label(nTimeSteps_); ++s)
-            {
-                diagStepSampled_.append(-1.0);
-            }
         }
 
         resumeCheck("read", readPath);
@@ -7140,9 +6288,8 @@ void dsmcVolFields::chooseOwnedMode()
 {
     const dictionary& dict = mesh_.time().controlDict();
     const bool full = dict.lookupOrDefault<bool>("dsmcVolFieldsOwnedOutput", false);
-    const bool wall = dict.lookupOrDefault<bool>("dsmcVolFieldsOwnedOutputWallOnly", false);
     ownedMode_ = OwnedMode::fallback;
-    if (!full && !wall) ownedReason_ = "disabled";
+    if (!full) ownedReason_ = "disabled";
     else if (!cloud_.replicatedMeshActive() || !cloud_.replicatedMesh().processorWriteEnabled())
         ownedReason_ = "nonProcessor";
     else if (functionsNeedResidentFields(mesh_.time())) ownedReason_ = "functionObjects";
@@ -7153,7 +6300,7 @@ void dsmcVolFields::chooseOwnedMode()
         ownedReason_ = "measurementFamily";
     else
     {
-        ownedMode_ = full ? OwnedMode::full : OwnedMode::wallOnly;
+        ownedMode_ = OwnedMode::full;
         ownedReason_ = "none";
     }
 }
@@ -7166,7 +6313,7 @@ void dsmcVolFields::constructSlot
 )
 {
     if (out.live()) return;
-    if (ownedMode_ == OwnedMode::full || (ownedMode_ == OwnedMode::wallOnly && wall))
+    if (ownedMode_ == OwnedMode::full)
     {
         out.model = this;
         out.objectName = name;
@@ -7458,43 +6605,19 @@ void dsmcVolFields::createField()
             "dsmcVolFieldsLazySampleCache",
             false
         );
-    dsmcLazyZeroArrayConfig::noHuge() =
-        mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsLazySampleCacheNoHugePage",
-            true
-        );
-    sharedSampleCache_.validate =
-        mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsLazySampleCacheValidate",
-            false
-        );
-    // memory_opt.md 27.5: with exactly one instance the shared cache is
-    // skipped (direct sampling into the instance's own accumulators);
-    // dsmcVolFieldsForceSharedSampleCache true keeps the cache path (A/B)
-    sharedSampleCache_.forceShared =
-        mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsForceSharedSampleCache",
-            false
-        );
     if (Foam::dsmcIsPrintingRank())
     {
         Info<< "dsmcVolFields sample cache: lazy zero pages "
             << (sharedSampleCache_.lazy ? "ON" : "off")
-            << ", validate " << (sharedSampleCache_.validate ? "ON" : "off")
             << endl;
         Info<< "dsmcVolFields [" << fieldName_ << "]: " << sharedSampleCache_.nInstances
             << " instance(s), sampling "
             << (
                    (sharedSampleCache_.nInstances == 1
-                 && !sharedSampleCache_.forceShared
                  && cloud_.openmpEnabled())
                  ? "direct into the instance accumulators (no shared sample cache)"
                  : "through the shared sample cache"
                )
-            << (sharedSampleCache_.forceShared ? " (dsmcVolFieldsForceSharedSampleCache true)" : "")
             << endl;
     }
 
@@ -7885,14 +7008,9 @@ void dsmcVolFields::createField()
     // outfields (memory_opt.md 27.4): Tov_ stays resident only when a reader
     // can ask for it: the collision model formulation that calls overallT()
     // (the same predicate as dsmcCloud::collisionModelUsesMacroscopicField-
-    // Temperature(), inverseZvFormulation 2008) or the explicit switch.
+    // Temperature(), inverseZvFormulation 2008), or function objects need resident fields.
     tovResident_ =
         !lazyOutputFields_
-     || mesh_.time().controlDict().lookupOrDefault<bool>
-        (
-            "dsmcVolFieldsKeepTovResident",
-            false
-        )
      || cloud_.binaryCollision().coeffDict().lookupOrDefault<word>
         (
             "inverseZvFormulation",
@@ -7905,9 +7023,7 @@ void dsmcVolFields::createField()
             << (
                    lazyOutputFields_
                  ? "built at output steps only (released after the write)"
-                 : functionsNeedResidentFields(mesh_.time())
-                 ? "resident (auto: controlDict functions / functionObjects active)"
-                 : "resident (dsmcVolFieldsResidentOutputFields true)"
+                 : "resident (auto: controlDict functions / functionObjects active)"
                )
             << ", Tov_ " << (tovResident_ ? "resident" : "on demand")
             << endl;
@@ -8049,8 +7165,7 @@ void dsmcVolFields::calculateField()
     {
         if (time_.time().outputTime())
             Info<< "sec34_owned_volfields: mode="
-                << (ownedMode_ == OwnedMode::full ? "full" :
-                    ownedMode_ == OwnedMode::wallOnly ? "wallOnly" : "fallback")
+                << (ownedMode_ == OwnedMode::full ? "full" : "fallback")
                 << " fields=" << constructedOwned_ << " bytesSavedEst=" << std::to_string(static_cast<long long>(savedInternalBytes_)).c_str()
                 << " skippedReason=" << ownedReason_ << endl;
         Info<< "sec34_output_construct: step=" << time_.time().timeIndex()
@@ -8067,10 +7182,6 @@ void dsmcVolFields::calculateField()
         nTimeSteps_ += 1.0;
         const scalar nAvTimeSteps = nTimeSteps_;
         (void)nAvTimeSteps;
-        if (windowDiag_ && ownedStorageActive_)
-        {
-            diagBefore_ = dsmcNCum_;
-        }
         const auto sampleAccumStart =
             doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
         const bool useOpenMPSampling =
@@ -8196,12 +7307,9 @@ void dsmcVolFields::calculateField()
             // are accumulated per cell and added straight to this
             // instance's own accumulators; the full-mesh per-species cache
             // is never allocated.  Needs the OpenMP cell loops of the cache
-            // build (cloud.openmpEnabled()); otherwise, or with
-            // dsmcVolFieldsForceSharedSampleCache true or several
-            // instances, the cache path below is used unchanged.
+            // build. Multiple instances share the cache below.
             const bool directSample =
                 sharedSampleCache_.nInstances == 1
-             && !sharedSampleCache_.forceShared
              && cloud_.openmpEnabled();
 
             if (directSample)
@@ -9035,44 +8143,6 @@ void dsmcVolFields::calculateField()
         }
 
         dsmcMemProfile::stageMark("dsmcVolFields calculateField: sampling/accumulation done");
-
-        // memory_opt.md 27.5 diagnostic (default off): at the time step
-        // dsmcVolFieldsSampleDumpStep the owned accumulators are summed and,
-        // with dsmcVolFieldsResumeDump true, dumped (17 digits, per rank and
-        // array) by the resume check, whether or not an output step follows;
-        // compares the direct and the cache path where no output exists
-        // (e.g. measureHeatFluxShearStress, measureClassifications)
-        {
-            static const label sampleDumpStep =
-                mesh_.time().controlDict().lookupOrDefault<label>
-                (
-                    "dsmcVolFieldsSampleDumpStep",
-                    label(-1)
-                );
-            if (sampleDumpStep >= 0 && time_.time().timeIndex() == sampleDumpStep)
-            {
-                resumeCheck("sample", 0);
-            }
-        }
-
-        // cellwindow diagnostic: the parcels this step added to each owned
-        // cell go into the shadow history of the cell and the step total
-        if (windowDiag_ && ownedStorageActive_)
-        {
-            const UList<label>& myCellsD = cloud_.replicatedMesh().myCells();
-            double tot = 0;
-            forAll(myCellsD, i)
-            {
-                const double d = dsmcNCum_[i] - diagBefore_[i];
-                diagShadow_[myCellsD[i]] += d;
-                tot += d;
-            }
-            while (label(diagStepSampled_.size()) < label(nTimeSteps_) - 1)
-            {
-                diagStepSampled_.append(-1.0);
-            }
-            diagStepSampled_.append(tot);
-        }
 
         sampleCounter_ = 0;
     }
@@ -10914,14 +9984,6 @@ void dsmcVolFields::calculateField()
             {
                 cellWindowStart_ = 0.0;
             }
-            if (windowDiag_)
-            {
-                diagShadow_ = 0.0;
-                diagBase_ = 0.0;
-                diagStepSampled_.clear();
-                diagDropped_ = 0.0;
-            }
-
             // M4: measuredCollisionRate_ is a GeoField (full mesh size);
             // zero it over all cells independently of the cumulative
             // storage layout.  It only exists when measureMeanFreePath_ is
@@ -11293,14 +10355,6 @@ void dsmcVolFields::resetField()
         cellWindowStart_.clear();
         cellWindowStart_.setSize(nCells, 0.0);
     }
-    if (windowDiag_ && ownedStorageActive_)
-    {
-        diagShadow_ = 0.0;
-        diagBase_ = 0.0;
-        diagStepSampled_.clear();
-        diagDropped_ = 0.0;
-    }
-
     //- Reset volume information
     dsmcNCum_.clear();
     dsmcMCum_.clear();
@@ -12344,9 +11398,6 @@ void dsmcVolFields::memProfileInventory(const char* tag) const
     rowListLabel(tag, "ownedBoundaryFaces_", ownedBoundaryFaces_, total, nCells, nOwned);
     rowField(tag, "cellWindowStart_", cellWindowStart_, total, nCells, nOwned);
     rowLabel(tag, "ownedCellsLayout_", ownedCellsLayout_, total, nCells, nOwned);
-    rowField(tag, "diagShadow_", diagShadow_, total, nCells, nOwned);
-    rowField(tag, "diagBase_", diagBase_, total, nCells, nOwned);
-    rowField(tag, "diagBefore_", diagBefore_, total, nCells, nOwned);
     // flags, scalars, words, dictionary, HashSet: sizeof only (heap parts of word/dictionary/HashSet << 1 MiB)
     rowSmall(tag, 68, std::int64_t(sizeof(propsDict_) + sizeof(sampleInterval_) + sizeof(sampleCounter_) + sizeof(nTimeSteps_) + sizeof(mfpTref_) + sizeof(nMinParcelsTvib_) + sizeof(iMeanMinTvib_) + sizeof(fieldName_) + sizeof(openmpFieldSampling_) + sizeof(openmpFieldSamplingSchedule_) + sizeof(averagingAcrossManyRuns_) + sizeof(measureClassifications_) + sizeof(measureMeanFreePath_) + sizeof(measureErrors_) + sizeof(densityOnly_) + sizeof(measureHeatFluxShearStress_) + sizeof(writeRotationalTemperature_) + sizeof(writeVibrationalTemperature_) + sizeof(writeElectronicTemperature_) + sizeof(restrictOutputFields_) + sizeof(outputFieldNames_) + sizeof(writeForceMoment_) + sizeof(forceMomentReferencePoint_) + sizeof(writeForceMomentCoefficients_) + sizeof(writeWallPressureCoefficient_) + sizeof(forceMomentQInf_) + sizeof(forceMomentPInf_) + sizeof(forceMomentHeatFluxInf_) + sizeof(forceMomentReferenceArea_) + sizeof(forceMomentReferenceLength_) + sizeof(forceMomentDragDirection_) + sizeof(forceMomentLiftDirection_) + sizeof(forceMomentSideDirection_) + sizeof(forceMomentFreestreamSource_) + sizeof(forceMomentReferenceAreaDefinition_) + sizeof(forceMomentReferenceLengthDefinition_) + sizeof(forceMomentReferencePointAutomatic_) + sizeof(forceMomentAutomaticReferencePoint_) + sizeof(forceMomentReferenceGeometryDirection_) + sizeof(forceMomentReferenceGeometryCached_) + sizeof(profileSummaryEnabled_) + sizeof(profileDetailEnabled_) + sizeof(profileSampleAccumWallTime_) + sizeof(profileSharedCacheBuildWallTime_) + sizeof(profileSharedCacheAllocateWallTime_) + sizeof(profileSharedCacheResetWallTime_) + sizeof(profileSharedCacheParcelAccumWallTime_) + sizeof(profileSharedCacheBaseAccumWallTime_) + sizeof(profileSharedCacheVibAccumWallTime_) + sizeof(profileSharedCacheElectronicAccumWallTime_) + sizeof(profileSharedCacheClassAccumWallTime_) + sizeof(profileSharedCacheDetailSampleCells_) + sizeof(profileSharedCacheDetailSampleParcels_) + sizeof(profileFieldCombineWallTime_) + sizeof(profileCellReduceWallTime_) + sizeof(profileBoundaryAccumWallTime_) + sizeof(profileOutputSnapshotWallTime_) + sizeof(profileOutputReduceWallTime_) + sizeof(profileOutputComputeWallTime_) + sizeof(profileFieldWriteWallTime_) + sizeof(profileOutputResetWallTime_) + sizeof(profileOutputRestoreWallTime_) + sizeof(profileOutputTimeWallTime_) + sizeof(profileCalls_) + sizeof(finalProfilePrinted_) + sizeof(ownedBoundaryFacesOwnerVersion_) + sizeof(ownedStorageActive_) + sizeof(ownedStorageOwnerVersion_)), total);
     // static shared sample cache (file-scope instance, used by calculateField)

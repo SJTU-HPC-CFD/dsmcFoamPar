@@ -292,12 +292,6 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
     {
         return;
     }
-    const std::string fillMode =
-        controlDict.lookupOrDefault<word>
-        (
-            "replicatedMeshShareMeshPagesFill", word("publisher")
-        );
-    const bool splitFill = (fillMode == "split");
 
     int mpiInit = 0;
     MPI_Initialized(&mpiInit);
@@ -464,7 +458,7 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
                         {
                             pubOk = 0; pubWhy = std::string("ftruncate: ") + std::strerror(errno);
                         }
-                        else if (!splitFill && !writeAll(fd, addr, len, 0))
+                        else if (!writeAll(fd, addr, len, 0))
                         {
                             pubOk = 0; pubWhy = std::string("write: ") + std::strerror(errno);
                         }
@@ -488,7 +482,7 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
                     int openOk = 1;
                     if (nRank != 0)
                     {
-                        fd = shm_open(shmName.c_str(), splitFill ? O_RDWR : O_RDONLY, 0);
+                        fd = shm_open(shmName.c_str(), O_RDONLY, 0);
                         if (fd < 0) openOk = 0;
                     }
                     openOk = nodeMin(openOk, nodeComm);   // all descriptors held
@@ -505,17 +499,6 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
                     {
                         // ---- split fill: every node rank writes its slice -
                         int writeOk = 1;
-                        if (splitFill)
-                        {
-                            const std::size_t np = len / page;   // len is page multiple
-                            const std::size_t s0 = (np * std::size_t(nRank) / std::size_t(nSize)) * page;
-                            const std::size_t s1 = (np * std::size_t(nRank + 1) / std::size_t(nSize)) * page;
-                            if (s1 > s0 && !writeAll(fd, static_cast<char*>(addr) + s0, s1 - s0, s0))
-                            {
-                                writeOk = 0;
-                            }
-                            writeOk = nodeMin(writeOk, nodeComm);
-                        }
 
                         if (!writeOk)
                         {
@@ -613,7 +596,7 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
     std::ostringstream o;
     o << "MeshShare r" << wRank << " host=" << host
       << " nodeRank=" << nRank << "/" << nSize
-      << " fill=" << (splitFill ? "split" : "publisher") << " pagesize=" << page
+      << " fill=" << "publisher" << " pagesize=" << page
       << " wall=" << dt << "s"
       << " VmRSS_kB " << snap0.rss << "->" << snap1.rss
       << " RssAnon_kB " << snap0.anon << "->" << snap1.anon
@@ -671,7 +654,7 @@ static void share(const fvMesh& mesh, const dictionary& controlDict, const bool 
     if (wRank == 0)
     {
         Info<< "Replicated mesh: replicatedMeshShareMeshPages on (fill="
-            << fillMode.c_str() << ")" << nl
+            << "publisher" << ")" << nl
             << std::string(all.data(), tot).c_str() << flush;
     }
 

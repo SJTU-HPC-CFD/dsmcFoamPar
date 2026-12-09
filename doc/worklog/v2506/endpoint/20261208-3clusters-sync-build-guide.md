@@ -38,8 +38,8 @@ bash doc/scripts/sync-build-3clusters.sh wait all
 
 | 集群 | 目标目录 (`dlb-new`) | 编译器 / MPI / `WM_OPTIONS` | Slurm 提交参数 | 特别注意事项 |
 |---|---|---|---|---|
-| **sgty** | `/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new` | GCC 12.2 + Intel MPI 2021.3.0 (`linux64GccDPInt32Opt`) | `-p tyhcnormal -N 1 -n 32` | 环境加载 `$SG/software/scripts/env-dlb.sh` |
-| **sgwz** | `/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new` | GCC 12.2 + Intel MPI 2021.3.0 (`linux64GccDPInt32Opt`) | `-p wzacnormal -N 1 -n 64` | **严禁在登录节点运行二进制**（登录节点 glibc 2.17 vs 计算节点 2.31）；脚本将验收放在 Slurm 计算节点内执行 |
+| **sgty** | `/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new` | GCC 12.2 + Intel MPI 2021.3.0 (`linux64GccDPInt32Opt`) | `-p tyhcnormal -n 16` | 非独占 16 核编译；环境加载 `$SG/software/scripts/env-dlb.sh` |
+| **sgwz** | `/work/home/acpovf0xmc/users/xiaochenxiang/DSMC/dsmcFoamPar/v1706/dlb-new` | GCC 12.2 + Intel MPI 2021.3.0 (`linux64GccDPInt32Opt`) | `-p wzacnormal -n 16` | 非独占 16 核编译；**严禁在登录节点运行二进制**（登录节点 glibc 2.17 vs 计算节点 2.31）；脚本将验收放在 Slurm 计算节点内执行 |
 | **bja9** | `/public4/home/a0s001239/users/xiao_chen_xiang/DSMC/dsmcFoamPar/v1706/dlb-new` | Intel (`icpc`) + `gcc/12.2` + `mpi/oneAPI/2022.1` (`linux64IccDPInt32Opt`) | `-p amd_test -N 1 -n 1 -c 16` | **必须指定 `-p amd_test`**（默认分区无权限）；使用 `parmetis-install-fix-20261127` |
 
 > **互连与运行提醒**：`bja9` 的 `amd_256` 存在 `mlx4_0`（ConnectX-3）与 `mlx5_0`（Connect-IB）混用；运行 MPI 作业时勿硬编码 `UCX_NET_DEVICES=mlx4_0:1` 或 `FI_VERBS_IFACE=mlx4_0`。`sgty` 与 `sgwz` 分别为 4-rail 与 2-rail HDR，同样不要固定单卡 `mlx5_0`。

@@ -63,9 +63,6 @@ class dsmcFaceTracker
         List<scalarField> parcelIdFlux_;
         List<scalarField> massIdFlux_;
 
-        //- dsmcFaceTrackerAlwaysAllocate: keep the legacy behaviour
-        //  (arrays allocated at construction, never freed)
-        bool alwaysAllocate_;
 
         //- True while parcelIdFlux_/massIdFlux_ have nFaces entries
         bool allocated_;
@@ -119,7 +116,7 @@ public:
         void reset();
 
         //- memory_opt.md 22b.B: allocate (zeroed) when the flux arrays are
-        //  needed, free when they are not (no-op if alwaysAllocate_)
+        //  needed, free when they are not
         void setActive(const bool active);
 
         inline bool allocated() const

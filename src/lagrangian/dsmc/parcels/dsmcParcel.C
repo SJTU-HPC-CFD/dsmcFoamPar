@@ -41,14 +41,6 @@ License
 
 // * * * * * * * * * * * * H6 transfer round-trip check * * * * * * * * * * //
 
-// Field-by-field verification of the flat TransferData record (default
-// off; enabled by replicatedMeshVerifyTransfer).  The check runs on the
-// migration pack path, which is single-threaded per rank, so plain file
-// statics are enough.
-static bool  dsmcVerifyTransferOn_ = false;
-static Foam::label dsmcVerifyTransferLimit_ = 0;
-static std::atomic<Foam::label> dsmcVerifyTransferCount_{0};
-static std::atomic<Foam::label> dsmcVerifyTransferMismatch_{0};
 
 // * * * * * * * * * * * * * * * M6 slab arena  * * * * * * * * * * * * * * //
 
@@ -1334,7 +1326,6 @@ public:
 
 } // End namespace Foam
 
-#include <chrono>
 
 #ifdef _OPENMP
     #include <omp.h>
@@ -1342,19 +1333,6 @@ public:
 
 namespace
 {
-using MoveDetailClock = std::chrono::steady_clock;
-
-inline Foam::scalar elapsedMoveDetailSeconds
-(
-    const MoveDetailClock::time_point& start
-)
-{
-    return std::chrono::duration<Foam::scalar>
-    (
-        MoveDetailClock::now() - start
-    ).count();
-}
-
 inline bool useOpenMPMoveCriticals(const Foam::dsmcCloud& cloud)
 {
     #ifdef _OPENMP
@@ -1498,89 +1476,7 @@ void Foam::dsmcParcel::vibLevelFatal(const char* what, const label value)
         << abort(FatalError);
 }
 
-const Foam::label Foam::dsmcParcel::trackingData::offloadNBuckets = 12;
-
-
 // * * * * * * * * * * * * * * * Member Functions  * * * * * * * * * * * * * //
-
-void Foam::dsmcParcel::trackingData::offloadProbeInit(bool observeOn)
-{
-    offloadProbeOn = observeOn;
-    offloadCurBucket = -1;
-    offloadCurSafe = false;
-    for (label b = 0; b < offloadNBuckets; ++b)
-    {
-        offHistP[b] = 0;
-        offHistT[b] = 0;
-        offHistB[b] = 0;
-    }
-    offSafeP = 0;
-    offSafeT = 0;
-    offSafeB = 0;
-    offMaxMagSqrU = 0.0;
-}
-
-
-void Foam::dsmcParcel::trackingData::offloadBeginParticle
-(
-    label celli,
-    scalar magSqrU,
-    scalar dtCell
-)
-{
-    if (!offloadProbeOn)
-    {
-        offloadCurBucket = -1;
-        offloadCurSafe = false;
-        return;
-    }
-
-    if (magSqrU > offMaxMagSqrU)
-    {
-        offMaxMagSqrU = magSqrU;
-    }
-
-    const label b = cloud().offloadDistBucket(celli);
-    offloadCurBucket = (b >= 0 && b < offloadNBuckets) ? b : 0;
-    ++offHistP[offloadCurBucket];
-
-    // dlb_offload.md §3: exact per-particle screen.  safeDist_[c] is a
-    // conservative lower bound (Dijkstra over cell centres minus the cell
-    // circumradius, sources at 0) on the clearance of any point of the
-    // cell from any boundary face; a particle is safe when that clearance
-    // exceeds twice its step displacement (margin 2).
-    const scalar clearance = cloud().offloadCellClearance(celli);
-    offloadCurSafe =
-        clearance > 0
-     && clearance*clearance > 4*magSqrU*dtCell*dtCell;
-    if (offloadCurSafe)
-    {
-        ++offSafeP;
-    }
-}
-
-
-void Foam::dsmcParcel::trackingData::offloadProbeAccumulate
-(
-    const trackingData& other
-)
-{
-    if (!other.offloadProbeOn)
-    {
-        return;
-    }
-    for (label b = 0; b < offloadNBuckets; ++b)
-    {
-        offHistP[b] += other.offHistP[b];
-        offHistT[b] += other.offHistT[b];
-        offHistB[b] += other.offHistB[b];
-    }
-    offSafeP += other.offSafeP;
-    offSafeT += other.offSafeT;
-    offSafeB += other.offSafeB;
-    offMaxMagSqrU = max(offMaxMagSqrU, other.offMaxMagSqrU);
-}
-
 
 bool Foam::dsmcParcel::move
 (
@@ -1596,13 +1492,6 @@ bool Foam::dsmcParcel::move
     const List<label>& cyclicBoundaryToModelIds =
         boundaries.cyclicBoundaryToModelIds();
     const List<label>& patchToModelIds = boundaries.patchToModelIds();
-    const bool moveDetailProfile = td.moveDetailProfile;
-
-    if (moveDetailProfile)
-    {
-        ++td.moveParcels;
-    }
-
     if (isFree())
     {
         const polyMesh& mesh = cloud.pMesh();
@@ -1629,9 +1518,6 @@ bool Foam::dsmcParcel::move
         scalar dtCell = uniformDeltaT ? trackTime : cloud.deltaTValue(orgCell);
         scalar tEnd = (1.0 - stepFraction())*dtCell; // NEW VINCENT
 
-        // dlb_offload.md P1: charge this particle's whole move work to its
-        // starting cell (start-cell attribution, not per-crossing cell).
-        td.offloadBeginParticle(orgCell, magSqr(U_), dtCell);
         //const scalar dtMax = tEnd; // OLD FORMULATION
 
         // For reduced-D cases, the velocity used to track needs to be
@@ -1660,65 +1546,7 @@ bool Foam::dsmcParcel::move
             scalar dt = tEnd; // NEW VINCENT
 
             orgCell = cell(); // NEW VINCENT
-            label tetFaceBefore = -1;
-            label tetPtBefore = -1;
-
-            td.offloadTrackEvent();
-
-            if (moveDetailProfile)
-            {
-                ++td.moveTrackCalls;
-                tetFaceBefore = tetFace();
-                tetPtBefore = tetPt();
-                // Flag on the starting cell: cell() is stale after
-                // trackToFace.
-                const bool nearWallStart =
-                    td.nearWallCells
-                  ? (*td.nearWallCells)[cell()]
-                  : false;
-                const auto tTrack0 = MoveDetailClock::now();
-                dt *= trackToFace(position() + dt*Utracking, td, true);
-                const scalar tTrackElapsed =
-                    elapsedMoveDetailSeconds(tTrack0);
-                td.moveTrackWallTime += tTrackElapsed;
-
-                // §11.6: split by nearWall vs interior cell.
-                if (td.nearWallCells)
-                {
-                    if (nearWallStart)
-                    {
-                        ++td.moveWallCellTrackCalls;
-                        td.moveWallCellTrackWallTime += tTrackElapsed;
-                    }
-                    else
-                    {
-                        ++td.moveInteriorTrackCalls;
-                        td.moveInteriorTrackWallTime += tTrackElapsed;
-                    }
-                }
-
-                if (face() != -1)
-                {
-                    ++td.moveFaceHits;
-                }
-                else if
-                (
-                    cell() == orgCell
-                 && tetFace() == tetFaceBefore
-                 && tetPt() == tetPtBefore
-                )
-                {
-                    ++td.moveSameTetNoFaceHits;
-                }
-                else
-                {
-                    ++td.moveInternalTetNoFaceHits;
-                }
-            }
-            else
-            {
-                dt *= trackToFace(position() + dt*Utracking, td, true);
-            }
+            dt *= trackToFace(position() + dt*Utracking, td, true);
             const label destCell = cell(); // NEW VINCENT
 
             tEnd -= dt;
@@ -1741,16 +1569,7 @@ bool Foam::dsmcParcel::move
             if (face() != -1 && trackerActive)
             {
                 //- measure flux properties
-                if (moveDetailProfile)
-                {
-                    const auto tTracker0 = MoveDetailClock::now();
-                    trackParcelFaceTransitionThreadSafe(cloud, *this);
-                    td.moveTrackerWallTime += elapsedMoveDetailSeconds(tTracker0);
-                }
-                else
-                {
-                    trackParcelFaceTransitionThreadSafe(cloud, *this);
-                }
+                trackParcelFaceTransitionThreadSafe(cloud, *this);
             }
 
             if (onBoundary() && td.keepParticle)
@@ -1759,10 +1578,6 @@ bool Foam::dsmcParcel::move
 
                 if (isA<processorPolyPatch>(pbMesh[patchIndex]))
                 {
-                    if (moveDetailProfile)
-                    {
-                        ++td.moveProcessorHits;
-                    }
                     td.switchProcessor = true;
                 }
 
@@ -1776,31 +1591,13 @@ bool Foam::dsmcParcel::move
 
                     if (cyclicModelId >= 0)
                     {
-                        td.offloadBoundaryEvent();
-                        if (moveDetailProfile)
-                        {
-                            ++td.moveCyclicHits;
-                            const auto tBoundary0 = MoveDetailClock::now();
-                            controlCyclicBoundaryThreadSafe
-                            (
-                                cloud,
-                                cyclicModelId,
-                                *this,
-                                td
-                            );
-                            td.moveBoundaryWallTime +=
-                                elapsedMoveDetailSeconds(tBoundary0);
-                        }
-                        else
-                        {
-                            controlCyclicBoundaryThreadSafe
-                            (
-                                cloud,
-                                cyclicModelId,
-                                *this,
-                                td
-                            );
-                        }
+                        controlCyclicBoundaryThreadSafe
+                        (
+                            cloud,
+                            cyclicModelId,
+                            *this,
+                            td
+                        );
                     }
                 }
             }
@@ -1822,30 +1619,13 @@ bool Foam::dsmcParcel::move
             if (patchModelId >= 0)
             {
                 // then this patch is the "dsmc*Sticking*WallPatch" the particle is stuck on
-                if (moveDetailProfile)
-                {
-                    ++td.moveStuckHits;
-                    const auto tBoundary0 = MoveDetailClock::now();
-                    controlPatchBoundaryThreadSafe
-                    (
-                        cloud,
-                        patchModelId,
-                        *this,
-                        td
-                    );
-                    td.moveBoundaryWallTime +=
-                        elapsedMoveDetailSeconds(tBoundary0);
-                }
-                else
-                {
-                    controlPatchBoundaryThreadSafe
-                    (
-                        cloud,
-                        patchModelId,
-                        *this,
-                        td
-                    );
-                }
+                controlPatchBoundaryThreadSafe
+                (
+                    cloud,
+                    patchModelId,
+                    *this,
+                    td
+                );
             }
         }
     }
@@ -1890,18 +1670,7 @@ void Foam::dsmcParcel::hitWallPatch
     const label& patchModelId = td.cloud().boundaries().patchToModelIds()[patchIndex];
 
     //- apply a boundary model when a molecule collides with this poly patch
-    td.offloadBoundaryEvent();
-    if (td.moveDetailProfile)
-    {
-        ++td.movePatchHits;
-        const auto tBoundary0 = MoveDetailClock::now();
-        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
-        td.moveBoundaryWallTime += elapsedMoveDetailSeconds(tBoundary0);
-    }
-    else
-    {
-        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
-    }
+    controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
 }
 
 
@@ -1917,18 +1686,7 @@ void Foam::dsmcParcel::hitPatch
     const label& patchModelId = td.cloud().boundaries().patchToModelIds()[patchIndex];
 
     //- apply a boundary model when a molecule collides with this poly patch
-    td.offloadBoundaryEvent();
-    if (td.moveDetailProfile)
-    {
-        ++td.movePatchHits;
-        const auto tBoundary0 = MoveDetailClock::now();
-        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
-        td.moveBoundaryWallTime += elapsedMoveDetailSeconds(tBoundary0);
-    }
-    else
-    {
-        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
-    }
+    controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
 }
 
 
@@ -2325,218 +2083,6 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
     // the base particle (origProc_/origId_) are not part of TransferData
     // and are re-assigned on insertion; that limitation is explicitly
     // recorded in the state contract.
-    label ticket = dsmcVerifyTransferCount_.load();
-    while (dsmcVerifyTransferOn_ && ticket < dsmcVerifyTransferLimit_
-        && !dsmcVerifyTransferCount_.compare_exchange_weak(ticket, ticket + 1)) {}
-    if (dsmcVerifyTransferOn_ && ticket < dsmcVerifyTransferLimit_)
-    {
-
-
-        dsmcParcel* back = dsmcParcel::unpackTransfer(mesh(), td);
-
-        const char* firstName = nullptr;
-        scalar firstA = 0;
-        scalar firstB = 0;
-        const label nDiff =
-            compareTransferFields(*this, *back, firstName, firstA, firstB);
-        delete back;
-
-        if (nDiff != 0)
-        {
-            ++dsmcVerifyTransferMismatch_;
-            FatalErrorInFunction
-                << "H6 flat transfer round-trip mismatch: " << nDiff
-                << " field(s) differ, first " << (firstName ? firstName : "?")
-                << " unpacked " << firstA << " != packed " << firstB
-                << " (cell " << cell() << " type " << typeId() << ")"
-                << abort(FatalError);
-        }
-    }
-}
-
-
-void Foam::dsmcParcel::verifyTransferRoundTrip
-(
-    const bool enabled,
-    const label limit
-)
-{
-    dsmcVerifyTransferOn_ = enabled;
-    dsmcVerifyTransferLimit_ = max(label(0), limit);
-    dsmcVerifyTransferCount_ = 0;
-    dsmcVerifyTransferMismatch_ = 0;
-}
-
-
-void Foam::dsmcParcel::transferRoundTripStats
-(
-    label& nVerified,
-    label& nMismatch
-)
-{
-    nVerified = dsmcVerifyTransferCount_;
-    nMismatch = dsmcVerifyTransferMismatch_;
-}
-
-
-Foam::label Foam::dsmcParcel::compareTransferFields
-(
-    const dsmcParcel& a,
-    const dsmcParcel& b,
-    const char*& firstName,
-    scalar& firstA,
-    scalar& firstB
-)
-{
-    label nDiff = 0;
-    firstName = nullptr;
-    firstA = 0;
-    firstB = 0;
-
-    auto cmp = [&](const char* name, const scalar va, const scalar vb)
-    {
-        if (va != vb)
-        {
-            ++nDiff;
-            if (!firstName)
-            {
-                firstName = name;
-                firstA = va;
-                firstB = vb;
-            }
-        }
-    };
-
-    cmp("position.x", a.position().x(), b.position().x());
-    cmp("position.y", a.position().y(), b.position().y());
-    cmp("position.z", a.position().z(), b.position().z());
-    cmp("cell", scalar(a.cell()), scalar(b.cell()));
-    cmp("tetFace", scalar(a.tetFace()), scalar(b.tetFace()));
-    cmp("tetPt", scalar(a.tetPt()), scalar(b.tetPt()));
-    cmp("U.x", a.U_.x(), b.U_.x());
-    cmp("U.y", a.U_.y(), b.U_.y());
-    cmp("U.z", a.U_.z(), b.U_.z());
-    cmp("RWF", a.RWF(), b.RWF());
-    cmp("ERot", a.ERot_, b.ERot_);
-    cmp("ELevel", scalar(a.ELevel()), scalar(b.ELevel()));
-    cmp("typeId", scalar(a.typeId()), scalar(b.typeId()));
-    cmp("newParcel", scalar(a.newParcel()), scalar(b.newParcel()));
-    cmp("classification", scalar(a.classification()), scalar(b.classification()));
-    cmp("nVibModes", scalar(a.nVibLevels()), scalar(b.nVibLevels()));
-    if (a.nVibLevels() == b.nVibLevels())
-    {
-        for (label i = 0; i < a.nVibLevels(); ++i)
-        {
-            cmp("vibLevel", scalar(a.vibLevel()[i]), scalar(b.vibLevel()[i]));
-        }
-    }
-
-    // Stuck / tracked state (the non-flat serializer carries it; the flat
-    // record refuses it, so both sides are absent there and compare equal).
-    cmp("isStuck", a.isStuck() ? 1 : 0, b.isStuck() ? 1 : 0);
-    if (a.isStuck() && b.isStuck())
-    {
-        const scalarField& ta = a.stuck().wallTemperature();
-        const scalarField& tb = b.stuck().wallTemperature();
-        cmp("stuckWT.size", scalar(ta.size()), scalar(tb.size()));
-        if (ta.size() == tb.size())
-        {
-            forAll(ta, i)
-            {
-                cmp("stuckWT", ta[i], tb[i]);
-            }
-        }
-        const vectorField& va = a.stuck().wallVectors();
-        const vectorField& vb = b.stuck().wallVectors();
-        cmp("stuckWV.size", scalar(va.size()), scalar(vb.size()));
-        if (va.size() == vb.size())
-        {
-            forAll(va, i)
-            {
-                cmp("stuckWV.x", va[i].x(), vb[i].x());
-                cmp("stuckWV.y", va[i].y(), vb[i].y());
-                cmp("stuckWV.z", va[i].z(), vb[i].z());
-            }
-        }
-    }
-
-    cmp("hasTracked", a.hasTracked(), b.hasTracked());
-    cmp("tracked", a.tracked().tracked() ? 1 : 0, b.tracked().tracked() ? 1 : 0);
-    cmp
-    (
-        "inPatchId",
-        scalar(a.tracked().inPatchId()),
-        scalar(b.tracked().inPatchId())
-    );
-    cmp
-    (
-        "storePositions",
-        a.tracked().storePositions() ? 1 : 0,
-        b.tracked().storePositions() ? 1 : 0
-    );
-    cmp("tracked.t0", a.tracked().initialTime(), b.tracked().initialTime());
-    cmp
-    (
-        "tracked.initialPosition.x",
-        a.tracked().initialPosition().x(),
-        b.tracked().initialPosition().x()
-    );
-    cmp
-    (
-        "tracked.initialPosition.y",
-        a.tracked().initialPosition().y(),
-        b.tracked().initialPosition().y()
-    );
-    cmp
-    (
-        "tracked.initialPosition.z",
-        a.tracked().initialPosition().z(),
-        b.tracked().initialPosition().z()
-    );
-    cmp
-    (
-        "tracked.currentPosition.x",
-        a.tracked().currentPosition().x(),
-        b.tracked().currentPosition().x()
-    );
-    cmp
-    (
-        "tracked.currentPosition.y",
-        a.tracked().currentPosition().y(),
-        b.tracked().currentPosition().y()
-    );
-    cmp
-    (
-        "tracked.currentPosition.z",
-        a.tracked().currentPosition().z(),
-        b.tracked().currentPosition().z()
-    );
-    cmp
-    (
-        "tracked.distance.x",
-        a.tracked().distanceTravelledVector().x(),
-        b.tracked().distanceTravelledVector().x()
-    );
-    cmp
-    (
-        "tracked.distance.y",
-        a.tracked().distanceTravelledVector().y(),
-        b.tracked().distanceTravelledVector().y()
-    );
-    cmp
-    (
-        "tracked.distance.z",
-        a.tracked().distanceTravelledVector().z(),
-        b.tracked().distanceTravelledVector().z()
-    );
-    cmp("tracked.msd", a.tracked().meanSquaredDisplacementVector().x(),
-        b.tracked().meanSquaredDisplacementVector().x());
-    cmp("tracked.msd.y", a.tracked().meanSquaredDisplacementVector().y(),
-        b.tracked().meanSquaredDisplacementVector().y());
-    cmp("tracked.msd.z", a.tracked().meanSquaredDisplacementVector().z(),
-        b.tracked().meanSquaredDisplacementVector().z());
-
-    return nDiff;
 }
 
 
