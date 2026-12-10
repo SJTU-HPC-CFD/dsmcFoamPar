@@ -1,0 +1,761 @@
+diff --git a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+index 1080d9ed..9c76a797 100644
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+@@ -292,6 +292,86 @@ static void checkMigrationPacketEnd(ISpanStream& is, const label recvBytes)
+ }
+ 
+ 
++// Counts on the wire are wide. MPI byte counts and Foam buffer sizes are not.
++template<class Count>
++static label checkedMpiByteCount
++(
++    const Count nRecords,
++    const std::uint64_t recordBytes,
++    const char* route,
++    const label peer
++)
++{
++    const std::uint64_t limit = std::min<std::uint64_t>
++        (labelMax, std::numeric_limits<int>::max());
++    if (nRecords < Count(0) || !recordBytes || std::uint64_t(nRecords) > limit/recordBytes)
++    {
++        FatalErrorInFunction << "Invalid MPI byte count on " << route
++            << " for rank " << peer << " (records " << std::to_string(nRecords).c_str()
++            << ", record bytes " << std::to_string(recordBytes).c_str() << ")"
++            << abort(FatalError);
++    }
++    return label(std::uint64_t(nRecords)*recordBytes);
++}
++
++
++static void checkMpiCall(int rc, const char* route, label peer)
++{
++    if (rc != MPI_SUCCESS)
++    {
++        FatalErrorInFunction << "MPI failure on " << route << " (peer " << peer
++            << ", rc " << rc << ")" << abort(FatalError);
++    }
++}
++
++
++static void checkMpiWaitall
++(
++    int rc, const MPI_Status* statuses, label count, const char* route
++)
++{
++    if (rc == MPI_ERR_IN_STATUS)
++    {
++        Ostream& error = FatalErrorInFunction;
++        error << "MPI_Waitall on " << route << " rc " << rc;
++        for (label k = 0; k < count; ++k)
++        {
++            if (statuses[k].MPI_ERROR != MPI_SUCCESS)
++            {
++                error << " (request " << k << ", rc " << statuses[k].MPI_ERROR << ")";
++            }
++        }
++        error << abort(FatalError);
++    }
++    checkMpiCall(rc, route, -1);
++}
++
++
++static void waitMigrationRequests(UList<MPI_Request>& requests, const char* route)
++{
++    List<MPI_Status> statuses(requests.size());
++    const int rc = MPI_Waitall(requests.size(), requests.data(), statuses.data());
++    checkMpiWaitall(rc, statuses.data(), requests.size(), route);
++}
++
++
++static void checkMigrationRecvCount
++(
++    const MPI_Status& status, MPI_Datatype dtype, int expectedCount,
++    label peer, const char* route
++)
++{
++    int actual = MPI_UNDEFINED;
++    checkMpiCall(MPI_Get_count(&status, dtype, &actual), route, peer);
++    if (actual != expectedCount)
++    {
++        FatalErrorInFunction << "MPI header count mismatch on " << route
++            << " from rank " << peer << " (announced " << expectedCount
++            << ", received " << actual << ")" << abort(FatalError);
++    }
++}
++
++
+ static void checkMigrationRecvBytes
+ (
+     const MPI_Status& status,
+@@ -1580,18 +1660,23 @@ void dsmcReplicatedMesh::rebuildMyCells()
+         {
+             #ifdef _OPENMP
+             const label tid = omp_get_thread_num();
++            const label team = omp_get_num_threads();
+             #else
+             const label tid = 0;
++            const label team = 1;
+             #endif
+-            label count = 0;
+-            for (label cellI = threadBegin[tid]; cellI < threadBegin[tid + 1]; ++cellI)
++            for (label slice = tid; slice < nT; slice += team)
+             {
+-                if (cellOwner_[cellI] == myRank_)
++                label count = 0;
++                for (label cellI = threadBegin[slice]; cellI < threadBegin[slice + 1]; ++cellI)
+                 {
+-                    ++count;
++                    if (cellOwner_[cellI] == myRank_)
++                    {
++                        ++count;
++                    }
+                 }
++                threadCounts[slice] = count;
+             }
+-            threadCounts[tid] = count;
+         }
+ 
+         List<label> threadStart(nT + 1, 0);
+@@ -1605,15 +1690,24 @@ void dsmcReplicatedMesh::rebuildMyCells()
+         {
+             #ifdef _OPENMP
+             const label tid = omp_get_thread_num();
++            const label team = omp_get_num_threads();
+             #else
+             const label tid = 0;
++            const label team = 1;
+             #endif
+-            label idx = threadStart[tid];
+-            for (label cellI = threadBegin[tid]; cellI < threadBegin[tid + 1]; ++cellI)
++            for (label slice = tid; slice < nT; slice += team)
+             {
+-                if (cellOwner_[cellI] == myRank_)
++                label idx = threadStart[slice];
++                for (label cellI = threadBegin[slice]; cellI < threadBegin[slice + 1]; ++cellI)
++                {
++                    if (cellOwner_[cellI] == myRank_)
++                    {
++                        myCells_[idx++] = cellI;
++                    }
++                }
++                if (idx != threadStart[slice + 1])
+                 {
+-                    myCells_[idx++] = cellI;
++                    FatalErrorInFunction << "Cell slice fill mismatch " << slice << abort(FatalError);
+                 }
+             }
+         }
+@@ -6774,16 +6868,21 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+     {
+         #ifdef _OPENMP
+         const label tid = omp_get_thread_num();
++        const label team = omp_get_num_threads();
+         #else
+         const label tid = 0;
++        const label team = 1;
+         #endif
+-        const I64 b = (nSeq*(I64)tid)/(I64)nT;
+-        const I64 e = (nSeq*(I64)(tid + 1))/(I64)nT;
+-        List<I64>& c = thrCnt[tid];
+-        for (I64 i = b; i < e; ++i)
++        for (label slice = tid; slice < nT; slice += team)
+         {
+-            dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
+-            ++c[cellOwner_[p->cell()]];
++            const I64 b = (nSeq*(I64)slice)/(I64)nT;
++            const I64 e = (nSeq*(I64)(slice + 1))/(I64)nT;
++            List<I64>& c = thrCnt[slice];
++            for (I64 i = b; i < e; ++i)
++            {
++                dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
++                ++c[cellOwner_[p->cell()]];
++            }
+         }
+     }
+     List<I64> outCount(nP, 0L);
+@@ -6852,6 +6951,8 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+     DynamicList<dsmcParcel*> kept;
+     kept.setCapacity(label(nKept + nRecvTotal));
+     kept.setSize(label(nKept));
++    // Reuse the outgoing count slots for immutable end offsets during the prefix sum.
++    List<List<I64>>& thrEnd = thrCnt;
+     List<List<I64>> thrOff(nT);
+     List<I64> thrKeptOff(nT, 0L);
+     {
+@@ -6864,6 +6965,7 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+             {
+                 thrOff[t][d] = run[d];
+                 run[d] += thrCnt[t][d];
++                if (d != myRank_) thrEnd[t][d] = run[d];
+             }
+             thrKeptOff[t] = keptRun;
+             keptRun += thrCnt[t][myRank_];
+@@ -6873,24 +6975,41 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+     {
+         #ifdef _OPENMP
+         const label tid = omp_get_thread_num();
++        const label team = omp_get_num_threads();
+         #else
+         const label tid = 0;
++        const label team = 1;
+         #endif
+-        const I64 b = (nSeq*(I64)tid)/(I64)nT;
+-        const I64 e = (nSeq*(I64)(tid + 1))/(I64)nT;
+-        List<I64>& off = thrOff[tid];
+-        I64 keptI = thrKeptOff[tid];
+-        for (I64 i = b; i < e; ++i)
++        for (label slice = tid; slice < nT; slice += team)
+         {
+-            dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
+-            const label dst = cellOwner_[p->cell()];
+-            if (dst == myRank_)
++            const I64 b = (nSeq*(I64)slice)/(I64)nT;
++            const I64 e = (nSeq*(I64)(slice + 1))/(I64)nT;
++            List<I64>& off = thrOff[slice];
++            I64 keptI = thrKeptOff[slice];
++            for (I64 i = b; i < e; ++i)
+             {
+-                kept[label(keptI++)] = p;
++                dsmcParcel* p = (i < n1) ? (*seq1)[label(i)] : (*seq2)[label(i - n1)];
++                const label dst = cellOwner_[p->cell()];
++                if (dst == myRank_)
++                {
++                    kept[label(keptI++)] = p;
++                }
++                else
++                {
++                    outList[dst][label(off[dst]++)] = p;
++                }
+             }
+-            else
++            if (keptI != thrKeptOff[slice] + thrCnt[slice][myRank_])
+             {
+-                outList[dst][label(off[dst]++)] = p;
++                FatalErrorInFunction << "Batched kept count mismatch in slice " << slice << abort(FatalError);
++            }
++            for (label d = 0; d < nP; ++d)
++            {
++                if (d != myRank_ && off[d] != thrEnd[slice][d])
++                {
++                    FatalErrorInFunction << "Batched fill mismatch in slice " << slice
++                        << " for rank " << d << abort(FatalError);
++                }
+             }
+         }
+     }
+@@ -6903,7 +7022,7 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+     List<I64> cursor(nP, 0L), delCursor(nP, 0L), recvCum(nP, 0L);
+     List<std::int64_t> cnt(nP, std::int64_t(0)), rcnt(nP, std::int64_t(0));
+     DynamicList<MPI_Request> recvReqs, sendReqs;
+-    DynamicList<label> recvSrc;
++    DynamicList<label> recvSrc, expectedBytes;
+     I64 nRecv = 0;
+     I64 stagePeak = 0;
+     double tPack = 0, tWait = 0, tUnpack = 0, tAppend = 0, tCount = 0;
+@@ -6989,8 +7108,8 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+                 if (!incoming[src]) continue;
+                 List<char> buffer(incoming[src]);
+                 MPI_Status status{};
+-                MPI_Recv(buffer.data(), incoming[src], MPI_BYTE, src, 4101,
+-                    MPI_COMM_WORLD, &status);
++                checkMpiCall(MPI_Recv(buffer.data(), incoming[src], MPI_BYTE, src, 4101,
++                    MPI_COMM_WORLD, &status), "extended-dlb", src);
+                 checkMigrationRecvBytes(status, incoming[src], src, "extended-dlb");
+                 ISpanStream is(buffer.cdata(), incoming[src]);
+                 for (label j = 0; j < rcnt[src]; ++j)
+@@ -7005,27 +7124,30 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+                 nRecv += rcnt[src];
+             }
+             if (sendReqs.size())
+-                MPI_Waitall(sendReqs.size(), sendReqs.data(), MPI_STATUSES_IGNORE);
++                waitMigrationRequests(sendReqs, "extended-dlb");
+         }
+         else
+         {
+             // receives first (no unexpected messages)
+             recvReqs.clear();
+             recvSrc.clear();
++            expectedBytes.clear();
+             for (label s = 0; s < nP; ++s)
+             {
+-                if (s != myRank_ && rcnt[s] > 0)
++                const label bytes = checkedMpiByteCount(rcnt[s], recBytes, "batched-flat", s);
++                if (s != myRank_ && bytes > 0)
+                 {
+                     recvThis += rcnt[s];
+                     s3Ensure(recvBuf[s], label(rcnt[s]));
+                     MPI_Request rq;
+-                    MPI_Irecv
++                    checkMpiCall(MPI_Irecv
+                     (
+-                        recvBuf[s].data(), int(rcnt[s]*recBytes), MPI_BYTE, s,
++                        recvBuf[s].data(), bytes, MPI_BYTE, s,
+                         4101, MPI_COMM_WORLD, &rq
+-                    );
++                    ), "batched-flat", s);
+                     recvReqs.append(rq);
+                     recvSrc.append(s);
++                    expectedBytes.append(bytes);
+                 }
+             }
+ 
+@@ -7034,7 +7156,8 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+             sendReqs.clear();
+             for (label d = 0; d < nP; ++d)
+             {
+-                if (cnt[d] > 0)
++                const label bytes = checkedMpiByteCount(cnt[d], recBytes, "batched-flat", d);
++                if (bytes > 0)
+                 {
+                     s3Ensure(sendBuf[d], label(cnt[d]));
+                     const I64 base = cursor[d];
+@@ -7047,11 +7170,11 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+                         ol[label(base + j)]->packTransfer(sb[label(j)]);
+                     }
+                     MPI_Request rq;
+-                    MPI_Isend
++                    checkMpiCall(MPI_Isend
+                     (
+-                        sendBuf[d].data(), int(cnt[d]*recBytes), MPI_BYTE, d,
++                        sendBuf[d].data(), bytes, MPI_BYTE, d,
+                         4101, MPI_COMM_WORLD, &rq
+-                    );
++                    ), "batched-flat", d);
+                     sendReqs.append(rq);
+                 }
+             }
+@@ -7086,7 +7209,12 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+             std::vector<MPI_Status> rst(size_t(recvReqs.size()) + 1);
+             if (recvReqs.size() > 0)
+             {
+-                MPI_Waitall(recvReqs.size(), recvReqs.data(), rst.data());
++                const int rc = MPI_Waitall(recvReqs.size(), recvReqs.data(), rst.data());
++                checkMpiWaitall(rc, rst.data(), recvReqs.size(), "batched-flat");
++                forAll(recvSrc, k)
++                {
++                    checkMigrationRecvBytes(rst[k], expectedBytes[k], recvSrc[k], "batched-flat");
++                }
+             }
+             tWait += std::chrono::duration<double>(clk::now() - tw0).count();
+             for (label k = 0; k < recvSrc.size(); ++k)
+@@ -7126,7 +7254,7 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+             if (sendReqs.size() > 0)
+             {
+                 const auto tw1 = clk::now();
+-                MPI_Waitall(sendReqs.size(), sendReqs.data(), MPI_STATUSES_IGNORE);
++                waitMigrationRequests(sendReqs, "batched-flat");
+                 tWait += std::chrono::duration<double>(clk::now() - tw1).count();
+             }
+         }
+@@ -7396,7 +7524,7 @@ void dsmcReplicatedMesh::migrateParticlesByCellOwner()
+     migrateByOwner(false);
+ }
+ 
+-void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
++void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+ {
+     if (!active_) return;
+     // mem24 S3 option A: only the DLB migration may take the batched path;
+@@ -7503,6 +7631,14 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+                 const labelList& orderedOffsets =
+                     cloud_.moveOrderedThreadOffsets();
++                const bool useOffsets = !occ && orderedOffsets.size() == moveThreads + 1
++                    && orderedOffsets.first() == 0 && orderedOffsets.last() == ordered.size()
++                    && std::is_sorted(orderedOffsets.begin(), orderedOffsets.end());
++                auto boundary = [&](label slice) -> label
++                {
++                    return useOffsets ? orderedOffsets[slice]
++                        : label(std::int64_t(slice)*ordered.size()/moveThreads);
++                };
+                 List<labelList> threadDestinationCounts(moveThreads);
+                 List<labelList> threadDestinationOffsets(moveThreads);
+                 labelList threadKeptCounts(moveThreads, 0);
+@@ -7517,31 +7653,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 #pragma omp parallel num_threads(moveThreads)
+                 {
+                     const label team = omp_get_num_threads();
+-                    const label slices = outputFallback ? moveThreads : team;
+-                    for (label threadI=omp_get_thread_num(); threadI<slices; threadI+=team)
++                    for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
+                     {
+-                        const label begin =
+-                            !occ && orderedOffsets.size() == moveThreads + 1
+-                          ? orderedOffsets[threadI]
+-                          : label
+-                            (
+-                                (
+-                                    static_cast<long long>(threadI)
+-                                  * static_cast<long long>(ordered.size())
+-                                )
+-                              / static_cast<long long>(moveThreads)
+-                            );
+-                        const label end =
+-                            !occ && orderedOffsets.size() == moveThreads + 1
+-                          ? orderedOffsets[threadI + 1]
+-                          : label
+-                            (
+-                                (
+-                                    static_cast<long long>(threadI + 1)
+-                                  * static_cast<long long>(ordered.size())
+-                                )
+-                              / static_cast<long long>(moveThreads)
+-                            );
++                        const label begin = boundary(threadI);
++                        const label end = boundary(threadI + 1);
+                         labelList& destinationCounts =
+                             threadDestinationCounts[threadI];
+ 
+@@ -7603,6 +7718,8 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                     }
+                 }
+ 
++                // Counts have been consumed. Retain each exclusive end in the same storage.
++                List<labelList>& threadDestinationEnds = threadDestinationCounts;
+                 labelList destinationOffset(nProcs_, 0);
+                 for (label dst = 0; dst < nProcs_; ++dst)
+                 {
+@@ -7610,8 +7727,8 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                     {
+                         threadDestinationOffsets[threadI][dst] =
+                             destinationOffset[dst];
+-                        destinationOffset[dst] +=
+-                            threadDestinationCounts[threadI][dst];
++                        destinationOffset[dst] += threadDestinationCounts[threadI][dst];
++                        threadDestinationEnds[threadI][dst] = destinationOffset[dst];
+                     }
+                 }
+ 
+@@ -7624,31 +7741,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 #pragma omp parallel num_threads(moveThreads)
+                 {
+                     const label team = omp_get_num_threads();
+-                    const label slices = outputFallback ? moveThreads : team;
+-                    for (label threadI=omp_get_thread_num(); threadI<slices; threadI+=team)
++                    for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
+                     {
+-                        const label begin =
+-                            !occ && orderedOffsets.size() == moveThreads + 1
+-                          ? orderedOffsets[threadI]
+-                          : label
+-                            (
+-                                (
+-                                    static_cast<long long>(threadI)
+-                                  * static_cast<long long>(ordered.size())
+-                                )
+-                              / static_cast<long long>(moveThreads)
+-                            );
+-                        const label end =
+-                            !occ && orderedOffsets.size() == moveThreads + 1
+-                          ? orderedOffsets[threadI + 1]
+-                          : label
+-                            (
+-                                (
+-                                    static_cast<long long>(threadI + 1)
+-                                  * static_cast<long long>(ordered.size())
+-                                )
+-                              / static_cast<long long>(moveThreads)
+-                            );
++                        const label begin = boundary(threadI);
++                        const label end = boundary(threadI + 1);
+                         labelList& destinationOffsets =
+                             threadDestinationOffsets[threadI];
+                         label keptI = threadKeptOffsets[threadI];
+@@ -7671,6 +7767,21 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                                 kept[keptI++] = pPtr;
+                             }
+                         }
++                        if (keptI != threadKeptOffsets[threadI + 1]
++                         || deleteI != threadDeleteOffsets[threadI + 1])
++                        {
++                            FatalErrorInFunction << "Owner fill mismatch in slice "
++                                << threadI << abort(FatalError);
++                        }
++                        for (label dst = 0; dst < nProcs_; ++dst)
++                        {
++                            if (dst != myRank_ && destinationOffsets[dst] !=
++                                threadDestinationEnds[threadI][dst])
++                            {
++                                FatalErrorInFunction << "Owner destination mismatch in slice "
++                                    << threadI << " for rank " << dst << abort(FatalError);
++                            }
++                        }
+                     }
+                 }
+ 
+@@ -7844,16 +7955,17 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 const std::uint64_t nChunk =
+                     remaining < chunkLimit ? remaining : chunkLimit;
+                 MPI_Request req;
+-                MPI_Isend
++                const label bytes = checkedMpiByteCount(nChunk, sizeof(dsmcParcel::TransferData), "flat-owner", dst);
++                checkMpiCall(MPI_Isend
+                 (
+                     sendTD[dst].data() + label(offset),
+-                    int(nChunk*sizeof(dsmcParcel::TransferData)),
++                    bytes,
+                     MPI_BYTE,
+                     dst,
+                     101,
+                     MPI_COMM_WORLD,
+                     &req
+-                );
++                ), "flat-owner", dst);
+                 sendReqs.append(req);
+                 offset += nChunk;
+             }
+@@ -7862,13 +7974,9 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+ 
+         const std::uint64_t chunkLimit =
+             static_cast<std::uint64_t>(maxChunkRecords);
+-        const label recvChunkRecords =
+-            label
+-            (
+-                maxIncomingRecords < chunkLimit
+-              ? maxIncomingRecords
+-              : chunkLimit
+-            );
++        const std::uint64_t capacity = std::min(maxIncomingRecords, chunkLimit);
++        checkedMpiByteCount(capacity, recordBytes, "flat-owner", -1);
++        const label recvChunkRecords = label(capacity);
+         recvChunks[0].setSize(recvChunkRecords);
+         recvChunks[1].setSize(recvChunkRecords);
+         List<dsmcParcel*> received(recvChunkRecords);
+@@ -7878,6 +7986,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+             MPI_REQUEST_NULL
+         };
+         std::uint64_t postedRecords[2] = {0, 0};
++        label postedBytes[2] = {0, 0};
+ 
+         for (label src = 0; src < nProcs_; ++src)
+         {
+@@ -7895,16 +8004,17 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 const std::uint64_t nChunk =
+                     remaining < chunkLimit ? remaining : chunkLimit;
+                 postedRecords[slot] = nChunk;
+-                MPI_Irecv
++                postedBytes[slot] = checkedMpiByteCount(nChunk, recordBytes, "flat-owner", src);
++                checkMpiCall(MPI_Irecv
+                 (
+                     recvChunks[slot].data(),
+-                    int(nChunk*sizeof(dsmcParcel::TransferData)),
++                    postedBytes[slot],
+                     MPI_BYTE,
+                     src,
+                     101,
+                     MPI_COMM_WORLD,
+                     &recvReqs[slot]
+-                );
++                ), "flat-owner", src);
+                 nextRecord += nChunk;
+                 ++activeReceives;
+             }
+@@ -7914,11 +8024,9 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                 const label completedSlot = expectedSlot;
+                 const auto tChunkWaitStart =
+                     std::chrono::steady_clock::now();
+-                MPI_Wait
+-                (
+-                    &recvReqs[completedSlot],
+-                    MPI_STATUS_IGNORE
+-                );
++                MPI_Status recvStatus;
++                checkMpiCall(MPI_Wait(&recvReqs[completedSlot], &recvStatus), "flat-owner", src);
++                checkMigrationRecvBytes(recvStatus, postedBytes[completedSlot], src, "flat-owner");
+                 chunkWaitWall += std::chrono::duration<scalar>
+                 (
+                     std::chrono::steady_clock::now() - tChunkWaitStart
+@@ -7992,16 +8100,17 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+                     const std::uint64_t nNextChunk =
+                         remaining < chunkLimit ? remaining : chunkLimit;
+                     postedRecords[completedSlot] = nNextChunk;
+-                    MPI_Irecv
++                    postedBytes[completedSlot] = checkedMpiByteCount(nNextChunk, recordBytes, "flat-owner", src);
++                    checkMpiCall(MPI_Irecv
+                     (
+                         recvChunks[completedSlot].data(),
+-                        int(nNextChunk*sizeof(dsmcParcel::TransferData)),
++                        postedBytes[completedSlot],
+                         MPI_BYTE,
+                         src,
+                         101,
+                         MPI_COMM_WORLD,
+                         &recvReqs[completedSlot]
+-                    );
++                    ), "flat-owner", src);
+                     nextRecord += nNextChunk;
+                 }
+                 else
+@@ -8018,12 +8127,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+         {
+             const auto tSendWaitStart =
+                 std::chrono::steady_clock::now();
+-            MPI_Waitall
+-            (
+-                sendReqs.size(),
+-                sendReqs.data(),
+-                MPI_STATUSES_IGNORE
+-            );
++            waitMigrationRequests(sendReqs, "flat-owner");
+             chunkWaitWall += std::chrono::duration<scalar>
+             (
+                 std::chrono::steady_clock::now() - tSendWaitStart
+@@ -8344,10 +8448,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+         // Exchange data
+         recvBuf.setSize(recvSize);
+         MPI_Status status{};
+-        MPI_Sendrecv(
++        checkMpiCall(MPI_Sendrecv(
+             sendBufs[peer].data(), sendSize, MPI_BYTE, peer, 2,
+             recvBuf.data(), recvSize, MPI_BYTE, peer, 2,
+-            MPI_COMM_WORLD, &status);
++            MPI_COMM_WORLD, &status), "regular-2rank", peer);
+         checkMigrationRecvBytes(status, recvSize, peer, "regular-2rank");
+ 
+         // Deserialize
+@@ -8418,7 +8522,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool outputFallback)
+         }
+         List<MPI_Status> statuses(allReqs.size());
+         if (allReqs.size() > 0)
+-            MPI_Waitall(allReqs.size(), allReqs.data(), statuses.data());
++        {
++            const int rc = MPI_Waitall(allReqs.size(), allReqs.data(), statuses.data());
++            checkMpiWaitall(rc, statuses.data(), allReqs.size(), "regular-multi");
++        }
+ 
+         label reqIdx = 0;
+         for (label i = 0; i < nProcs_; ++i)
+@@ -8777,7 +8884,8 @@ void dsmcReplicatedMesh::migrateFinish()
+     if (asyncReqs_.size() > 0)
+     {
+         List<MPI_Status> statuses(asyncReqs_.size());
+-        MPI_Waitall(asyncReqs_.size(), asyncReqs_.data(), statuses.data());
++        const int rc = MPI_Waitall(asyncReqs_.size(), asyncReqs_.data(), statuses.data());
++        checkMpiWaitall(rc, statuses.data(), asyncReqs_.size(), "async");
+ 
+         if (asyncRecvSize_ > 0)
+         {
+@@ -8883,7 +8991,7 @@ void dsmcReplicatedMesh::updateParticleCounts()
+         // overlapped the collective's convergence.  Note the wait may
+         // have moved rather than vanished — judge by total_loop.
+         const auto tUpcWait0 = std::chrono::steady_clock::now();
+-        MPI_Wait(&dsmcCountsReq_, MPI_STATUS_IGNORE);
++        checkMpiCall(MPI_Wait(&dsmcCountsReq_, MPI_STATUS_IGNORE), "particle-counts", -1);
+         dsmcMigUpcWaitWall_ +=
+             std::chrono::duration<scalar>
+             (std::chrono::steady_clock::now() - tUpcWait0).count();
+@@ -9262,27 +9370,23 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+                 const std::uint64_t nChunk =
+                     remaining < chunkLimit ? remaining : chunkLimit;
+                 MPI_Request req;
+-                MPI_Isend
++                const label bytes = checkedMpiByteCount(nChunk, sizeof(dsmcParcel::TransferData), "flat-gather", 0);
++                checkMpiCall(MPI_Isend
+                 (
+                     sendTD.data() + label(offset),
+-                    int(nChunk*sizeof(dsmcParcel::TransferData)),
++                    bytes,
+                     MPI_BYTE,
+                     0,
+                     11,
+                     MPI_COMM_WORLD,
+                     &req
+-                );
++                ), "flat-gather", 0);
+                 sendReqs.append(req);
+                 offset += nChunk;
+             }
+             if (sendReqs.size() > 0)
+             {
+-                MPI_Waitall
+-                (
+-                    sendReqs.size(),
+-                    sendReqs.data(),
+-                    MPI_STATUSES_IGNORE
+-                );
++                waitMigrationRequests(sendReqs, "flat-gather");
+             }
+ 
+             cloud_.clear();
+@@ -9292,7 +9396,8 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+             for (label src = 1; src < nProcs_; ++src)
+             {
+                 std::uint64_t recvBytes = 0;
+-                MPI_Recv
++                MPI_Status headerStatus;
++                checkMpiCall(MPI_Recv
+                 (
+                     &recvBytes,
+                     1,
+@@ -9300,8 +9405,9 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+                     src,
+                     10,
+                     MPI_COMM_WORLD,
+-                    MPI_STATUS_IGNORE
+-                );
++                    &headerStatus
++                ), "flat-gather", src);
++                checkMigrationRecvCount(headerStatus, MPI_UINT64_T, 1, src, "flat-gather");
+ 
+                 const std::uint64_t recordBytes =
+                     static_cast<std::uint64_t>
+@@ -9329,11 +9435,9 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+                     );
+                 const std::uint64_t chunkLimit =
+                     static_cast<std::uint64_t>(maxChunkRecords);
+-                const label recvChunkRecords =
+-                    label
+-                    (
+-                        nRecords < chunkLimit ? nRecords : chunkLimit
+-                    );
++                const std::uint64_t capacity = std::min(nRecords, chunkLimit);
++                checkedMpiByteCount(capacity, recordBytes, "flat-gather", src);
++                const label recvChunkRecords = label(capacity);
+                 List<dsmcParcel::TransferData> recvChunk(recvChunkRecords);
+                 while (receivedRecords < nRecords)
+                 {
+@@ -9342,17 +9446,20 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+                     const std::uint64_t nChunk =
+                         remaining < chunkLimit ? remaining : chunkLimit;
+                     MPI_Request req;
+-                    MPI_Irecv
++                    const label bytes = checkedMpiByteCount(nChunk, recordBytes, "flat-gather", src);
++                    checkMpiCall(MPI_Irecv
+                     (
+                         recvChunk.data(),
+-                        int(nChunk*sizeof(dsmcParcel::TransferData)),
++                        bytes,
+                         MPI_BYTE,
+                         src,
+                         11,
+                         MPI_COMM_WORLD,
+                         &req
+-                    );
+-                    MPI_Wait(&req, MPI_STATUS_IGNORE);
++                    ), "flat-gather", src);
++                    MPI_Status recvStatus;
++                    checkMpiCall(MPI_Wait(&req, &recvStatus), "flat-gather", src);
++                    checkMigrationRecvBytes(recvStatus, bytes, src, "flat-gather");
+ 
+                     for (std::uint64_t i = 0; i < nChunk; ++i)
+                     {
+@@ -9406,12 +9513,15 @@ void dsmcReplicatedMesh::gatherParcelsToRank0()
+         for (label src = 1; src < nProcs_; ++src)
+         {
+             label recvSize = 0;
+-            MPI_Recv(&recvSize, 1, MPI_INT, src, 10, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
++            MPI_Status headerStatus;
++            checkMpiCall(MPI_Recv(&recvSize, 1, MPI_INT, src, 10, MPI_COMM_WORLD, &headerStatus),
++                "gather-master", src);
++            checkMigrationRecvCount(headerStatus, MPI_INT, 1, src, "gather-master");
+             if (recvSize > 0)
+             {
+                 List<char> recvBuf(recvSize);
+                 MPI_Status status{};
+-                MPI_Recv(recvBuf.data(), recvSize, MPI_BYTE, src, 11, MPI_COMM_WORLD, &status);
++                checkMpiCall(MPI_Recv(recvBuf.data(), recvSize, MPI_BYTE, src, 11, MPI_COMM_WORLD, &status), "gather-master", src);
+                 checkMigrationRecvBytes(status, recvSize, src, "gather-master");
+                 ISpanStream is(recvBuf.data(), recvSize, IOstream::BINARY);
+                 const label nRecvParcels =

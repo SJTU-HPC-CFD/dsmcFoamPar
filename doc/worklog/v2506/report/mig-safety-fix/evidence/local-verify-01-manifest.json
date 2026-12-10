@@ -1,0 +1,109 @@
+{
+  "run_id": "local-verify-01",
+  "plan_version": "v1.0-frozen",
+  "contract_path": "doc/worklog/v2506/plan/mig-safety-fix/20261210-mig-safety-fix.md",
+  "git_head": "162f8b139c6ce7e3d59e89386e7f73ddd8d19051",
+  "state": "collected",
+  "verdict": "PASS",
+  "baseline_lib_sha256": "2d3dd6d7e5d132399e23d4a140f14a48c9f14c82160c0bcc390d935d2141392d",
+  "fixed_lib_sha256": "c9d2e4344a932e59fb22e58440a6adc2a4e4b65285a8aca69ed5deec9cbeff6d",
+  "det_processor_files": {
+    "baseline": 400,
+    "fixed": 400,
+    "byte_identical": 210
+  },
+  "checks_passed": 18,
+  "checks_total": 18,
+  "checks": [
+    {
+      "id": "bin_sha_distinct",
+      "pass": true,
+      "detail": "baseline=2d3dd6d7e5d1 fixed=c9d2e4344a93"
+    },
+    {
+      "id": "ldd_baseline_loaded",
+      "pass": true,
+      "detail": "libdsmcFoam+.so => /home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/results/mig-safety-fix-20261210/local-verify-01/../baseline-bin/libdsmcFoam+.so (0x000076c4b1000000)"
+    },
+    {
+      "id": "ldd_fixed_loaded",
+      "pass": true,
+      "detail": "libdsmcFoam+.so => /home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so (0x0000783894c00000)"
+    },
+    {
+      "id": "t1_300step_regression",
+      "pass": true,
+      "detail": "base(N=1957790,E=1.961990e-03) vs fixed(N=1958040,E=1.962587e-03) dN=0.0128% dE=0.0304%"
+    },
+    {
+      "id": "t1_processor_write_conservation",
+      "pass": true,
+      "detail": "base(N=1316173,E=1.519501e-03) vs fixed(N=1316162,E=1.519495e-03) dN=0.00084% dE=0.00044% files=400/400 (byte_eq=210/400; non-deterministic OMP/inflow RNG verified by same-binary repeat 1316160 vs 1316154)"
+    },
+    {
+      "id": "t2_baseline_shrink2_fails",
+      "pass": true,
+      "detail": "rc=1 probes=8 fatal=['[0] --> FOAM FATAL ERROR:']"
+    },
+    {
+      "id": "t2_fixed_shrink2_passes",
+      "pass": true,
+      "detail": "N=1316159 vs ref 1316164 (dN=0.00038% dE=0.00160%)"
+    },
+    {
+      "id": "t2_baseline_shrink1_fails",
+      "pass": true,
+      "detail": "rc=1 probes=8"
+    },
+    {
+      "id": "t2_fixed_shrink1_passes",
+      "pass": true,
+      "detail": "N=1316180 vs ref 1316164 (dN=0.00122% dE=0.00039%)"
+    },
+    {
+      "id": "t2_batched_shrink2_passes",
+      "pass": true,
+      "detail": "iters=32 N=1382182 tag4101_probes=4"
+    },
+    {
+      "id": "t3_owner_normal",
+      "pass": true,
+      "detail": "iters=3 N=1313818 tag101_probes=4"
+    },
+    {
+      "id": "t3_owner_short_intercept",
+      "pass": true,
+      "detail": "rc=1 short_probes=4 mismatch=[{'route': 'flat-owner', 'rank': 1, 'announced': 75480, 'received': 75479}]"
+    },
+    {
+      "id": "t3_batch_normal",
+      "pass": true,
+      "detail": "iters=32 N=1382184 tag4101_probes=3"
+    },
+    {
+      "id": "t3_batch_short_intercept",
+      "pass": true,
+      "detail": "rc=1 short_probes=3 mismatch=[{'route': 'batched-flat', 'rank': 0, 'announced': 4080, 'received': 4079}]"
+    },
+    {
+      "id": "t3_gather_normal",
+      "pass": true,
+      "detail": "iters=2 N=1311481 tag11_probes=3"
+    },
+    {
+      "id": "t3_gather_short_intercept",
+      "pass": true,
+      "detail": "rc=1 short_probes=3 mismatch=[{'route': 'flat-gather', 'rank': 1, 'announced': 42546960, 'received': 42546959}]"
+    },
+    {
+      "id": "t4_omp_slice_unit",
+      "pass": true,
+      "detail": "omp_slice_unit rc=0"
+    },
+    {
+      "id": "t4_comparator_negative_samples",
+      "pass": true,
+      "detail": "neg1_tampered_particles_rejected=True, neg2_missing_mismatch_rejected=True"
+    }
+  ]
+}

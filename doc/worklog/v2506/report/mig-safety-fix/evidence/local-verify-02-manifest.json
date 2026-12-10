@@ -1,0 +1,122 @@
+{
+  "run_id": "local-verify-02",
+  "plan_version": "v1.0-frozen",
+  "contract_path": "doc/worklog/v2506/plan/mig-safety-fix/20261210-mig-safety-fix.md",
+  "state": "collected",
+  "verdict": "PASS",
+  "purpose": "Exact global cellProcAddressing partition invariant (60000/60000 disjoint cells across 4 ranks) + exact per-rank parcel ownership & particle-count conservation under real OpenMP shrinkage (team=2/1 < 4) including DLB batched migration.",
+  "shrink_cases": [
+    {
+      "case": "t2-fixed-2-out",
+      "pass": true,
+      "rc": 0,
+      "solver_particles": 1316155,
+      "written_particles_sum": 1316155,
+      "exact_particle_match": true,
+      "per_rank_particles": [
+        209375,
+        355473,
+        470052,
+        281255
+      ],
+      "per_rank_owned_cells": [
+        15022,
+        15022,
+        14978,
+        14978
+      ],
+      "exact_60000_disjoint_cell_partition": true,
+      "owner_cell_overlaps": 0,
+      "parcel_global_cell_overlaps": 0,
+      "out_of_owner_parcels": 0,
+      "parcel_covered_global_cells": 60000,
+      "parcel_global_cells_ge_30000": 30000,
+      "omp_shrink_warnings": 4,
+      "batched_dlb_triggered": false
+    },
+    {
+      "case": "t2-fixed-1-out",
+      "pass": true,
+      "rc": 0,
+      "solver_particles": 1316180,
+      "written_particles_sum": 1316180,
+      "exact_particle_match": true,
+      "per_rank_particles": [
+        209376,
+        355474,
+        470057,
+        281273
+      ],
+      "per_rank_owned_cells": [
+        15022,
+        15022,
+        14978,
+        14978
+      ],
+      "exact_60000_disjoint_cell_partition": true,
+      "owner_cell_overlaps": 0,
+      "parcel_global_cell_overlaps": 0,
+      "out_of_owner_parcels": 0,
+      "parcel_covered_global_cells": 60000,
+      "parcel_global_cells_ge_30000": 30000,
+      "omp_shrink_warnings": 4,
+      "batched_dlb_triggered": false
+    },
+    {
+      "case": "t2-batch-fixed-2-out",
+      "pass": true,
+      "rc": 0,
+      "solver_particles": 1382189,
+      "written_particles_sum": 1382189,
+      "exact_particle_match": true,
+      "per_rank_particles": [
+        322836,
+        313424,
+        346446,
+        399483
+      ],
+      "per_rank_owned_cells": [
+        17716,
+        9431,
+        13468,
+        19385
+      ],
+      "exact_60000_disjoint_cell_partition": true,
+      "owner_cell_overlaps": 0,
+      "parcel_global_cell_overlaps": 0,
+      "out_of_owner_parcels": 0,
+      "parcel_covered_global_cells": 60000,
+      "parcel_global_cells_ge_30000": 30000,
+      "omp_shrink_warnings": 4,
+      "batched_dlb_triggered": true
+    }
+  ],
+  "normal_det_case": {
+    "case": "t1-det-fixed",
+    "pass": true,
+    "rc": 0,
+    "solver_particles": 1316162,
+    "written_particles_sum": 1316162,
+    "exact_particle_match": true,
+    "per_rank_particles": [
+      209383,
+      355470,
+      470035,
+      281274
+    ],
+    "per_rank_owned_cells": [
+      15022,
+      15022,
+      14978,
+      14978
+    ],
+    "exact_60000_disjoint_cell_partition": true,
+    "owner_cell_overlaps": 0,
+    "parcel_global_cell_overlaps": 0,
+    "out_of_owner_parcels": 0,
+    "parcel_covered_global_cells": 60000,
+    "parcel_global_cells_ge_30000": 30000,
+    "omp_shrink_warnings": 0,
+    "batched_dlb_triggered": false
+  }
+}
