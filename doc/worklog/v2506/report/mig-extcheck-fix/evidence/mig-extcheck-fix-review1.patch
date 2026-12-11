@@ -1,0 +1,386 @@
+diff --git a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+index 9c76a797..23c641dd 100644
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+@@ -137,6 +137,8 @@ bool dsmcCountsPosted_ = false;
+ // §35 P0: same-rank regular-migration stage accumulators.  Each is
+ // accumulated PER RANK and gathered into the report's per-rank table so
+ // the stages are addable on one rank (no cross-rank phase-max mixing).
++static double dsmcLastExtAllreduceWall_ = 0.0; // last probe, excluding the local scan
++static double dsmcMigExtCheckWall_ = 0.0;     // migration-only subset of size exchange
+ double dsmcMigClassifyWall_ = 0.0;   // ordered view + classification + offsets
+ double dsmcMigPackWall_ = 0.0;       // packTransfer into sendTD (+ kept/toDelete fill)
+ double dsmcMigRebuildWall_ = 0.0;    // moveOrdered rebuild / clear
+@@ -146,7 +148,7 @@ double dsmcMigSendBytes_ = 0.0;      // sum over steps
+ double dsmcMigRecvBytes_ = 0.0;
+ double dsmcMigPeerCount_ = 0.0;      // sum over steps of active peers
+ double dsmcMigChunkCount_ = 0.0;     // sum over steps of chunks processed
+-double dsmcMigTotalWall_ = 0.0;      // sum of (tEnd - tStart) for the flat path
++double dsmcMigTotalWall_ = 0.0;      // synchronous migration parent intervals
+ // §35 P0 sub-items: unpack/append are inside deser; rebuild is inside post;
+ // upcWait happens outside the migration interval.  parcels out/in per rank.
+ double dsmcMigUnpackWall_ = 0.0;
+@@ -6799,11 +6801,13 @@ static const List<dsmcParcel*>* migrationOccupancyInput
+ // Staging memory per rank is bounded by (nProcs-1) x batch on each side.
+ void dsmcReplicatedMesh::migrateParticlesBatched()
+ {
+-    const bool extended = needsExtendedTransfer();
+     typedef dsmcParcel::TransferData TD;
+     typedef std::chrono::steady_clock clk;
+     typedef std::int64_t I64;
+     const auto tStart = clk::now();
++    const bool extended = needsExtendedTransfer();
++    const auto tExtEnd = clk::now();
++    const scalar extAllreduceWall = scalar(dsmcLastExtAllreduceWall_);
+     const label nP = nProcs_;
+     const I64 recBytes = (I64)sizeof(TD);
+     const I64 mpiMaxBytes = 2147483647L;
+@@ -7369,7 +7373,10 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+ 
+     const auto tEnd = clk::now();
+     const scalar wall = std::chrono::duration<scalar>(tEnd - tStart).count();
+-    const scalar comm = scalar(tWait + tCount);
++    const scalar comm = scalar(tWait + tCount) + extAllreduceWall;
++    dsmcMigClassifyWall_ += std::chrono::duration<scalar>(tExtEnd - tStart).count() - extAllreduceWall;
++    migrationSizeExchangeWallTime_ += extAllreduceWall;
++    dsmcMigExtCheckWall_ += extAllreduceWall;
+     migrationWallTime_ += wall;
+     dsmcMigTotalWall_ += double(wall);
+     dsmcMigPackWall_ += tPack;
+@@ -7403,6 +7410,7 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+ 
+ bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
+ {
++    dsmcLastExtAllreduceWall_ = 0.0;
+     int local = 0;
+     if (dsmcParcel::extendedColdCount() != 0)
+     {
+@@ -7417,7 +7425,10 @@ bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
+         }
+     }
+     int global = 0;
++    const auto start = std::chrono::steady_clock::now();
+     MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
++    dsmcLastExtAllreduceWall_ = std::chrono::duration<double>
++        (std::chrono::steady_clock::now() - start).count();
+     return global != 0;
+ }
+ 
+@@ -7483,6 +7494,7 @@ void dsmcReplicatedMesh::alignProcessorOutputOwners()
+     int64_t totals[2] = {out, reason ? 1 : 0};
+     const auto scanned = std::chrono::steady_clock::now();
+     MPI_Allreduce(MPI_IN_PLACE, totals, 2, MPI_INT64_T, MPI_SUM, MPI_COMM_WORLD);
++    const auto tAllreduceEnd = std::chrono::steady_clock::now();
+     const bool skip = totals[0] == 0 && totals[1] == 0;
+     std::fprintf(stdout, "sec34_p3_4a: rank=%d step=%d move=%d occ=%d complete=%d appended=%d "
+         "occSize=%d cloud=%d pending=%d ownerVersion=%d nKept=%lld nOut=%lld globalOut=%lld "
+@@ -7506,13 +7518,16 @@ void dsmcReplicatedMesh::alignProcessorOutputOwners()
+     outputMoveOrder_ = 14695981039346656037ULL;
+     for (const auto* p : occ) outputMoveOrder_ = appendOrigin(outputMoveOrder_,p->origProc(),p->origId());
+     cloud_.noteUnifyDlbOccInput();
++    const double upcBefore = dsmcMigUpcPostWall_;
+     postParticleCountsGather();
+     const auto end = std::chrono::steady_clock::now();
+     const scalar wall = std::chrono::duration<scalar>(end-start).count();
+     const scalar classify = std::chrono::duration<scalar>(scanned-start).count();
+     migrationWallTime_ += wall;
+     migrationPackWallTime_ += classify;
+-    migrationLocalPrepWallTime_ += classify;
++    migrationSizeExchangeWallTime_ += std::chrono::duration<scalar>(tAllreduceEnd - scanned).count();
++    migrationPostWallTime_ += std::chrono::duration<scalar>(end - tAllreduceEnd).count()
++        - (dsmcMigUpcPostWall_ - upcBefore);
+     dsmcMigClassifyWall_ += classify;
+     dsmcMigTotalWall_ += wall;
+     addMigrationProfileSample(wall,wall-classify);
+@@ -7544,7 +7559,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+     }
+     const auto tStart = std::chrono::steady_clock::now();
+ 
+-    if (useFlatTransfer_ && !needsExtendedTransfer())
++    const bool flat = useFlatTransfer_ && !needsExtendedTransfer();
++    const auto tExtEnd = std::chrono::steady_clock::now();
++    const scalar extAllreduceWall = useFlatTransfer_ ? scalar(dsmcLastExtAllreduceWall_) : 0;
++    if (flat)
+     {
+         // ---- Flat POD transfer path ----
+         // §36.2: bounded, persistent migration buffers.  DynamicList
+@@ -7619,7 +7637,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         );
+ 
+         // §35 P0: classify/count vs pack split (set in each branch).
+-        std::chrono::steady_clock::time_point tClassifyEnd = tStart;
++        std::chrono::steady_clock::time_point tClassifyEnd = tExtEnd;
+ 
+         if (useOrderedTraversal)
+         {
+@@ -7734,9 +7752,6 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+ 
+                 // §35 P0: classify/count ends here, the pack region begins.
+                 tClassifyEnd = std::chrono::steady_clock::now();
+-                dsmcMigClassifyWall_ +=
+-                    std::chrono::duration<scalar>
+-                    (tClassifyEnd - tStart).count();
+ 
+                 #pragma omp parallel num_threads(moveThreads)
+                 {
+@@ -7815,8 +7830,6 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         {
+             // §35 P0: the fallback path classifies and packs in one loop.
+             tClassifyEnd = std::chrono::steady_clock::now();
+-            dsmcMigClassifyWall_ +=
+-                std::chrono::duration<scalar>(tClassifyEnd - tStart).count();
+             forAllIter(Cloud<dsmcParcel>, cloud_, iter)
+             {
+                 dsmcParcel& p = iter();
+@@ -7835,6 +7848,9 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             }
+         }
+         const auto tPackEnd = std::chrono::steady_clock::now();
++        const scalar classify = std::chrono::duration<scalar>(tClassifyEnd - tStart).count()
++            - extAllreduceWall;
++        dsmcMigClassifyWall_ += classify;
+         // §35 P0: pack stage (packTransfer + kept/toDelete fill).
+         dsmcMigPackWall_ +=
+             std::chrono::duration<scalar>(tPackEnd - tClassifyEnd).count();
+@@ -8211,14 +8227,13 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         dsmcMigTotalWall_ +=
+             std::chrono::duration<scalar>(tEnd - tStart).count();   // §35 P0
+         migrationPackWallTime_ +=
+-            std::chrono::duration<scalar>(tPackEnd - tStart).count();
++            std::chrono::duration<scalar>(tPackEnd - tStart).count() - extAllreduceWall;
+         migrationLocalPrepWallTime_ +=
+             std::chrono::duration<scalar>(tLocalPrepEnd - tPackEnd).count();
+-        migrationSizeExchangeWallTime_ +=
+-            std::chrono::duration<scalar>
+-            (
+-                tSizeExchangeEnd - tLocalPrepEnd
+-            ).count();
++        const scalar sizeExchange = std::chrono::duration<scalar>(tSizeExchangeEnd - tLocalPrepEnd).count()
++            + extAllreduceWall;
++        migrationSizeExchangeWallTime_ += sizeExchange;
++        dsmcMigExtCheckWall_ += extAllreduceWall;
+         migrationRequestPostWallTime_ +=
+             std::chrono::duration<scalar>
+             (
+@@ -8232,11 +8247,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             std::chrono::duration<scalar>(tEnd - tPostEnd).count();
+         const scalar migrationWall =
+             std::chrono::duration<scalar>(tEnd - tStart).count();
+-        const scalar migrationComm =
+-            std::chrono::duration<scalar>
+-            (
+-                tSizeExchangeEnd - tLocalPrepEnd
+-            ).count()
++        const scalar migrationComm = sizeExchange
+           + std::chrono::duration<scalar>
+             (
+                 tRequestPostEnd - tSizeExchangeEnd
+@@ -8259,7 +8270,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             // the skew carries most of sizeX, the comm cost is BSP
+             // synchronisation of step-work imbalance, not data volume.
+             const scalar myPrep =
+-                std::chrono::duration<scalar>(tLocalPrepEnd - tStart).count();
++                std::chrono::duration<scalar>(tLocalPrepEnd - tStart).count() - extAllreduceWall;
+             double prepMaxD = double(myPrep);
+             MPI_Allreduce
+             (
+@@ -8272,8 +8283,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 << " sent " << nMigratedOut << " parcels, received " << nRecv
+                 << " (global " << int64Word(globalMigrated) << ")"
+                 << " wall " << std::chrono::duration<scalar>(tEnd - tStart).count() << "s"
+-                << " [classify " << std::chrono::duration<scalar>
+-                    (tClassifyEnd - tStart).count() << "s"
++                << " [classify " << classify << "s"
+                 << " pack " << std::chrono::duration<scalar>
+                     (tPackEnd - tClassifyEnd).count() << "s"
+                 << " rebuild " << std::chrono::duration<scalar>
+@@ -8287,11 +8297,9 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 << " prep " << std::chrono::duration<scalar>
+                     (tLocalPrepEnd - tPackEnd).count() << "s"
+                 << " prepMax " << prepMax << "s"
+-                << " sizeX " << std::chrono::duration<scalar>
+-                    (tSizeExchangeEnd - tLocalPrepEnd).count() << "s"
+-                << " skew "
+-                << (prepMax - std::chrono::duration<scalar>
+-                    (tLocalPrepEnd - tStart).count()) << "s"
++                << " sizeX " << sizeExchange << "s"
++                << " extCheck " << extAllreduceWall << "s"
++                << " skew " << (prepMax - myPrep) << "s"
+                 << " postReq " << std::chrono::duration<scalar>
+                     (tRequestPostEnd - tSizeExchangeEnd).count() << "s"
+                 << " wait " << chunkWaitWall << "s"
+@@ -8350,6 +8358,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             if (dstRank != myRank_) ++nSendParcels[dstRank];
+         }
+     }
++    const auto classified = std::chrono::steady_clock::now();
+     for (label i = 0; i < nProcs_; ++i)
+     {
+         if (i != myRank_)
+@@ -8426,13 +8435,14 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         }
+     }
+     sendStreams.clear();
+-    const auto t2 = std::chrono::steady_clock::now();
+ 
+     // ---- Phase 3: point-to-point exchange (no global sync) -------------------
+     // For 2 ranks: single MPI_Sendrecv for sizes, then for data.
+     // For N ranks: Alltoall sizes then Isend/Irecv data.
+     label nRecv = 0;
+     List<char> recvBuf;
++    typedef std::chrono::steady_clock clk;
++    clk::time_point sizeStart, sizeEnd, requestStart, requestEnd, waitStart, waitEnd, deserEnd;
+ 
+     if (nProcs_ == 2)
+     {
+@@ -8441,17 +8451,22 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+ 
+         // Exchange sizes (non-blocking friendly — Sendrecv doesn't require prior sync)
+         label recvSize = 0;
++        sizeStart = clk::now();
+         MPI_Sendrecv(&sendSize, 1, MPI_INT, peer, 1,
+                      &recvSize, 1, MPI_INT, peer, 1,
+                      MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+ 
++        sizeEnd = clk::now();
++
+         // Exchange data
+         recvBuf.setSize(recvSize);
+         MPI_Status status{};
++        requestStart = requestEnd = waitStart = clk::now();
+         checkMpiCall(MPI_Sendrecv(
+             sendBufs[peer].data(), sendSize, MPI_BYTE, peer, 2,
+             recvBuf.data(), recvSize, MPI_BYTE, peer, 2,
+             MPI_COMM_WORLD, &status), "regular-2rank", peer);
++        waitEnd = clk::now();
+         checkMigrationRecvBytes(status, recvSize, peer, "regular-2rank");
+ 
+         // Deserialize
+@@ -8471,14 +8486,18 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             }
+             checkMigrationPacketEnd(is, recvSize);
+         }
++        deserEnd = clk::now();
+     }
+     else
+     {
+         // Multi-rank: exchange sizes via Alltoall, then Isend/Irecv
+         labelList recvSizes(nProcs_, 0);
++        sizeStart = clk::now();
+         MPI_Alltoall(sendSizes.data(), 1, MPI_INT,
+                      recvSizes.data(), 1, MPI_INT, MPI_COMM_WORLD);
+ 
++        sizeEnd = clk::now();
++
+         label totalRecvSize = 0;
+         for (label i = 0; i < nProcs_; ++i)
+         {
+@@ -8500,6 +8519,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         }
+ 
+         DynamicList<MPI_Request> allReqs(2 * (nProcs_ - 1));
++        requestStart = clk::now();
+         for (label i = 0; i < nProcs_; ++i)
+         {
+             if (i != myRank_ && recvSizes[i] > 0)
+@@ -8520,13 +8540,16 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 allReqs.append(req);
+             }
+         }
++        requestEnd = clk::now();
+         List<MPI_Status> statuses(allReqs.size());
++        waitStart = clk::now();
+         if (allReqs.size() > 0)
+         {
+             const int rc = MPI_Waitall(allReqs.size(), allReqs.data(), statuses.data());
+             checkMpiWaitall(rc, statuses.data(), allReqs.size(), "regular-multi");
+         }
+ 
++        waitEnd = clk::now();
+         label reqIdx = 0;
+         for (label i = 0; i < nProcs_; ++i)
+         {
+@@ -8550,9 +8573,10 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 checkMigrationPacketEnd(is, recvSizes[i]);
+             }
+         }
++        deserEnd = clk::now();
+     }
+     sendBufs.clear();
+-    const auto t3 = std::chrono::steady_clock::now();
++    const auto tRebuild = clk::now();
+ 
+     // ---- Phase 4: set moveOrderedParcels_ directly (no linked-list rebuild) ---
+     if (maintainMoveOrdered && kept.size() == cloud_.size())
+@@ -8569,8 +8593,29 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+     // ---- Timing -----------------------------------------------------------------
+     const scalar migrationWall =
+         std::chrono::duration<scalar>(tEnd - tStart).count();
+-    const scalar migrationComm =
+-        std::chrono::duration<scalar>(t3 - t2).count();
++    typedef std::chrono::duration<scalar> seconds;
++    const scalar classify = seconds(classified - tStart).count() - extAllreduceWall;
++    const scalar pack = seconds(t1 - classified).count();
++    const scalar sizeX = extAllreduceWall + seconds(sizeEnd - sizeStart).count();
++    const scalar request = seconds(requestEnd - requestStart).count();
++    const scalar wait = seconds(waitEnd - waitStart).count();
++    const scalar deser = seconds(deserEnd - waitEnd).count();
++    const scalar prep = seconds(sizeStart - t1).count()
++        + seconds(requestStart - sizeEnd).count() + seconds(waitStart - requestEnd).count();
++    const scalar migrationComm = sizeX + request + wait;
++    dsmcMigClassifyWall_ += classify;
++    dsmcMigPackWall_ += pack;
++    dsmcMigTotalWall_ += migrationWall;
++    dsmcMigParcelsIn_ += nRecv;
++    dsmcMigRebuildWall_ += seconds(tEnd - tRebuild).count();
++    migrationPackWallTime_ += classify + pack;
++    migrationLocalPrepWallTime_ += prep;
++    migrationSizeExchangeWallTime_ += sizeX;
++    dsmcMigExtCheckWall_ += extAllreduceWall;
++    migrationRequestPostWallTime_ += request;
++    migrationWaitWallTime_ += wait;
++    migrationDeserializeWallTime_ += deser;
++    migrationPostWallTime_ += seconds(tEnd - deserEnd).count();
+     migrationWallTime_ += migrationWall;
+     addMigrationProfileSample(migrationWall, migrationComm);
+     ++migrationCalls_;
+@@ -8589,9 +8634,9 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+             << " sent " << nMigratedOut << " parcels, received " << nRecv
+             << " (global " << int64Word(globalMigrated) << ")"
+             << " wall " << std::chrono::duration<scalar>(tEnd - tStart).count() << "s"
+-            << " [pack " << std::chrono::duration<scalar>(t2 - t1).count() << "s"
+-            << " MPI "  << std::chrono::duration<scalar>(t3 - t2).count() << "s"
+-            << " deser "<< std::chrono::duration<scalar>(tEnd - t3).count() << "s]"
++            << " [pack " << classify + pack << "s extCheck " << extAllreduceWall << "s"
++            << " MPI "  << migrationComm << "s"
++            << " deser "<< deser << "s]"
+             << endl;
+     }
+ }
+@@ -9623,7 +9668,7 @@ void dsmcReplicatedMesh::report() const
+         scalar(0.0)
+     );
+ 
+-    const int nProfileValues = 35;
++    const int nProfileValues = 36;
+     scalar profileValues[nProfileValues] =
+     {
+         migrationWallTime_,
+@@ -9660,7 +9705,8 @@ void dsmcReplicatedMesh::report() const
+         migrationWaitWallTime_,
+         migrationDeserializeWallTime_,
+         migrationPostWallTime_,
+-        migrationCandidateGatherWallTime_
++        migrationCandidateGatherWallTime_,
++        dsmcMigExtCheckWall_
+     };
+ 
+     MPI_Allreduce
+@@ -9977,6 +10023,7 @@ void dsmcReplicatedMesh::report() const
+         << "    migration pack max [s]       = " << profileValues[27] << nl
+         << "    migration local prep max [s] = " << profileValues[28] << nl
+         << "    migration size exchange [s]  = " << profileValues[29] << nl
++        << "    migration ext-check max [s]  = " << profileValues[35] << nl
+         << "    migration request post [s]   = " << profileValues[30] << nl
+         << "    migration wait max [s]       = " << profileValues[31] << nl
+         << "    migration deserialize [s]    = " << profileValues[32] << nl
