@@ -1,0 +1,33 @@
+## Phase 1 只读预审结论
+
+**建议修订后再冻结。** 开工前先明确积分限幅、退避采样和 MPI 决策契约。500 步三档 A/B 可验收早期响应与组合净收益，稳态收敛、退避止损和统计等价需要各自的证据。本轮仅做静态核查，未改文件、编译、运行或访问远端。
+
+下文 `P` 指 `doc/worklog/v2506/plan/opt-500w-v114/20261211-phase1-dlb-ctrl.md`，`A` 指同目录的 `20261211-phase1-astra-explore.md`，`C`、`H` 指 `src/lagrangian/dsmc/replicatedMesh/` 下的 `dsmcReplicatedMesh.C`、`dsmcReplicatedMesh.H`。已核对 `a606c70e` 与 `683798b6` 的 `src/`、`applications/` 无差异。
+
+### 1. 实际调用链与关键接口
+
+1. `dsmcFoam+` 主循环 → `dsmcCloud::evolve()` → 推进 replicated mesh 步号 → `autoRebalance()`。触发入口先过 30 步门槛，再走 forced 列表或自动采样，随后过 near-end、退避和 MPI 触发同步。`applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C:213`，`src/lagrangian/dsmc/clouds/dsmcCloud.C:4484,4591`，`src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C:4860,5067–5077,5130–5187,5251–5397`
+2. `autoRebalance()` → 私有 `reassignByParMetisAdaptiveRepart(checkImbalance)` → 按当前 `cellOwner_` 构造单约束 `List<idx_t> vwgt` → 全局缩放 → `PartKway` 或 `AdaptiveRepart` → `greedyOverlap` → `AcceptCheck` → 更新 owner map。当前接口只返回 `label nChanged`，自然零换主与拒收均可返回 `0`。`src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H:242–246,255–258`，`src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C:3429–3466,3592–3672,3799–3826,4257–4307,4457–4504,4561,5414`
+3. 仅实际换主才迁移碰撞状态与粒子、更新粒子计数及 `minGap` 锚点。所有已执行尝试均重开 SAR 窗口，并在启用工作基线时更新累计 wall/wait 快照。`src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C:5444–5464,5528–5551,5572–5577,5598–5617,5680–5681`
+
+### 2. 六类反例与修订要求
+
+1. **整数权重与溢出。** 计划称总权重直接乘 `m`，沿用现有缩放即可防溢出。实际 `positiveWeight` 与 `scaleIdxWeight` 都保留零、把正值保底为 `1`，所以正常有限输入下极小正权重会丢失倍率分辨率，仍保持正值。空 cell 在 `k0=0` 时为零，在 `k0>0` 时为正。关键兼容反例是 `k0=0` 且旧比例反馈已有基线时，旧式仍受默认 `KMin=8` 夹紧，空 cell 可有权重 `8`。新式给零。大权重还会先在单项 `idx_t::max()/4` 饱和，之后才按全局和缩放，两次取整都可能抹平 rank 差异。**开工修法**：明确 `k0=0` 是允许的粒子项乘性模式还是非法配置，校验配置有限性与 `k0>=0`，规定全零总权重处理。共享实际 `vwgt` 与 profile 重建的取整路径，并回归空 cell、单粒子、单项饱和、全局缩放四类边界。`P:75–83`，`C:2050–2057,3134–3154,3213–3261,3457–3466,3543–3570,3630–3672,3894–3919`
+
+2. **控制稳定性与分区收益。** 计划称限步、死区、去均值可抑制过冲，`greedyOverlap` 可直接保留。代入默认参数，从 `x=0` 取 `W/W̄=[1.9,.7,.7,.7]`，限步后再去均值，首 rank 最终倍率约为 **1.35**，超过 `1.25`。扣均值也会移动死区项、把饱和项推出边界，二次夹紧虽能恢复边界，却会重新引入非零均值。重单元迁走后，积分仍留在旧物理 rank，下一轮该单元按新 owner 重新定价。`greedyOverlap` 保留本轮等份额分区的权重平衡，优化的是粒子重叠。它无法保证物理 rank 的下一轮响应。`AcceptCheck` 另用粒子数、`ΣN²`、cell 数和随 cell 转移的残差预测最大工作量，默认关闭。即使开启，上一窗预测收益 12 秒、估计成本 10 秒时可通过回本门，若上一窗 100 步而剩余 50 步，同速率只收回 6 秒。**开工修法**：对最终状态同时施加上下界、相对上次提交的限步和零均值约束，明确死区冻结优先级。L5 增加负载反转与迁移后再定价，验最终限幅和实际净成本。`itr=1000`、震荡幅度及实际回本均**未验证**。最小验证是冻结有效字典，在现有小算例记录连续事件的前后 owner、迁移量、分区器分支、预测与实测最大工作量。`itr` 仅传入 `AdaptiveRepart`，混合阈值以上走 `PartKway`。`P:74–97,132,139,153`，`C:3292–3296,3368–3425,3480–3509,3698–3705,3799–3826,4257–4307,4372–4459`
+
+3. **退避边界与 MPI 同步。** 计划规定装窗、跳过及探针，但 `SkipChecks=0` 未定义。现行读取会将 `0` 钳成 `1`。在 `legacyWindow` 下，`ndecps_ % sarSteps_ == 0` 才采样，进入 backOff 前就已清 `productiveTime_`，达到 `dlbSteps_` 时也清 `ndecps_`。因此 skip 之后最早隔 `sarSteps_` 再采样。`SkipChecks=6` 消耗六次通过资格和守卫的触发。若 `sarSteps_=100` 且每窗均合格，从首次 skip 到探针隔 600 步。只有 `sarSteps_=1` 且连续合格才可能逐步消耗。skip 保留 SAR 趋势和工作反馈快照。旧 `legacy` 判据还会在跳窗和探针前重复计数，探针零换主时下一次合格检查可立即重装。`legacyWindow` 采样模式与 `legacy` 退避判据须独立测试。**开工修法**：明确 `0→1` 的兼容语义及 `1→当次 skip、下次合格触发探针`。写清空闲态与跳窗态的 escalate 清零、near-end/minGap 冻结、探针拒收后记录本次 `I` 并重开采样窗。保留探针的正 `I`。forced 列表独占触发路径，L4 用固定状态回放测试清理，再用 MPI 小算例覆盖真实路径。广播必须在所有 rank 已确认的共同分支执行，应用同一动作后才可返回或进入 ParMETIS。现行 OR 可把残留的 `true` 重新提升为执行，任一 rank 提前返回则可能卡住后续 collective。新增广播计入既有通信计时。`P:49–68,136–138`，`C:2029–2034,4873–4884,5107–5187,5246–5296,5298–5432,5528–5551`
+
+4. **日志与解析器。** 计划称原 `work-feedback k:` 可打印 `k0*m` 且保持兼容。原字段是有基线时求出的加法 `kR`，旧解析器据此估算粒子项不变。`k0=0` 时新字段全零，即使粒子权重已经随 `m` 改变。现有接收门前缀实际为 `Phase C ParMETIS acceptance:`，`triggered` 行也早于 near-end 和 backOff。**验收修法**：原字段保留给 `proportional`，`integralScale` 通过 `DLB-CTRL` 输出模式、试值与已提交倍率、采样窗与工作窗、动作及 outcome。分开计数采样、触发候选、实际尝试和实际换主。旧解析器兼容性**待核实**，最小验证为用同一解析器回放历史原样、`k0=0`、skip、拒收四种样本并核对计数。`P:99–103,141–144`，`C:3224–3271,4457–4487,5176–5187,5275–5287,5392–5414`
+
+5. **500 步 A/B、计时与产物身份。** 计划估计约四次 DLB，并以 `clock 10→490` 和启动程序哈希验收。若从步 0、固定 `deltaT=5e-6` 启动，`450` 可执行，`451` 起拦截。将规则套到 Astra 摘录的历史前缀，`48x8` 保留 `75/175/275/375`，其余两档保留 `100/200/300/400`，历史第五次 `475/500/500` 均被拦。这是条件推演，两臂实际步数**未验证**。`dlbSteps=100` 只管阈值资格，SAR 可以更早触发。最小验证是归档六臂有效字典、启动摘要及逐采样/逐动作日志，至少锁定 `SARSteps`、阈值、`AcceptCheck`、`itr`、forced 列表与起点。计时按同一 Stage 的 `Iteration 490` 减 `Iteration 10`，要求两行齐全并另验 `Total Iterations=500`。终态固定粒子、能量、碰撞字段及提取位置，按逐档 `|C1−B0|/|B0|` 检查 `<0.05%`、`<0.02%`、`<0.20%`。单配对只能报告观测偏差，达标也不足以证明统计等价。无装窗时报告合格触发数与零 skip，合格机会为零时记未覆盖。两臂同时切换两个控制器，结果只归因于组合。`P:22,123–147,154`，`A:40–50`，`C:2254–2279,5130–5187,5265–5287`，`applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C:101,423–434`
+
+   **候选切换单列为上机门禁。** 站点模板加载 `$D/env.sh` 后从 `$FOAM_USER_APPBIN` 启动。远端脚本是否硬编码 `platforms`、冻结 B0 是否可直接运行均**未验证**。在同一 Slurm 作业内分臂加载环境，核对实际 `FOAM_USER_APPBIN`、`FOAM_USER_LIBBIN` 与 `LD_LIBRARY_PATH`，用目标绝对路径运行 `ldd` 和 `-help`，核对 `libdsmcFoam+.so` 等实际解析路径及 SHA。启动后在两节点各抽一个 rank 核对 `/proc/<pid>/exe` 与 `/proc/<pid>/maps`。主程序哈希不同无法证明候选库已加载。求解使用候选与冻结 B0 的独立目录及站点入口。`P:15–22,128,141`，`doc/ops/sites/bjm8.md:8,14–18,35–40`，`doc/ops/baseline.md:7–10`
+
+6. **构建目标与改动范围。** 计划的八目标是交付门禁，另有一条已确认的头文件依赖。`liblagrangianFunctionObjects` 编译的两个 DSMC 字段源均包含 `dsmcCloud.H`，后者直接包含 `dsmcReplicatedMesh.H`。**开工修法**：业务改动仍限 `H/C`，覆盖配置、状态机、分区结果与权重诊断。专项参数落独立运行目录，控制脚本遵循站点入口。检查六臂有效 `libs` 和已加载库，若使用该 function-object 库，将其加入候选重编及加载校验。远端是否加载它**未验证**，最小验证为查展开后的 `libs` 和每节点进程映射。静态证据已覆盖这一额外目标，站外自建消费者仍**待核实**。`P:107–115`，`src/functionObjects/lagrangian/Make/files:3–6`，`src/functionObjects/lagrangian/Make/options:9–10`，`src/functionObjects/lagrangian/dsmcFields/dsmcFields.C:29`，`src/functionObjects/lagrangian/dsmcFieldsStrath/dsmcFieldsStrath.C:29`，`src/lagrangian/dsmc/clouds/dsmcCloud.H:58`
+
+### 3. 构建、测试与基线门禁
+
+- **构建**：本地 `bash doc/scripts/build-dsmcFoam.sh -j 8 --with-reconstruct`。顺序为 `basic → decompose → reconstruct 库 → molecularDynamics/general → dsmc → dsmcFoam+ → dsmcInitialise+ → reconstructPar`。验六件产物各自的 `ldd` 状态与 SHA、三件程序绝对路径 `-help` 及 `VERIFY_OK`。远端走站点卡的隔离候选构建入口，在 `amd_m8_768` 计算节点编译。`doc/scripts/build-dsmcFoam.sh:96–147`，`doc/ops/baseline.md:7–10`，`doc/ops/sites/bjm8.md:14–18`
+- **回归**：复用本地 `zb-cylinder-react-validate` 300 步与不均衡多 rank 小例。计划的 `T1/T2` 未给出可复现命令，冻结前补齐算例子目录、初态标识、启动及比较器命令。保留比较器负样本。远端沿用站点 `mpirun` 模板，replicatedMesh 禁 `decomposePar` 与 `-parallel`，线程数与绑核域一致。先验 `stuck=0`、`§35 P0` 对账、MPI 状态及物理容差，再报告性能。`P:127–139`，`doc/ops/baseline.md:13–21`，`doc/ops/sites/bjm8.md:35–40,48–49`
+- **已有基线**：站点卡记录 `V-1.13.5`、`deploy-v1135-20261210` 与 Job `6482796`。历史 `base` 锚点为 `clock 10→990=3339 s`、粒子 `197,202,329`、能量 `8223.84749`、碰撞 `5,764,042`。本轮验收对照应取同作业、同初态的 500 步 `B0`。`doc/ops/sites/bjm8.md:8,18`，`doc/ops/baseline.md:23–24`，`P:124–131`

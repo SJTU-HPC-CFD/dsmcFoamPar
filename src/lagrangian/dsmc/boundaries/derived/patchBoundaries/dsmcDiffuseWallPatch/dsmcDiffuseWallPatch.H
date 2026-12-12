@@ -117,6 +117,13 @@ public:
     //- Runtime type information
     TypeName("dsmcDiffuseWallPatch");
 
+    bool validWallProperties() const;
+
+    void controlParticleFast
+    (
+        dsmcParcel&, label face, dsmcWallRng&, dsmcWallHit&
+    ) const;
+
     // Constructors
 
         //- Construct from components

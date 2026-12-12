@@ -371,6 +371,89 @@ void boundaryMeasurements::setInitialConfig()
 }
 
 
+namespace
+{
+template<class FieldType>
+bool validWallField
+(
+    const List<List<FieldType>>& field, label nSpecies, label s,
+    const polyBoundaryMesh& patches
+)
+{
+    if (field.size() != nSpecies || field[s].size() != patches.size())
+        return false;
+    forAll(patches, p)
+        if (field[s][p].size() != patches[p].size()) return false;
+    return true;
+}
+}
+
+bool boundaryMeasurements::validWallStorage() const
+{
+    const auto& patches = mesh_.boundaryMesh();
+    const label n = cloud_.typeIdList().size();
+    if (!n || typeIds_.size() != n || speciesEvibModBF_.size() != n)
+        return false;
+    forAll(typeIds_, s)
+    {
+        if
+        (
+            typeIds_[s] != s
+         || !validWallField(touchedStamp_, n, s, patches)
+         || !validWallField(speciesRhoNIntBF_, n, s, patches)
+         || !validWallField(speciesRhoNElecBF_, n, s, patches)
+         || !validWallField(speciesRhoNBF_, n, s, patches)
+         || !validWallField(speciesRhoMBF_, n, s, patches)
+         || !validWallField(speciesLinearKEBF_, n, s, patches)
+         || !validWallField(speciesMccBF_, n, s, patches)
+         || !validWallField(speciesMomentumBF_, n, s, patches)
+         || !validWallField(speciesUMeanBF_, n, s, patches)
+         || !validWallField(speciesErotBF_, n, s, patches)
+         || !validWallField(speciesZetaRotBF_, n, s, patches)
+         || !validWallField(speciesEvibBF_, n, s, patches)
+         || !validWallField(speciesEelecBF_, n, s, patches)
+         || !validWallField(speciesqBF_, n, s, patches)
+         || !validWallField(speciesfDBF_, n, s, patches)
+        ) return false;
+
+        const auto& modes = speciesEvibModBF_[s];
+        if (modes.size() != cloud_.constProps(s).nVibrationalModes())
+            return false;
+        forAll(modes, mode)
+            if (!validWallField(modes, modes.size(), mode, patches)) return false;
+    }
+    return true;
+}
+
+
+void boundaryMeasurements::addWallHit
+(
+    label s, label p, label f, const dsmcWallHit& hit
+)
+{
+    // Keep the two additions separate, even when both weights are equal.
+    const auto add = [&](const dsmcWallSide& x)
+    {
+        speciesRhoNBF_[s][p][f] += x.rhoN;
+        if (hit.rotational) speciesRhoNIntBF_[s][p][f] += x.rhoN;
+        if (hit.electronic) speciesRhoNElecBF_[s][p][f] += x.rhoN;
+        speciesRhoMBF_[s][p][f] += x.rhoM;
+        speciesLinearKEBF_[s][p][f] += x.linearKE;
+        speciesMccBF_[s][p][f] += x.mcc;
+        speciesMomentumBF_[s][p][f] += x.momentum;
+        speciesErotBF_[s][p][f] += x.eRot;
+        speciesZetaRotBF_[s][p][f] += x.zetaRot;
+        speciesEvibBF_[s][p][f] += x.eVib;
+        forAll(x.modes, i) speciesEvibModBF_[s][i][p][f] += x.modes[i];
+        speciesEelecBF_[s][p][f] += x.eElec;
+    };
+    add(hit.before);
+    add(hit.after);
+    speciesqBF_[s][p][f] += hit.q;
+    speciesfDBF_[s][p][f] += hit.fD;
+}
+
+
 void boundaryMeasurements::clean()
 {
     forAll(touchedSpecies_, touchI)

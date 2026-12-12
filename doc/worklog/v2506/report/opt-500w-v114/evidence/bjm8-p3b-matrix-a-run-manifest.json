@@ -1,0 +1,79 @@
+{
+  "kind": "run",
+  "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114-p3b-matrix-a-m83-20261212",
+  "name": "v114p3b-matrix-a-m83-20261212-run",
+  "phase": "collected",
+  "identity": "0518445a3933f6077cf3321610f8a5dee542bab17ab389888df7e66c960ea3a1",
+  "since": "2026-12-10",
+  "job": "6494218",
+  "terminal": "COMPLETED",
+  "memory_samples_by_arm": {
+    "64x8-G": {
+      "memory_node_1_samples": 528,
+      "memory_node_2_samples": 527
+    },
+    "64x8-GW": {
+      "memory_node_1_samples": 509,
+      "memory_node_2_samples": 508
+    },
+    "32x16-G": {
+      "memory_node_1_samples": 546,
+      "memory_node_2_samples": 545
+    },
+    "32x16-GW": {
+      "memory_node_1_samples": 538,
+      "memory_node_2_samples": 536
+    },
+    "16x32-G": {
+      "memory_node_1_samples": 594,
+      "memory_node_2_samples": 593
+    },
+    "16x32-GW": {
+      "memory_node_1_samples": 576,
+      "memory_node_2_samples": 575
+    },
+    "8x64-G": {
+      "memory_node_1_samples": 728,
+      "memory_node_2_samples": 727
+    },
+    "8x64-GW": {
+      "memory_node_1_samples": 694,
+      "memory_node_2_samples": 693
+    }
+  },
+  "p0_by_arm": {
+    "64x8-G": {
+      "p0_abs_max_s": 0.4859692100000004,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "64x8-GW": {
+      "p0_abs_max_s": 0.45395657000000256,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "32x16-G": {
+      "p0_abs_max_s": 1.522256704,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "32x16-GW": {
+      "p0_abs_max_s": 2.176596501,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "16x32-G": {
+      "p0_abs_max_s": 2.857106941,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "16x32-GW": {
+      "p0_abs_max_s": 2.5702767099999946,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-G": {
+      "p0_abs_max_s": 4.796184931,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-GW": {
+      "p0_abs_max_s": 4.103640720000001,
+      "p0_gate_mode": "diagnostic_batched"
+    }
+  },
+  "rc": 0
+}

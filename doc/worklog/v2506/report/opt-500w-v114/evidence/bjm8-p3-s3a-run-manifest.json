@@ -1,0 +1,87 @@
+{
+  "kind": "run",
+  "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114-p3-s3a-m83-20261211",
+  "name": "v114p3-s3a-m83-20261211-run",
+  "phase": "collected",
+  "identity": "9e3815690241fd5f05bd588d393be40ea704aa418767e170dc35f2f39d5f5af1",
+  "since": "2026-12-10",
+  "job": "6493339",
+  "terminal": "COMPLETED",
+  "memory_samples_by_arm": {
+    "8x64-C2-clean": {
+      "memory_node_1_samples": 430,
+      "memory_node_2_samples": 429
+    },
+    "8x64-C2-diag": {
+      "memory_node_1_samples": 424,
+      "memory_node_2_samples": 422
+    },
+    "8x64-s512": {
+      "memory_node_1_samples": 414,
+      "memory_node_2_samples": 413
+    },
+    "8x64-g64": {
+      "memory_node_1_samples": 402,
+      "memory_node_2_samples": 400
+    },
+    "8x64-P31-block": {
+      "memory_node_1_samples": 407,
+      "memory_node_2_samples": 406
+    },
+    "8x64-P33-lockfree": {
+      "memory_node_1_samples": 425,
+      "memory_node_2_samples": 423
+    },
+    "8x64-combo": {
+      "memory_node_1_samples": 424,
+      "memory_node_2_samples": 423
+    },
+    "64x8-C2-clean": {
+      "memory_node_1_samples": 271,
+      "memory_node_2_samples": 270
+    },
+    "64x8-C2-diag": {
+      "memory_node_1_samples": 269,
+      "memory_node_2_samples": 268
+    }
+  },
+  "p0_by_arm": {
+    "8x64-C2-clean": {
+      "p0_abs_max_s": 3.571409964,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-C2-diag": {
+      "p0_abs_max_s": 3.6047613100000007,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-s512": {
+      "p0_abs_max_s": 3.57121725,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-g64": {
+      "p0_abs_max_s": 3.588076935,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-P31-block": {
+      "p0_abs_max_s": 2.582974424,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-P33-lockfree": {
+      "p0_abs_max_s": 3.119851083,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "8x64-combo": {
+      "p0_abs_max_s": 5.072794329,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "64x8-C2-clean": {
+      "p0_abs_max_s": 0.259812274,
+      "p0_gate_mode": "diagnostic_batched"
+    },
+    "64x8-C2-diag": {
+      "p0_abs_max_s": 0.2917682399999961,
+      "p0_gate_mode": "diagnostic_batched"
+    }
+  },
+  "rc": 0
+}

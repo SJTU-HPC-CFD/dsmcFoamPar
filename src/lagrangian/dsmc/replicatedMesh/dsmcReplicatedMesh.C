@@ -45,6 +45,8 @@ License
 #include <chrono>
 #include <cstring>
 #include <algorithm>
+#include <array>
+#include <map>
 #include <cmath>
 #include <fstream>
 #include <cstdint>
@@ -68,6 +70,29 @@ static void s3Ensure(Foam::DynamicList<T>& l, const Foam::label n)
 
 namespace Foam
 {
+
+void takeBatchedMoveOrderedParcels(dsmcCloud&, DynamicList<dsmcParcel*>&);
+
+namespace
+{
+    struct MeshPhase2
+    {
+        explicit MeshPhase2(const dictionary& dict)
+        :
+            localClassify(dict.lookupOrDefault<bool>("replicatedMeshMigLocalClassifyCounts", false)),
+            indexedReceive(dict.lookupOrDefault<bool>("replicatedMeshMigIndexedReceive", false))
+        {}
+        bool localClassify, indexedReceive;
+        long long classifyHits = 0, recvChunks = 0, deleteBatches = 0;
+    };
+    std::map<const dsmcReplicatedMesh*, MeshPhase2> meshPhase2;
+}
+
+std::array<long long, 3> phase2MigrationCounts(const dsmcReplicatedMesh& mesh)
+{
+    const MeshPhase2& p = meshPhase2.at(&mesh);
+    return {{p.classifyHits, p.recvChunks, p.deleteBatches}};
+}
 
 // memory_opt.md section 19: OpenFOAM v1706 Ostream::operator<<(int64_t)
 // truncates to the 32-bit label (int64IO.C: os.write(label(i))); print
@@ -656,11 +681,14 @@ dsmcReplicatedMesh::dsmcReplicatedMesh(dsmcCloud& cloud, const fvMesh& mesh)
     cellCostInterveneDone_(false),
     processorWriteDecompVersion_(-1),
     processorWriteMeshInstance_(word::null)
-{}
+{
+    meshPhase2.emplace(this, MeshPhase2(mesh.time().controlDict()));
+}
 
 
 dsmcReplicatedMesh::~dsmcReplicatedMesh()
 {
+    meshPhase2.erase(this);
     if (cloudCellFaces::offsets == &cellFaceOffsets_)
     {
         cloudCellFaces::boundMesh = nullptr;
@@ -2055,6 +2083,40 @@ void dsmcReplicatedMesh::initialize()
         "replicatedMeshDLBCellWeight",
         0
     );
+    backOffCriterion_ = ctl.lookupOrDefault<word>
+        ("replicatedMeshDLBBackOffCriterion", "legacy");
+    workFeedbackMode_ = ctl.lookupOrDefault<word>
+        ("replicatedMeshDLBWorkFeedbackMode", "proportional");
+    if (backOffCriterion_ != "legacy" && backOffCriterion_ != "imbalance")
+        FatalErrorInFunction << "Unknown replicatedMeshDLBBackOffCriterion "
+            << backOffCriterion_ << exit(FatalError);
+    if (workFeedbackMode_ != "proportional" && workFeedbackMode_ != "integralScale")
+        FatalErrorInFunction << "Unknown replicatedMeshDLBWorkFeedbackMode "
+            << workFeedbackMode_ << exit(FatalError);
+    integralAlpha_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackIntegralAlpha", 0.5);
+    integralGamma_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackIntegralGamma", 1);
+    deadband_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackDeadband", 0.02);
+    maxStepFactor_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackMaxStepFactor", 1.25);
+    scaleMin_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackScaleMin", 0.35);
+    scaleMax_ = ctl.lookupOrDefault<scalar>("replicatedMeshDLBWorkFeedbackScaleMax", 3);
+    if (!(integralAlpha_ > 0 && integralAlpha_ <= 1
+       && integralGamma_ > 0 && integralGamma_ <= 1
+       && deadband_ >= 0 && deadband_ < 1
+       && std::isfinite(maxStepFactor_) && maxStepFactor_ >= 1
+       && scaleMin_ > 0 && scaleMin_ <= 1
+       && std::isfinite(scaleMax_) && scaleMax_ >= 1 && cellWeightK_ >= 0))
+        FatalErrorInFunction << "Invalid replicatedMeshDLB work-feedback parameters"
+            << " (alpha, gamma, deadband, step factor, scale bounds or cell weight)"
+            << exit(FatalError);
+    lastFeedbackStep_ = 0;
+    workFeedbackLogScale_.setSize(nProcs_);
+    workFeedbackLogScale_ = scalar(0);
+    Info<< "Phase C DLB control settings: backOff=" << backOffEnabled_
+        << " backOffCriterion=" << backOffCriterion_ << " workFeedbackK=" << workFeedbackK_
+        << " mode=" << workFeedbackMode_ << " integralAlpha=" << integralAlpha_
+        << " integralGamma=" << integralGamma_ << " deadband=" << deadband_
+        << " maxStepFactor=" << maxStepFactor_ << " scaleMin=" << scaleMin_
+        << " scaleMax=" << scaleMax_ << " cellWeight=" << cellWeightK_ << endl;
     // ---- §45 P0: per-cell cost 观测配置 ----
     cellCostMode_ = mesh_.time().controlDict().lookupOrDefault<word>
     (
@@ -2941,8 +3003,82 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
 // reassignByParMetisAdaptiveRepart — Phase C: ParMETIS incremental repartition
 // ============================================================================
 
-label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
-    const scalar checkImbalance
+// The projection and back-off transition have no MPI or mesh side effects.
+static void projectWorkFeedback
+(
+    const scalarList& old, const scalarList& work, scalar mean,
+    scalar alpha, scalar gamma, scalar deadband, scalar factor,
+    scalar scaleMin, scalar scaleMax, scalarList& trial,
+    label& deadRanks, label& clamped
+)
+{
+    const scalar step = std::log(factor);
+    const scalar logMin = std::log(scaleMin), logMax = std::log(scaleMax);
+    scalarList raw(old.size()), lower(old.size()), upper(old.size());
+    scalar cLo = std::numeric_limits<scalar>::max(), cHi = -cLo;
+    deadRanks = clamped = 0;
+    forAll(old, r)
+    {
+        const scalar ratio = max(work[r]/mean, scalar(0.1));
+        const bool dead = std::abs(ratio - 1) <= deadband;
+        deadRanks += dead;
+        raw[r] = gamma*old[r] + (dead ? 0 : alpha*std::log(ratio));
+        lower[r] = max(logMin, old[r] - step);
+        upper[r] = min(logMax, old[r] + step);
+        // At an active boundary exp/log rounding can exceed the actual
+        // multiplier limit by one ulp. Round the feasible log box inward.
+        const scalar oldM = std::exp(old[r]);
+        auto feasibleEndpoint = [&](scalar bound)
+        {
+            auto feasible = [&](scalar x)
+            {
+                const scalar m = std::exp(x);
+                return m >= scaleMin && m <= scaleMax
+                    && m/oldM <= factor && oldM/m <= factor;
+            };
+            if (feasible(bound)) return bound;
+            scalar inside = old[r];
+            for (label i = 0; i < 60; ++i)
+            {
+                const scalar mid = (inside + bound)*0.5;
+                if (mid == inside || mid == bound) break;
+                if (feasible(mid)) inside = mid;
+                else bound = mid;
+            }
+            return inside;
+        };
+        lower[r] = feasibleEndpoint(lower[r]);
+        upper[r] = feasibleEndpoint(upper[r]);
+        cLo = min(cLo, raw[r] - upper[r]);
+        cHi = max(cHi, raw[r] - lower[r]);
+    }
+    if (deadRanks == old.size() && gamma == 1)
+    {
+        trial = old;
+        return;
+    }
+    for (label iter = 0; iter < 60; ++iter)
+    {
+        const scalar c = (cLo + cHi)*0.5;
+        scalar sum = 0;
+        clamped = 0;
+        forAll(old, r)
+        {
+            const scalar v = raw[r] - c;
+            trial[r] = min(upper[r], max(lower[r], v));
+            sum += trial[r];
+            clamped += trial[r] != v;
+        }
+        if (std::abs(sum) <= 1e-14*old.size()) break;
+        if (sum > 0) cLo = c;
+        else cHi = c;
+    }
+}
+
+dsmcReplicatedMesh::ProposalOutcome
+dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart
+(
+    const scalar checkImbalance, label& nChanged, FeedbackStats& stats
 )
 {
     const label nCells = mesh_.nCells();
@@ -3221,8 +3357,12 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         25.0
     );
 
+    const bool integral = workFeedbackK_ && workFeedbackMode_ == "integralScale";
+    scalarList xTrial(workFeedbackLogScale_);
+    scalarList multipliers(nProcs_, scalar(1));
     List<scalar> workFeedbackKR(nProcs_, scalar(cellWeightK_));
-    if (workFeedbackK_ && dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_)
+    if (workFeedbackK_ && (!integral || lastFeedbackStep_ > 0)
+     && dsmcLastDLBWallCum_.size() == nProcs_ && dsmcLastDLBWaitCum_.size() == nProcs_)
     {
         double myWallCum = dsmcStepWallCum_;
         double myWaitCum = dsmcStepWaitCum_;
@@ -3250,23 +3390,52 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
             wSum += wR[r];
         }
         const scalar wMean = wSum / nProcs_;
-        for (label r = 0; r < nProcs_; ++r)
+        if (integral)
         {
-            const scalar frac = (wMean > SMALL)
-              ? (wR[r] - wMean) / wMean : 0.0;
-            workFeedbackKR[r] = min
-            (
-                wfbKMax,
-                max(wfbKMin, scalar(dlbCellWeightK)*(1.0 + wfbGain*frac))
-            );
+            if (wMean > SMALL)
+            {
+                stats.maxWorkRank = stats.minWorkRank = 0;
+                forAll(wR, r)
+                {
+                    if (wR[r] > wR[stats.maxWorkRank]) stats.maxWorkRank = r;
+                    if (wR[r] < wR[stats.minWorkRank]) stats.minWorkRank = r;
+                }
+                projectWorkFeedback(workFeedbackLogScale_, wR, wMean,
+                    integralAlpha_, integralGamma_, deadband_, maxStepFactor_,
+                    scaleMin_, scaleMax_, xTrial, stats.deadbandRanks, stats.clampedRanks);
+            }
         }
-        if (myRank_ == 0)
+        else
         {
-            Info<< "Phase C ParMETIS work-feedback k:";
             for (label r = 0; r < nProcs_; ++r)
             {
-                Info<< " r" << r << "=" << workFeedbackKR[r];
+                const scalar frac = (wMean > SMALL)
+                  ? (wR[r] - wMean) / wMean : 0.0;
+                workFeedbackKR[r] = min
+                (
+                    wfbKMax,
+                    max(wfbKMin, scalar(dlbCellWeightK)*(1.0 + wfbGain*frac))
+                );
             }
+            if (myRank_ == 0)
+            {
+                Info<< "Phase C ParMETIS work-feedback k:";
+                for (label r = 0; r < nProcs_; ++r)
+                {
+                    Info<< " r" << r << "=" << workFeedbackKR[r];
+                }
+                Info<< endl;
+            }
+        }
+    }
+
+    if (integral)
+    {
+        forAll(xTrial, r) multipliers[r] = std::exp(xTrial[r]);
+        if (!myRank_)
+        {
+            Info<< "Phase C ParMETIS work-feedback m:";
+            forAll(multipliers, r) Info<< " r" << r << "=" << multipliers[r];
             Info<< endl;
         }
     }
@@ -3431,6 +3600,18 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
 
     List<idx_t> vwgt(myN * ncon, 1);
 
+    auto computeCellVertexWeight = [&](label cell) -> idx_t
+    {
+        const idx_t n = globalCellParticles[cell];
+        const scalar w = n > 1 ? std::pow(scalar(n), dlbAlpha_) : scalar(n);
+        const label owner = cellOwner_[cell];
+        const bool haveOwner = owner >= 0 && owner < nProcs_;
+        if (integral)
+            return positiveWeight((haveOwner ? multipliers[owner] : 1)*(scalar(dlbCellWeightK) + w));
+        const scalar kR = workFeedbackK_ && haveOwner ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
+        return idx_t(kR) + positiveWeight(w);
+    };
+
     // §45 P3: weighted 模式——vwgt = A*N + B*N^2 + C*Q（cellCostCoeffs_）。
     // Q 为上一窗口的候选累计（平稳性假设，与 P2 干预同口径）；
     // 空且无候选的 cell 权重 0（positiveWeight 语义）。
@@ -3454,16 +3635,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     #pragma omp parallel for num_threads(nT) if (nT > 1) schedule(static)
     for (label i = 0; i < myN; ++i)
     {
-        const label gi = myStart + i;
-        const idx_t nPart = globalCellParticles[gi];
-
-        const scalar w = (nPart > 1)
-            ? std::pow(scalar(nPart), dlbAlpha_) : scalar(nPart);
-        const label owner = cellOwner_[gi];
-        const scalar kR =
-            (workFeedbackK_ && owner >= 0 && owner < nProcs_)
-          ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
-        vwgt[i] = idx_t(kR) + positiveWeight(w);
+        vwgt[i] = computeCellVertexWeight(myStart + i);
     }
 
     // clean M9: the old adjwgt build (per-internal-face sum of the two
@@ -3590,6 +3762,12 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     };
 
     List<int64_t> vwgtSums = globalWeightSums(vwgt, ncon);
+    const bool uniformWeights = integral && cellCostMode_ != "weighted" && vwgtSums[0] == 0;
+    if (uniformWeights)
+    {
+        vwgt = idx_t(1);
+        vwgtSums[0] = nCells;
+    }
     List<int64_t> vsizeSums = globalWeightSums(vsize, 1);
 
     List<int64_t> vwgtScale(ncon, int64_t(1));
@@ -3902,14 +4080,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
         globalVWgt.setSize(nCells, 0.0);
         for (label c = 0; c < nCells; ++c)
         {
-            const idx_t nPart = globalCellParticles[c];
-            scalar w = (nPart > 1)
-                ? std::pow(scalar(nPart), dlbAlpha_) : scalar(nPart);
-            const label owner = cellOwner_[c];
-            const scalar kR =
-                (workFeedbackK_ && owner >= 0 && owner < nProcs_)
-              ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
-            idx_t gw = idx_t(kR) + positiveWeight(w);
+            idx_t gw = uniformWeights ? idx_t(1) : computeCellVertexWeight(c);
             // memory_opt.md section 19: mirror the ParMETIS weight scaling
             // (constraint 0); unchanged when s == 1.
             if (vwgtScale[0] > 1)
@@ -4359,7 +4530,7 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     // gain must exceed the estimated migration+rebuild cost, and the
     // migration is budgeted in PARTICLES (not cells — DSMC migration
     // cost scales with parcels).
-    label nChanged = 0;
+    nChanged = 0;
     bool proposalAccepted = true;
     if (acceptCheck && accHaveMeas)
     {
@@ -4558,7 +4729,9 @@ label dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart(
     }
     Info<< nl;
 
-    return nChanged;
+    if (!proposalAccepted) return Rejected;
+    if (integral) workFeedbackLogScale_.transfer(xTrial);
+    return nChanged ? AcceptedChanged : AcceptedNoChange;
 }
 
 
@@ -4857,6 +5030,71 @@ void dsmcReplicatedMesh::finishDLBStep(const scalar work)
 }
 
 
+enum CtrlAction { NoTrigger, Execute, Probe, Escalate, SkipWindow, SkipNearEnd };
+struct BackOffDecision
+{
+    CtrlAction action;
+    label remaining, futile;
+    scalar lastI;
+};
+
+static void advanceBackOff
+(
+    BackOffDecision& d, bool legacy, scalar imbalance, scalar escalate,
+    scalar tolerance, bool smallChange, label futileRuns, label skipChecks
+)
+{
+    if (d.action != Execute) return;
+    const bool stalled = d.lastI > 0 && imbalance >= d.lastI - tolerance;
+    if (legacy)
+    {
+        d.futile = smallChange && stalled ? d.futile + 1 : 0;
+        if (d.remaining == 0 && d.futile >= futileRuns) d.remaining = skipChecks;
+        if (d.remaining == -1) d.action = Probe;
+    }
+    else if (d.remaining == -1)
+    {
+        d.remaining = d.futile = 0;
+        d.action = Probe;
+        return;
+    }
+    else if (imbalance >= escalate)
+    {
+        d.remaining = d.futile = 0;
+        d.action = Escalate;
+        return;
+    }
+    else if (d.remaining == 0)
+    {
+        d.futile = stalled ? d.futile + 1 : 0;
+        if (d.futile >= futileRuns) d.remaining = skipChecks;
+    }
+
+    if (d.remaining > 0)
+    {
+        if (imbalance >= escalate)
+        {
+            d.remaining = 0;
+            d.action = Escalate;
+        }
+        else
+        {
+            d.action = SkipWindow;
+            if (--d.remaining == 0) d.remaining = -1;
+        }
+    }
+}
+
+static void recordBackOffAttempt
+(
+    BackOffDecision& d, bool forced, scalar imbalance, bool resetOnChange
+)
+{
+    d.lastI = forced ? 0 : max(imbalance, scalar(1));
+    d.remaining = 0;
+    if (forced || resetOnChange) d.futile = 0;
+}
+
 void dsmcReplicatedMesh::autoRebalance()
 {
     if (!autoDLBEnabled_ || !active_ || nProcs_ < 2) return;
@@ -5070,6 +5308,7 @@ void dsmcReplicatedMesh::autoRebalance()
     bool triggered = false;
     bool forcedTriggered = false;
     bool globalTriggerDecisionComputed = false;
+    const char* triggerReason = "forced";
     // Global imbalance measured at this check (>0 when a check ran); used
     // by the back-off gate and recorded for the executed rebalance.
     scalar checkImbalance = -1.0;
@@ -5168,12 +5407,12 @@ void dsmcReplicatedMesh::autoRebalance()
                 globalTriggerDecisionComputed = true;
                 if (triggered)
                 {
-                    const char* reason =
+                    triggerReason =
                         sarTriggered && thresholdTriggered
                       ? "SAR+threshold"
                       : (sarTriggered ? "SAR" : "threshold");
 
-                    Info<< "\nPhase C auto DLB triggered (" << reason
+                    Info<< "\nPhase C auto DLB triggered (" << triggerReason
                         << ") at step " << currentStep
                         << ": sar=" << sar_
                         << " loadImbalance=" << loadImbalance
@@ -5228,12 +5467,12 @@ void dsmcReplicatedMesh::autoRebalance()
             globalTriggerDecisionComputed = true;
             if (triggered)
             {
-                const char* reason =
+                triggerReason =
                     sarTriggered && thresholdTriggered
                   ? "SAR+threshold"
                   : (sarTriggered ? "SAR" : "threshold");
 
-                Info<< "\nPhase C auto DLB triggered (" << reason
+                Info<< "\nPhase C auto DLB triggered (" << triggerReason
                     << ") at step " << currentStep
                     << ": sar=" << sar_
                     << " loadImbalance=" << loadImbalance
@@ -5248,7 +5487,9 @@ void dsmcReplicatedMesh::autoRebalance()
         sarEvalSteps_ = 0;
     }
 
-    if (triggered)
+    BackOffDecision decision =
+        {triggered ? Execute : NoTrigger, backOffRemaining_, futileCount_, lastExecImbalance_};
+    if (myRank_ == 0 && triggered)
     {
         const label minRemainingSteps = max
         (
@@ -5276,114 +5517,66 @@ void dsmcReplicatedMesh::autoRebalance()
 
             if (remainingSteps < minRemainingSteps)
             {
-                if (myRank_ == 0)
-                {
-                    Info<< "Phase C auto DLB skipped near end at step "
-                        << currentStep
-                        << ": remainingSteps=" << remainingSteps
-                        << " minRemainingSteps=" << minRemainingSteps
-                        << nl;
-                }
-                triggered = false;
+                Info<< "Phase C auto DLB skipped near end at step "
+                    << currentStep << ": remainingSteps=" << remainingSteps
+                    << " minRemainingSteps=" << minRemainingSteps << nl;
+                decision.action = SkipNearEnd;
             }
         }
     }
 
-    // ---- Futile-rebalance back-off (§5.3) ----
-    // Applies to auto triggers only (checkImbalance > 0; forced triggers
-    // carry checkImbalance = -1).  All inputs are globally identical on
-    // every rank, so the bookkeeping stays collective-consistent.
-    if (triggered && backOffEnabled_ && checkImbalance > 0)
+    // Sampling and forced steps are collective; a local trigger is never
+    // used as a condition for entering this broadcast.
+    if (globalTriggerDecisionComputed || forcedTriggered)
     {
-        const bool futile =
-            lastExecChangedRatio_ < backOffChangedRatio_
-         && checkImbalance >= lastExecImbalance_ - backOffTol_;
-        futileCount_ = futile ? (futileCount_ + 1) : 0;
-        // backOffRemaining_ == -1 marks "skip window just expired": this
-        // trigger is the probe and must execute.  Without it the window was
-        // re-armed immediately (futile is evaluated against the last
-        // executed rebalance, which cannot change while skipping), so the
-        // back-off never ended unless the imbalance improved by itself or
-        // reached the escalate level (pal-phd mpi16_omp4_check, jobs
-        // 5742195 / 5742198: 155 consecutive skips, particles max/min 2.1).
-        if (futileCount_ >= backOffFutileRuns_ && backOffRemaining_ == 0)
-        {
-            backOffRemaining_ = backOffSkipChecks_;
-        }
-
-        const scalar escalateImbalance =
-            imbalanceThreshold_ * backOffEscalate_;
-        if (backOffRemaining_ > 0 && checkImbalance < escalateImbalance)
-        {
-            if (myRank_ == 0)
-            {
-                Info<< "Phase C auto DLB skipped by back-off at step "
-                    << currentStep
-                    << ": remaining=" << backOffRemaining_
-                    << " imbalance=" << checkImbalance
-                    << " lastChangedRatio=" << lastExecChangedRatio_
-                    << nl;
-            }
-            if (stepTrace_) eventType_ = "skip_backoff";
-            --backOffRemaining_;
-            if (backOffRemaining_ == 0)
-            {
-                // Window expired: the next auto trigger is a probe.
-                backOffRemaining_ = -1;
-            }
-            triggered = false;
-        }
-        else if (backOffRemaining_ > 0)
-        {
-            // Safety valve: imbalance well above threshold — execute now.
-            if (myRank_ == 0)
-            {
-                Info<< "Phase C auto DLB back-off overridden at step "
-                    << currentStep
-                    << ": imbalance=" << checkImbalance
-                    << " >= escalate=" << escalateImbalance << nl;
-            }
-            backOffRemaining_ = 0;
-        }
+        if (!myRank_ && backOffEnabled_ && !forcedTriggered)
+            advanceBackOff(decision, backOffCriterion_ == "legacy", checkImbalance,
+                imbalanceThreshold_*backOffEscalate_, backOffTol_,
+                lastExecChangedRatio_ < backOffChangedRatio_, backOffFutileRuns_, backOffSkipChecks_);
+        const auto start = std::chrono::steady_clock::now();
+        MPI_Bcast(&decision, sizeof(decision), MPI_BYTE, 0, MPI_COMM_WORLD);
+        addAutoRebalanceCommTime(std::chrono::duration<scalar>
+            (std::chrono::steady_clock::now() - start).count());
     }
-
-    if (globalTriggerDecisionComputed)
+    backOffRemaining_ = decision.remaining;
+    futileCount_ = decision.futile;
+    lastExecImbalance_ = decision.lastI;
+    triggered = decision.action == Execute || decision.action == Probe || decision.action == Escalate;
+    if (decision.action == SkipWindow)
     {
-        const int localTriggered = triggered ? 1 : 0;
-        int triggeredSum = 0;
-        const auto tTriggerComm0 = std::chrono::steady_clock::now();
-        MPI_Allreduce
-        (
-            &localTriggered,
-            &triggeredSum,
-            1,
-            MPI_INT,
-            MPI_SUM,
-            MPI_COMM_WORLD
-        );
-        addAutoRebalanceCommTime
-        (
-            std::chrono::duration<scalar>
-            (
-                std::chrono::steady_clock::now() - tTriggerComm0
-            ).count()
-        );
-
-        if
-        (
-            triggeredSum != 0
-         && triggeredSum != nProcs_
-         && myRank_ == 0
-        )
-        {
-            Info<< "Phase C auto DLB trigger mismatch across ranks at step "
-                << currentStep
-                << ": local decisions were inconsistent, promoting to global OR"
-                << nl;
-        }
-
-        triggered = (triggeredSum != 0);
+        if (stepTrace_) eventType_ = "skip_backoff";
+        if (!myRank_) Info<< "Phase C auto DLB skipped by back-off at step " << currentStep
+            << ": remaining=" << decision.remaining << " imbalance=" << checkImbalance
+            << " lastChangedRatio=" << lastExecChangedRatio_ << nl;
     }
+
+    const scalar previousI = decision.lastI;
+    const label windowSteps = currentStep - lastFeedbackStep_;
+    FeedbackStats stats;
+    auto logControl = [&](const char* outcome, label changed)
+    {
+        if (myRank_) return;
+        const char* action = "execute";
+        const char* reason = triggerReason;
+        switch (decision.action)
+        {
+            case SkipWindow: action = "skip"; reason = "backOff"; break;
+            case SkipNearEnd: action = "skip"; reason = "nearEnd"; break;
+            case Probe: reason = "probe"; break;
+            case Escalate: reason = "escalate"; break;
+            default: break;
+        }
+        Info<< "Phase C DLB-CTRL: step=" << currentStep << " windowSteps=" << windowSteps
+            << " mode=" << workFeedbackMode_ << " backOffCriterion=" << backOffCriterion_
+            << " reason=" << reason << " action=" << action << " lastI=" << previousI
+            << " I=" << checkImbalance << " futile=" << futileCount_ << " rem=" << backOffRemaining_
+            << " nChanged=" << changed << " outcome=" << outcome
+            << " mMin=" << std::exp(min(workFeedbackLogScale_))
+            << " mMax=" << std::exp(max(workFeedbackLogScale_))
+            << " deadbandRanks=" << stats.deadbandRanks << " clampedRanks=" << stats.clampedRanks
+            << " maxWorkRank=" << stats.maxWorkRank << " minWorkRank=" << stats.minWorkRank << nl;
+    };
+    if (!triggered && decision.action != NoTrigger) logControl("Skipped", 0);
 
     const auto tCheckEnd = std::chrono::steady_clock::now();
     autoRebalanceCheckWallTime_ +=
@@ -5411,25 +5604,22 @@ void dsmcReplicatedMesh::autoRebalance()
     }
 
     // Reassign by ParMETIS AdaptiveRepart
-    const label nChanged = reassignByParMetisAdaptiveRepart(checkImbalance);
+    label nChanged = 0;
+    const ProposalOutcome outcome = reassignByParMetisAdaptiveRepart(checkImbalance, nChanged, stats);
+    lastFeedbackStep_ = currentStep;
     if (dsmcMemProfile::observeVma) dsmcMemProfile::peak("partition_released");
 
     // Record the executed rebalance for back-off bookkeeping (§5.3) and
     // reset the back-off state: a fresh partition needs re-evaluation.
     lastExecChangedRatio_ =
         scalar(nChanged)/max(scalar(mesh_.nCells()), scalar(1));
-    lastExecImbalance_ = max(checkImbalance, scalar(1));
-    backOffRemaining_ = 0;
-    // §11.8: reset the futile counter only when the executed rebalance was
-    // actually effective.  The previous unconditional reset (worklog
-    // §11.8) pinned futileCount_ at 1 in a futile steady state (remap
-    // rejecting the ParMETIS output), so the back-off could never reach
-    // futileRuns and every check re-entered ParMETIS (500wcell-1bparticle
-    // job 4776404: 159 executions, each changing ~50 of 5.82M cells).
-    if (lastExecChangedRatio_ >= backOffChangedRatio_)
-    {
-        futileCount_ = 0;
-    }
+    recordBackOffAttempt(decision, forcedTriggered, checkImbalance,
+        backOffCriterion_ == "legacy" && lastExecChangedRatio_ >= backOffChangedRatio_);
+    lastExecImbalance_ = decision.lastI;
+    futileCount_ = decision.futile;
+    backOffRemaining_ = decision.remaining;
+    logControl(outcome == AcceptedChanged ? "AcceptedChanged" :
+        outcome == AcceptedNoChange ? "AcceptedNoChange" : "Rejected", nChanged);
     const auto tRepartEnd = std::chrono::steady_clock::now();
     autoRebalanceRepartWallTime_ +=
         std::chrono::duration<scalar>(tRepartEnd - tDecStart).count();
@@ -7359,7 +7549,7 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
     {
         if (migTakeOrderedParcels_)
         {
-            cloud_.takeMoveOrderedParcels(kept);
+            takeBatchedMoveOrderedParcels(cloud_, kept);
         }
         else
         {
@@ -7564,6 +7754,8 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
     const scalar extAllreduceWall = useFlatTransfer_ ? scalar(dsmcLastExtAllreduceWall_) : 0;
     if (flat)
     {
+        MeshPhase2& phase2 = meshPhase2.at(this);
+        const bool indexed = phase2.indexedReceive;
         // ---- Flat POD transfer path ----
         // §36.2: bounded, persistent migration buffers.  DynamicList
         // keeps its storage when setSize() is called with a size <= its
@@ -7678,23 +7870,37 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
                         labelList& destinationCounts =
                             threadDestinationCounts[threadI];
 
-                        for (label i = begin; i < end; ++i)
+                        if (phase2.localClassify)
                         {
-                            const label dstRank =
-                                cellOwner_[ordered[i]->cell()];
-                            ++destinationCounts[dstRank];
-                            if (dstRank == myRank_)
+                            for (label i = begin; i < end; ++i)
                             {
-                                ++threadKeptCounts[threadI];
+                                ++destinationCounts[cellOwner_[ordered[i]->cell()]];
                             }
-                            else
+                            const label kept = destinationCounts[myRank_];
+                            threadKeptCounts[threadI] = kept;
+                            threadDeleteCounts[threadI] = (end-begin)-kept;
+                        }
+                        else
+                        {
+                            for (label i = begin; i < end; ++i)
                             {
-                                ++threadDeleteCounts[threadI];
+                                const label dstRank =
+                                    cellOwner_[ordered[i]->cell()];
+                                ++destinationCounts[dstRank];
+                                if (dstRank == myRank_)
+                                {
+                                    ++threadKeptCounts[threadI];
+                                }
+                                else
+                                {
+                                    ++threadDeleteCounts[threadI];
+                                }
                             }
                         }
                     }
                 }
 
+                if (phase2.localClassify) ++phase2.classifyHits;
                 labelList destinationCounts(nProcs_, 0);
                 for (label threadI = 0; threadI < moveThreads; ++threadI)
                 {
@@ -7873,7 +8079,26 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
             nProcs_,
             static_cast<std::uint64_t>(0)
         );
-        forAll(toDelete, i) { cloud_.deleteParcel(toDelete[i]); }
+        if (indexed)
+        {
+            bool invalidated = false;
+            forAll(toDelete, i)
+            {
+                dsmcParcel* parcel = toDelete[i];
+                if (!parcel) continue;
+                if (invalidated) cloud_.Cloud<dsmcParcel>::deleteParticle(*parcel);
+                else
+                {
+                    cloud_.deleteParcel(parcel);
+                    invalidated = true;
+                    ++phase2.deleteBatches;
+                }
+            }
+        }
+        else
+        {
+            forAll(toDelete, i) { cloud_.deleteParcel(toDelete[i]); }
+        }
         const auto tLocalPrepEnd = std::chrono::steady_clock::now();
 
         MPI_Alltoall
@@ -7929,12 +8154,19 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
         scalar chunkUnpackWall = 0.0;
         scalar chunkAppendWall = 0.0;
         label stepChunks = 0;   // §35 P0
+        const label oldKeptSize = kept.size();
+        std::uint64_t totalInbound = 0;
         std::uint64_t maxIncomingRecords = 0;
         const std::uint64_t recordBytes =
             static_cast<std::uint64_t>
             (sizeof(dsmcParcel::TransferData));
         for (label src = 0; src < nProcs_; ++src)
         {
+            if (indexed && src == myRank_ && recvSizes[src] != 0)
+            {
+                FatalErrorInFunction << "Unexpected flat migration payload from self"
+                    << abort(FatalError);
+            }
             if (src == myRank_ || recvSizes[src] == 0) continue;
             if (recvSizes[src] % recordBytes != 0)
             {
@@ -7947,11 +8179,24 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
             }
             const std::uint64_t nRecords =
                 recvSizes[src] / recordBytes;
+            if (indexed)
+            {
+                const std::uint64_t available = std::numeric_limits<label>::max()-oldKeptSize;
+                if (nRecords > available-totalInbound)
+                {
+                    FatalErrorInFunction << "Inbound flat parcel count exceeds label range"
+                        << abort(FatalError);
+                }
+                totalInbound += nRecords;
+            }
             if (nRecords > maxIncomingRecords)
             {
                 maxIncomingRecords = nRecords;
             }
         }
+
+        const label finalKeptSize = oldKeptSize + label(totalInbound);
+        if (indexed && finalKeptSize > kept.capacity()) kept.setCapacity(finalKeptSize);
 
         DynamicList<MPI_Request> sendReqs;
         for (label dst = 0; dst < nProcs_; ++dst)
@@ -7995,7 +8240,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
         const label recvChunkRecords = label(capacity);
         recvChunks[0].setSize(recvChunkRecords);
         recvChunks[1].setSize(recvChunkRecords);
-        List<dsmcParcel*> received(recvChunkRecords);
+        List<dsmcParcel*> received(indexed ? 0 : recvChunkRecords);
         MPI_Request recvReqs[2] =
         {
             MPI_REQUEST_NULL,
@@ -8053,13 +8298,20 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
                 ++dsmcMigChunkCount_;   // §35 P0
                 const auto tChunkDeserializeStart =
                     std::chrono::steady_clock::now();
+                const label base = kept.size();
+                if (indexed)
+                {
+                    kept.setSize(base + nChunk);
+                    ++phase2.recvChunks;
+                }
+                dsmcParcel** const chunk = indexed ? kept.data()+base : received.data();
 #ifdef _OPENMP
                 if (maintainMoveOrdered && cloud_.ompNumThreads() > 1)
                 {
                     #pragma omp parallel for num_threads(cloud_.ompNumThreads()) schedule(static)
                     for (label j = 0; j < nChunk; ++j)
                     {
-                        received[j] = dsmcParcel::unpackTransfer
+                        chunk[j] = dsmcParcel::unpackTransfer
                         (
                             mesh_,
                             recvChunks[completedSlot][j]
@@ -8071,7 +8323,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
                 {
                     for (label j = 0; j < nChunk; ++j)
                     {
-                        received[j] = dsmcParcel::unpackTransfer
+                        chunk[j] = dsmcParcel::unpackTransfer
                         (
                             mesh_,
                             recvChunks[completedSlot][j]
@@ -8095,8 +8347,8 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
                     // this path: the post-transfer code below re-establishes
                     // the ordered view (setMoveOrderedParcels) or clears all
                     // traversal caches (clearMoveOrderedParcels).
-                    cloud_.Cloud<dsmcParcel>::addParticle(received[j]);
-                    kept.append(received[j]);
+                    cloud_.Cloud<dsmcParcel>::addParticle(chunk[j]);
+                    if (!indexed) kept.append(chunk[j]);
                 }
                 nRecv += nChunk;
                 chunkAppendWall += std::chrono::duration<scalar>
@@ -8137,6 +8389,13 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
                 }
                 expectedSlot = 1 - expectedSlot;
             }
+        }
+
+        if (indexed && (kept.size() != finalKeptSize || kept.size() != cloud_.size()))
+        {
+            FatalErrorInFunction << "Indexed receive length mismatch: expected "
+                << finalKeptSize << " kept " << kept.size() << " cloud " << cloud_.size()
+                << abort(FatalError);
         }
 
         if (sendReqs.size() > 0)

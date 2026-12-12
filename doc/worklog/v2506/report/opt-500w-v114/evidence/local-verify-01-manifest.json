@@ -1,0 +1,1985 @@
+{
+  "run_id": "local-verify-01",
+  "executed_at": "2026-12-11T03:34:12.344803-08:00",
+  "contract_path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/doc/worklog/v2506/plan/opt-500w-v114/20261211-phase1-dlb-ctrl.md",
+  "repo": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb",
+  "test_scope": "local WSL",
+  "remote_commands_executed": 0,
+  "baseline_head": "a606c70e4c9aca5894be68b3e36f7b334c1c4dc3",
+  "candidate_head": "a606c70e4c9aca5894be68b3e36f7b334c1c4dc3",
+  "identities": {
+    "baseline": {
+      "sha256": {
+        "bin/dsmcFoam+": "02063cba048774c1ede2ace5ca43291a8a1c80bfc0ac8823504e0e7a841c9a1f",
+        "bin/dsmcInitialise+": "03412e4dc3c57a063db853904a7ea9ab9ceed2f84a7404827a7250ecdd29701f",
+        "bin/reconstructPar": "6a096e197b836135eb6f1fdd003c8a59e0075670146df12dfa300eafe3b4d23f",
+        "lib/libdsmcFoam+.so": "387667accc33e9cbf497388c92506953b7d478967ed8e5b6d3d2fe97c0489a79",
+        "lib/liblagrangian+.so": "9832d1960a7e54910ca1ac9947742c0c700935f0bbae5e2f26014b01a6fd12f6",
+        "lib/libreconstruct.so": "e9534bb57624b234dbffbe41f534d938c8c58ad905f0aece3d9047d1113cf59c"
+      },
+      "evidence": "baseline.identity.log",
+      "verified": true,
+      "help_exit_codes": {
+        "dsmcFoam+": 0,
+        "dsmcInitialise+": 0,
+        "reconstructPar": 0
+      }
+    },
+    "candidate": {
+      "sha256": {
+        "bin/dsmcFoam+": "0930e72398286dd60c3e26853f81b00aaae472e78a404ebcb554224ac55d0d3f",
+        "bin/dsmcInitialise+": "2bfedc6b303d9eb17b198bc468a17d074f3d715a246dd5f37666ec16f203ad44",
+        "bin/reconstructPar": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+        "lib/libdsmcFoam+.so": "c5b6ea8e75cde01a5f7b2d1f30120e7ae157b5a2dc2d32ca2462204cf792cdab",
+        "lib/liblagrangian+.so": "9832d1960a7e54910ca1ac9947742c0c700935f0bbae5e2f26014b01a6fd12f6",
+        "lib/libreconstruct.so": "4362c10853e0798d4309314d7ba00633e6172cf0ff93e844fa6cbe10c5409aff"
+      },
+      "evidence": "candidate.identity.log",
+      "verified": true,
+      "help_exit_codes": {
+        "dsmcFoam+": 0,
+        "dsmcInitialise+": 0,
+        "reconstructPar": 0
+      }
+    }
+  },
+  "differing_artifacts": [
+    "bin/dsmcFoam+",
+    "bin/dsmcInitialise+",
+    "bin/reconstructPar",
+    "lib/libdsmcFoam+.so",
+    "lib/libreconstruct.so"
+  ],
+  "commands": {
+    "bash identity.sh": {
+      "exit_code": 0,
+      "evidence": "identity.exit"
+    },
+    "git diff --exit-code 683798b6 -- src applications": {
+      "exit_code": 0,
+      "evidence": "baseline-v1135-source.exit"
+    },
+    "candidate ldd excludes main platforms": {
+      "exit_code": 0,
+      "evidence": "candidate-no-main-platform.exit"
+    },
+    "bash build_trace.sh": {
+      "exit_code": 0,
+      "evidence": "build_trace.exit"
+    },
+    "python3 units.py": {
+      "exit_code": 0,
+      "evidence": "units.exit"
+    },
+    "bash l1.sh": {
+      "exit_code": 1,
+      "evidence": "l1-comparison.exit"
+    },
+    "bash l1-sync.sh baseline/candidate + python3 compare.py": {
+      "exit_code": 1,
+      "evidence": "l1-sync-comparison.exit"
+    },
+    "python3 check_short.py": {
+      "exit_code": 0,
+      "evidence": "short-checks.exit"
+    },
+    "python3 replay.py": {
+      "exit_code": 0,
+      "evidence": "replay.exit"
+    },
+    "python3 negative.py": {
+      "exit_code": 0,
+      "evidence": "negative.exit"
+    },
+    "python3 ../scripts/bjm8_p1_ctl.py --self-test": {
+      "exit_code": 0,
+      "evidence": "controller-self-test.exit"
+    }
+  },
+  "runs": {
+    "B0": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/doc/scripts/env.sh",
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "command_path": "B0/command.txt",
+      "control_dict": "B0/controlDict",
+      "log": "B0/solver.stdout",
+      "compact_log": "B0/events.log",
+      "maps": "B0/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3732121",
+        "1": "3732122"
+      },
+      "batched_dlb_events": 2,
+      "launcher_exit": 0
+    },
+    "C1_compat": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "C1_compat/command.txt",
+      "control_dict": "C1_compat/controlDict",
+      "log": "C1_compat/solver.stdout",
+      "compact_log": "C1_compat/events.log",
+      "maps": "C1_compat/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3747356",
+        "1": "3747357"
+      },
+      "batched_dlb_events": 2,
+      "launcher_exit": 0
+    },
+    "C1_new": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "C1_new/command.txt",
+      "control_dict": "C1_new/controlDict",
+      "log": "C1_new/solver.stdout",
+      "compact_log": "C1_new/events.log",
+      "maps": "C1_new/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3785150",
+        "1": "3785151"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L2_imbalance": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 31,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L2_imbalance/command.txt",
+      "control_dict": "L2_imbalance/controlDict",
+      "log": "L2_imbalance/solver.stdout",
+      "compact_log": "L2_imbalance/events.log",
+      "maps": "L2_imbalance/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3740765",
+        "1": "3740766"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L2_legacy": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 31,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L2_legacy/command.txt",
+      "control_dict": "L2_legacy/controlDict",
+      "log": "L2_legacy/solver.stdout",
+      "compact_log": "L2_legacy/events.log",
+      "maps": "L2_legacy/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3742424",
+        "1": "3742425"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L3_imbalance": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 50,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_imbalance/command.txt",
+      "control_dict": "L3_imbalance/controlDict",
+      "log": "L3_imbalance/solver.stdout",
+      "compact_log": "L3_imbalance/events.log",
+      "maps": "L3_imbalance/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3737329",
+        "1": "3737330"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L3_large_imbalance": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 74,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_large_imbalance/command.txt",
+      "control_dict": "L3_large_imbalance/controlDict",
+      "log": "L3_large_imbalance/solver.stdout",
+      "compact_log": "L3_large_imbalance/events.log",
+      "maps": "L3_large_imbalance/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3750605",
+        "1": "3750606"
+      },
+      "batched_dlb_events": 4,
+      "launcher_exit": 0
+    },
+    "L3_large_legacy": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 74,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_large_legacy/command.txt",
+      "control_dict": "L3_large_legacy/controlDict",
+      "log": "L3_large_legacy/solver.stdout",
+      "compact_log": "L3_large_legacy/events.log",
+      "maps": "L3_large_legacy/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3753938",
+        "1": "3753939"
+      },
+      "batched_dlb_events": 3,
+      "launcher_exit": 0
+    },
+    "L3_legacy": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 50,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_legacy/command.txt",
+      "control_dict": "L3_legacy/controlDict",
+      "log": "L3_legacy/solver.stdout",
+      "compact_log": "L3_legacy/events.log",
+      "maps": "L3_legacy/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3739058",
+        "1": "3739059"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L3_threshold_imbalance": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 74,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_threshold_imbalance/command.txt",
+      "control_dict": "L3_threshold_imbalance/controlDict",
+      "log": "L3_threshold_imbalance/solver.stdout",
+      "compact_log": "L3_threshold_imbalance/events.log",
+      "maps": "L3_threshold_imbalance/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3787382",
+        "1": "3787384"
+      },
+      "batched_dlb_events": 4,
+      "launcher_exit": 0
+    },
+    "L3_threshold_legacy": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 74,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L3_threshold_legacy/command.txt",
+      "control_dict": "L3_threshold_legacy/controlDict",
+      "log": "L3_threshold_legacy/solver.stdout",
+      "compact_log": "L3_threshold_legacy/events.log",
+      "maps": "L3_threshold_legacy/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3790531",
+        "1": "3790532"
+      },
+      "batched_dlb_events": 5,
+      "launcher_exit": 0
+    },
+    "L4_forced": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 34,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_forced/command.txt",
+      "control_dict": "L4_forced/controlDict",
+      "log": "L4_forced/solver.stdout",
+      "compact_log": "L4_forced/events.log",
+      "maps": "L4_forced/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3752250",
+        "1": "3752251"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L4_min_gap": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 64,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_min_gap/command.txt",
+      "control_dict": "L4_min_gap/controlDict",
+      "log": "L4_min_gap/solver.stdout",
+      "compact_log": "L4_min_gap/events.log",
+      "maps": "L4_min_gap/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3775213",
+        "1": "3775214"
+      },
+      "batched_dlb_events": 2,
+      "launcher_exit": 0
+    },
+    "L4_one_near": {
+      "ranks": 4,
+      "threads": 1,
+      "steps": 37,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_one_near/command.txt",
+      "control_dict": "L4_one_near/controlDict",
+      "log": "L4_one_near/solver.stdout",
+      "compact_log": "L4_one_near/events.log",
+      "maps": "L4_one_near/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3747349",
+        "1": "3747350",
+        "2": "3747351",
+        "3": "3747352"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L4_one_probe": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 54,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_one_probe/command.txt",
+      "control_dict": "L4_one_probe/controlDict",
+      "log": "L4_one_probe/solver.stdout",
+      "compact_log": "L4_one_probe/events.log",
+      "maps": "L4_one_probe/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3768706",
+        "1": "3768707"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L4_priority": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 41,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_priority/command.txt",
+      "control_dict": "L4_priority/controlDict",
+      "log": "L4_priority/solver.stdout",
+      "compact_log": "L4_priority/events.log",
+      "maps": "L4_priority/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3750600",
+        "1": "3750601"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L4_window_near": {
+      "ranks": 4,
+      "threads": 1,
+      "steps": 54,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_window_near/command.txt",
+      "control_dict": "L4_window_near/controlDict",
+      "log": "L4_window_near/solver.stdout",
+      "compact_log": "L4_window_near/events.log",
+      "maps": "L4_window_near/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3758911",
+        "1": "3758912",
+        "2": "3758913",
+        "3": "3758914"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L4_zero": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 35,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_zero/command.txt",
+      "control_dict": "L4_zero/controlDict",
+      "log": "L4_zero/solver.stdout",
+      "compact_log": "L4_zero/events.log",
+      "maps": "L4_zero/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3744065",
+        "1": "3744066"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L4_zero_probe": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 54,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L4_zero_probe/command.txt",
+      "control_dict": "L4_zero_probe/controlDict",
+      "log": "L4_zero_probe/solver.stdout",
+      "compact_log": "L4_zero_probe/events.log",
+      "maps": "L4_zero_probe/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3763035",
+        "1": "3763036"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L5_accept_transaction": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 66,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L5_accept_transaction/command.txt",
+      "control_dict": "L5_accept_transaction/controlDict",
+      "log": "L5_accept_transaction/solver.stdout",
+      "compact_log": "L5_accept_transaction/events.log",
+      "maps": "L5_accept_transaction/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3792231",
+        "1": "3792232"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L5_k0_reject": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 46,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L5_k0_reject/command.txt",
+      "control_dict": "L5_k0_reject/controlDict",
+      "log": "L5_k0_reject/solver.stdout",
+      "compact_log": "L5_k0_reject/events.log",
+      "maps": "L5_k0_reject/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3755598",
+        "1": "3755599"
+      },
+      "batched_dlb_events": 1,
+      "launcher_exit": 0
+    },
+    "L5_scaling": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 33,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L5_scaling/command.txt",
+      "control_dict": "L5_scaling/controlDict",
+      "log": "L5_scaling/solver.stdout",
+      "compact_log": "L5_scaling/events.log",
+      "maps": "L5_scaling/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3758491",
+        "1": "3758492"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "L5_scaling_dump": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 33,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "L5_scaling_dump/command.txt",
+      "control_dict": "L5_scaling_dump/controlDict",
+      "log": "L5_scaling_dump/solver.stdout",
+      "compact_log": "L5_scaling_dump/events.log",
+      "maps": "L5_scaling_dump/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3788762",
+        "1": "3788763"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "invalid_BackOffCriterion": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_BackOffCriterion/command.txt",
+      "control_dict": "invalid_BackOffCriterion/controlDict",
+      "log": "invalid_BackOffCriterion/solver.stdout",
+      "compact_log": "invalid_BackOffCriterion/events.log",
+      "maps": "invalid_BackOffCriterion/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3760584",
+        "1": "3760585"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_CellWeight": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_CellWeight/command.txt",
+      "control_dict": "invalid_CellWeight/controlDict",
+      "log": "invalid_CellWeight/solver.stdout",
+      "compact_log": "invalid_CellWeight/events.log",
+      "maps": "invalid_CellWeight/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3778522",
+        "1": "3778523"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackDeadband": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackDeadband/command.txt",
+      "control_dict": "invalid_WorkFeedbackDeadband/controlDict",
+      "log": "invalid_WorkFeedbackDeadband/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackDeadband/events.log",
+      "maps": "invalid_WorkFeedbackDeadband/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3770370",
+        "1": "3770371"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackIntegralAlpha": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackIntegralAlpha/command.txt",
+      "control_dict": "invalid_WorkFeedbackIntegralAlpha/controlDict",
+      "log": "invalid_WorkFeedbackIntegralAlpha/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackIntegralAlpha/events.log",
+      "maps": "invalid_WorkFeedbackIntegralAlpha/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": false,
+      "rank_mapping": {},
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackIntegralGamma": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackIntegralGamma/command.txt",
+      "control_dict": "invalid_WorkFeedbackIntegralGamma/controlDict",
+      "log": "invalid_WorkFeedbackIntegralGamma/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackIntegralGamma/events.log",
+      "maps": "invalid_WorkFeedbackIntegralGamma/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3767994",
+        "1": "3767995"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackMaxStepFactor": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackMaxStepFactor/command.txt",
+      "control_dict": "invalid_WorkFeedbackMaxStepFactor/controlDict",
+      "log": "invalid_WorkFeedbackMaxStepFactor/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackMaxStepFactor/events.log",
+      "maps": "invalid_WorkFeedbackMaxStepFactor/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3771995",
+        "1": "3771996"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackMode": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackMode/command.txt",
+      "control_dict": "invalid_WorkFeedbackMode/controlDict",
+      "log": "invalid_WorkFeedbackMode/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackMode/events.log",
+      "maps": "invalid_WorkFeedbackMode/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": false,
+      "rank_mapping": {},
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackScaleMax": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackScaleMax/command.txt",
+      "control_dict": "invalid_WorkFeedbackScaleMax/controlDict",
+      "log": "invalid_WorkFeedbackScaleMax/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackScaleMax/events.log",
+      "maps": "invalid_WorkFeedbackScaleMax/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3776891",
+        "1": "3776892"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "invalid_WorkFeedbackScaleMin": {
+      "ranks": 2,
+      "threads": 1,
+      "steps": 1,
+      "exit_code": 1,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/test_inputma/pal-phd-3.3.1-test-dlb-output-processor",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "1",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "invalid_WorkFeedbackScaleMin/command.txt",
+      "control_dict": "invalid_WorkFeedbackScaleMin/controlDict",
+      "log": "invalid_WorkFeedbackScaleMin/solver.stdout",
+      "compact_log": "invalid_WorkFeedbackScaleMin/events.log",
+      "maps": "invalid_WorkFeedbackScaleMin/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": false,
+      "rank_mapping": {},
+      "batched_dlb_events": 0,
+      "launcher_exit": 1
+    },
+    "sync_B0": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/doc/scripts/env.sh",
+      "command_path": "sync_B0/command.txt",
+      "control_dict": "sync_B0/controlDict",
+      "log": "sync_B0/solver.stdout",
+      "compact_log": "sync_B0/events.log",
+      "maps": "sync_B0/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3794007",
+        "1": "3794008"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "sync_C1_compat": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "sync_C1_compat/command.txt",
+      "control_dict": "sync_C1_compat/controlDict",
+      "log": "sync_C1_compat/solver.stdout",
+      "compact_log": "sync_C1_compat/events.log",
+      "maps": "sync_C1_compat/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3795688",
+        "1": "3795689"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    },
+    "sync_C1_new": {
+      "ranks": 2,
+      "threads": 4,
+      "steps": 300,
+      "exit_code": 0,
+      "source_case": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/run/hyStrath/dsmcFoam+/xcx_test/zb-cylinder-react-validate/mpi2omp4",
+      "expected_lib": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+      "rank_domains": "4",
+      "env_script": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/doc/scripts/env-worktree.sh",
+      "command_path": "sync_C1_new/command.txt",
+      "control_dict": "sync_C1_new/controlDict",
+      "log": "sync_C1_new/solver.stdout",
+      "compact_log": "sync_C1_new/events.log",
+      "maps": "sync_C1_new/maps.json",
+      "running_identity_pass": true,
+      "domains_pass": true,
+      "rank_mapping": {
+        "0": "3798707",
+        "1": "3798708"
+      },
+      "batched_dlb_events": 0,
+      "launcher_exit": 0
+    }
+  },
+  "tests": [
+    {
+      "test": "L0_artifact_identity",
+      "status": "通过",
+      "category": "",
+      "expected": "每侧 6 件 SHA-256、ldd 隔离、3 个 -help 退出 0",
+      "observed": {
+        "different_sha256": [
+          "bin/dsmcFoam+",
+          "bin/dsmcInitialise+",
+          "bin/reconstructPar",
+          "lib/libdsmcFoam+.so",
+          "lib/libreconstruct.so"
+        ]
+      },
+      "evidence": [
+        "baseline.identity.log",
+        "candidate.identity.log",
+        "baseline-identity/",
+        "candidate-identity/",
+        "baseline-v1135-source.exit",
+        "candidate-no-main-platform.exit"
+      ]
+    },
+    {
+      "test": "L0_runtime_maps_pin",
+      "status": "通过",
+      "category": "",
+      "expected": "每个成功算例验全 rank 的加载路径和域宽",
+      "observed": {
+        "runs": 26,
+        "bad_maps": [],
+        "bad_domains": []
+      },
+      "evidence": [
+        "manifest.json",
+        "C1_new/maps.json",
+        "L4_window_near/maps.json"
+      ]
+    },
+    {
+      "test": "L1_B0_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 1,
+        "m": 0,
+        "ctrl": 0,
+        "errors": []
+      },
+      "evidence": [
+        "B0/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_B0_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 215.956013,
+        "1": 273.501826
+      },
+      "evidence": [
+        "B0/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_compat_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 1,
+        "m": 0,
+        "ctrl": 2,
+        "errors": []
+      },
+      "evidence": [
+        "C1_compat/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_compat_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 249.008308,
+        "1": 337.803183
+      },
+      "evidence": [
+        "C1_compat/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_compat_particles",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.05%",
+      "observed": {
+        "B0": 1957906.0,
+        "candidate": 1957727.0,
+        "percent": 0.009142420524785153
+      },
+      "evidence": [
+        "C1_compat/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_compat_energy",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "对 B0 偏差 <0.02%",
+      "observed": {
+        "B0": 0.001962303544,
+        "candidate": 0.001961803136,
+        "percent": 0.025501049597031006
+      },
+      "evidence": [
+        "C1_compat/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_compat_collisions",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.2%",
+      "observed": {
+        "B0": 42839139.0,
+        "candidate": 42841063.0,
+        "percent": 0.004491220049964123
+      },
+      "evidence": [
+        "C1_compat/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_new_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 0,
+        "m": 1,
+        "ctrl": 1,
+        "errors": []
+      },
+      "evidence": [
+        "C1_new/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_new_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 46.802564,
+        "1": 19.584625
+      },
+      "evidence": [
+        "C1_new/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_new_particles",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.05%",
+      "observed": {
+        "B0": 1957906.0,
+        "candidate": 1958152.0,
+        "percent": 0.012564443849704735
+      },
+      "evidence": [
+        "C1_new/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_new_energy",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.02%",
+      "observed": {
+        "B0": 0.001962303544,
+        "candidate": 0.001962591396,
+        "percent": 0.014669086282806094
+      },
+      "evidence": [
+        "C1_new/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_C1_new_collisions",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.2%",
+      "observed": {
+        "B0": 42839139.0,
+        "candidate": 42834473.0,
+        "percent": 0.010891908915349583
+      },
+      "evidence": [
+        "C1_new/events.log",
+        "l1-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_B0_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 4,
+        "m": 0,
+        "ctrl": 0,
+        "errors": []
+      },
+      "evidence": [
+        "sync_B0/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_B0_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 0.36439,
+        "1": 2.557577
+      },
+      "evidence": [
+        "sync_B0/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_compat_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 4,
+        "m": 0,
+        "ctrl": 6,
+        "errors": []
+      },
+      "evidence": [
+        "sync_C1_compat/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_compat_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 6.61513,
+        "1": 0.083333
+      },
+      "evidence": [
+        "sync_C1_compat/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_compat_particles",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.05%",
+      "observed": {
+        "B0": 1958224.0,
+        "candidate": 1958083.0,
+        "percent": 0.007200401996911487
+      },
+      "evidence": [
+        "sync_C1_compat/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_compat_energy",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "对 B0 偏差 <0.02%",
+      "observed": {
+        "B0": 0.001962638376,
+        "candidate": 0.001963244034,
+        "percent": 0.0308593782434163
+      },
+      "evidence": [
+        "sync_C1_compat/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_compat_collisions",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.2%",
+      "observed": {
+        "B0": 42820650.0,
+        "candidate": 42840777.0,
+        "percent": 0.04700302307414764
+      },
+      "evidence": [
+        "sync_C1_compat/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_new_run_signals",
+      "status": "通过",
+      "category": "",
+      "expected": "正常 300 步、stuck=0、对应信号",
+      "observed": {
+        "rc": 0,
+        "stuck": 0.0,
+        "k": 0,
+        "m": 5,
+        "ctrl": 6,
+        "errors": []
+      },
+      "evidence": [
+        "sync_C1_new/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_new_P0",
+      "status": "失败",
+      "category": "求解器失败",
+      "expected": "各 rank 差值 <1 ms",
+      "observed": {
+        "0": 8.975318,
+        "1": 7.7151
+      },
+      "evidence": [
+        "sync_C1_new/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_new_particles",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.05%",
+      "observed": {
+        "B0": 1958224.0,
+        "candidate": 1957731.0,
+        "percent": 0.025175873648775625
+      },
+      "evidence": [
+        "sync_C1_new/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_new_energy",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.02%",
+      "observed": {
+        "B0": 0.001962638376,
+        "candidate": 0.001962384175,
+        "percent": 0.012952003950825812
+      },
+      "evidence": [
+        "sync_C1_new/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L1_sync_C1_new_collisions",
+      "status": "通过",
+      "category": "",
+      "expected": "对 B0 偏差 <0.2%",
+      "observed": {
+        "B0": 42820650.0,
+        "candidate": 42851310.0,
+        "percent": 0.07160096822444312
+      },
+      "evidence": [
+        "sync_C1_new/events.log",
+        "l1-sync-comparison.json"
+      ]
+    },
+    {
+      "test": "L4_production_transition",
+      "status": "通过",
+      "category": "",
+      "expected": "精确等号解除、跳过优先级、强制清历史",
+      "observed": "生产函数表驱动断言",
+      "evidence": [
+        "units.log",
+        "units.cc",
+        "production_units.inc"
+      ]
+    },
+    {
+      "test": "L5_projection_weight_math",
+      "status": "通过",
+      "category": "",
+      "expected": "每项投影与权重边界断言通过",
+      "observed": "四 rank 与双 rank 反例、逐位死区、盒界饱和、反转、2000 次更新、权重取整/钳位",
+      "evidence": [
+        "units.log",
+        "units.cc",
+        "production_units.inc"
+      ]
+    },
+    {
+      "test": "L2_imbalance",
+      "status": "通过",
+      "category": "",
+      "expected": "首次自动执行且 futile=0",
+      "observed": {
+        "step": 30,
+        "windowSteps": "30",
+        "mode": "integralScale",
+        "backOffCriterion": "imbalance",
+        "reason": "threshold",
+        "action": "execute",
+        "lastI": 0.0,
+        "I": 1.265519764,
+        "futile": 0,
+        "rem": 0,
+        "nChanged": 0,
+        "outcome": "AcceptedNoChange",
+        "mMin": "1",
+        "mMax": "1",
+        "deadbandRanks": "0",
+        "clampedRanks": "0",
+        "maxWorkRank": "-1",
+        "minWorkRank": "-1",
+        "trial": [
+          1.0,
+          1.0
+        ]
+      },
+      "evidence": [
+        "L2_imbalance/events.log",
+        "L2_imbalance/rank-0.state"
+      ]
+    },
+    {
+      "test": "L2_legacy",
+      "status": "通过",
+      "category": "",
+      "expected": "首次自动执行且 futile=0",
+      "observed": {
+        "step": 30,
+        "windowSteps": "30",
+        "mode": "integralScale",
+        "backOffCriterion": "legacy",
+        "reason": "threshold",
+        "action": "execute",
+        "lastI": 0.0,
+        "I": 1.267914485,
+        "futile": 0,
+        "rem": 0,
+        "nChanged": 0,
+        "outcome": "AcceptedNoChange",
+        "mMin": "1",
+        "mMax": "1",
+        "deadbandRanks": "0",
+        "clampedRanks": "0",
+        "maxWorkRank": "-1",
+        "minWorkRank": "-1",
+        "trial": [
+          1.0,
+          1.0
+        ]
+      },
+      "evidence": [
+        "L2_legacy/events.log",
+        "L2_legacy/rank-0.state"
+      ]
+    },
+    {
+      "test": "L3_large_change_window_probe",
+      "status": "通过",
+      "category": "",
+      "expected": "连续两次降幅 <100，前一换主 >0.1%，两次 skip 后一次探针，legacy 执行",
+      "observed": {
+        "imbalance": {
+          "changed_ratio": 0.009841480158615856,
+          "steps": [
+            [
+              30,
+              "threshold",
+              0,
+              1.310641436,
+              51453
+            ],
+            [
+              40,
+              "threshold",
+              0,
+              1.031568958,
+              1025
+            ],
+            [
+              50,
+              "backOff",
+              1,
+              1.045262752,
+              0
+            ],
+            [
+              57,
+              "backOff",
+              -1,
+              1.161497878,
+              0
+            ],
+            [
+              59,
+              "probe",
+              0,
+              1.243997171,
+              101050
+            ]
+          ]
+        },
+        "legacy": {
+          "changed_ratio": 0.009841480158615856,
+          "steps": [
+            [
+              30,
+              "threshold",
+              0,
+              1.27461571,
+              51453
+            ],
+            [
+              40,
+              "threshold",
+              0,
+              1.163857721,
+              1025
+            ],
+            [
+              50,
+              "threshold",
+              0,
+              1.187603122,
+              7631
+            ],
+            [
+              60,
+              "threshold",
+              0,
+              1.204574761,
+              6649
+            ],
+            [
+              70,
+              "threshold",
+              0,
+              1.07052426,
+              102079
+            ]
+          ]
+        }
+      },
+      "evidence": [
+        "L3_threshold_imbalance/events.log",
+        "L3_threshold_legacy/events.log"
+      ]
+    },
+    {
+      "test": "L4_zero_probe",
+      "status": "通过",
+      "category": "",
+      "expected": "指定边界与运行时证据相符",
+      "observed": {
+        "skip": 34,
+        "probe": 37
+      },
+      "evidence": [
+        "L4_zero_probe/events.log",
+        "L4_zero_probe/rank-0.state"
+      ]
+    },
+    {
+      "test": "L4_one_probe",
+      "status": "通过",
+      "category": "",
+      "expected": "指定边界与运行时证据相符",
+      "observed": {
+        "skip": 37,
+        "probe": 38
+      },
+      "evidence": [
+        "L4_one_probe/events.log",
+        "L4_one_probe/rank-0.state"
+      ]
+    },
+    {
+      "test": "L4_nearEnd_window_frozen",
+      "status": "通过",
+      "category": "",
+      "expected": "nearEnd 时活动跳窗剩余检查数保持不变",
+      "observed": [
+        [
+          50,
+          1,
+          1
+        ],
+        [
+          51,
+          1,
+          1
+        ]
+      ],
+      "evidence": [
+        "L4_window_near/events.log",
+        "L4_window_near/rank-0.state"
+      ]
+    },
+    {
+      "test": "L4_minGap",
+      "status": "通过",
+      "category": "",
+      "expected": "15 步 minGap 不推进控制状态",
+      "observed": {
+        "first_change": 30,
+        "next_event": 50,
+        "frozen_steps": 14,
+        "measured_work_samples": 35
+      },
+      "evidence": [
+        "L4_min_gap/events.log",
+        "L4_min_gap/rank-0.state"
+      ]
+    },
+    {
+      "test": "L4_forced_history",
+      "status": "通过",
+      "category": "",
+      "expected": "forced 执行后自动基线、退避计数归零",
+      "observed": [
+        30,
+        32
+      ],
+      "evidence": [
+        "L4_forced/events.log",
+        "L4_forced/rank-0.state",
+        "units.log"
+      ]
+    },
+    {
+      "test": "L4_rank_state",
+      "status": "通过",
+      "category": "",
+      "expected": "所有 rank 的退避和积分状态逐位一致",
+      "observed": {
+        "L2_imbalance": {
+          "ranks": 2,
+          "state_rows": 3
+        },
+        "L2_legacy": {
+          "ranks": 2,
+          "state_rows": 3
+        },
+        "L3_threshold_imbalance": {
+          "ranks": 2,
+          "state_rows": 46
+        },
+        "L3_threshold_legacy": {
+          "ranks": 2,
+          "state_rows": 46
+        },
+        "L4_window_near": {
+          "ranks": 4,
+          "state_rows": 26
+        },
+        "L5_accept_transaction": {
+          "ranks": 2,
+          "state_rows": 38
+        }
+      },
+      "evidence": [
+        "L4_window_near/rank-0.state",
+        "L5_accept_transaction/rank-0.state"
+      ]
+    },
+    {
+      "test": "L5_commit_rollback",
+      "status": "通过",
+      "category": "",
+      "expected": "非平凡倍率在两种 Accepted 提交，在 Rejected 回滚",
+      "observed": {
+        "AcceptedChanged": {
+          "case": "L3_large_imbalance",
+          "step": 70,
+          "before": [
+            0.9571403021376909,
+            1.044778908344561
+          ],
+          "trial": [
+            0.976961833,
+            1.02358144
+          ],
+          "after": [
+            0.9769618329698746,
+            1.0235814401879872
+          ]
+        },
+        "AcceptedNoChange": {
+          "case": "L5_k0_reject",
+          "step": 39,
+          "before": [
+            1.0,
+            1.0
+          ],
+          "trial": [
+            1.013198324,
+            0.9869736029
+          ],
+          "after": [
+            1.013198323712315,
+            0.9869736028935017
+          ]
+        },
+        "Rejected": {
+          "case": "L5_accept_transaction",
+          "step": 59,
+          "before": [
+            1.0,
+            1.0
+          ],
+          "trial": [
+            0.962639393,
+            1.038810594
+          ],
+          "after": [
+            1.0,
+            1.0
+          ]
+        }
+      },
+      "evidence": [
+        "L3_imbalance/events.log",
+        "L3_large_imbalance/events.log",
+        "L5_accept_transaction/events.log",
+        "L5_accept_transaction/rank-0.state"
+      ]
+    },
+    {
+      "test": "L5_accept_transaction_weights",
+      "status": "通过",
+      "category": "",
+      "expected": "指定边界与运行时证据相符",
+      "observed": {
+        "global_unscaled": 58952,
+        "factor": 1,
+        "empty_cells": 60210,
+        "one_particle_cells": 31895
+      },
+      "evidence": [
+        "L5_accept_transaction/events.log",
+        "L5_accept_transaction/case/parmetisInput/e1"
+      ]
+    },
+    {
+      "test": "L5_scaling_dump_weights",
+      "status": "通过",
+      "category": "",
+      "expected": "指定边界与运行时证据相符",
+      "observed": {
+        "global_unscaled": 3124588952,
+        "factor": 3125,
+        "empty_cells": 60210,
+        "one_particle_cells": 31895
+      },
+      "evidence": [
+        "L5_scaling_dump/events.log",
+        "L5_scaling_dump/case/parmetisInput/e1"
+      ]
+    },
+    {
+      "test": "L5_invalid_BackOffCriterion",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Unknown replicatedMeshDLBBackOffCriterion"
+      },
+      "evidence": [
+        "invalid_BackOffCriterion/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackMode",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Unknown replicatedMeshDLBWorkFeedbackMode"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackMode/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackIntegralAlpha",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackIntegralAlpha/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackIntegralGamma",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackIntegralGamma/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackDeadband",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackDeadband/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackMaxStepFactor",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackMaxStepFactor/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackScaleMin",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackScaleMin/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_WorkFeedbackScaleMax",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_WorkFeedbackScaleMax/events.log"
+      ]
+    },
+    {
+      "test": "L5_invalid_CellWeight",
+      "status": "通过",
+      "category": "",
+      "expected": "非法配置 FatalError",
+      "observed": {
+        "exit": 1,
+        "diagnostic": "Invalid replicatedMeshDLB work-feedback parameters"
+      },
+      "evidence": [
+        "invalid_CellWeight/events.log"
+      ]
+    },
+    {
+      "test": "L6_r2_and_framed_replay",
+      "status": "通过",
+      "category": "",
+      "expected": "两个解析器回放 r2 与各自时钟格式的事件样本并精确计数",
+      "observed": {
+        "history_logs": 5,
+        "event_counts": {
+          "k0": {
+            "old": {
+              "k": 0,
+              "triggers": 2,
+              "total_iterations": 1000.0
+            },
+            "phase1": {
+              "k": 0,
+              "triggers": 2,
+              "total_iterations": 500.0,
+              "dlb_ctrl": 2,
+              "dlb_work_feedback_m": 2,
+              "skipped": 0,
+              "rejected": 0
+            }
+          },
+          "skip": {
+            "old": {
+              "k": 0,
+              "triggers": 6,
+              "total_iterations": 1000.0
+            },
+            "phase1": {
+              "k": 0,
+              "triggers": 6,
+              "total_iterations": 500.0,
+              "dlb_ctrl": 6,
+              "dlb_work_feedback_m": 4,
+              "skipped": 2,
+              "rejected": 0
+            }
+          },
+          "rejected": {
+            "old": {
+              "k": 0,
+              "triggers": 4,
+              "total_iterations": 1000.0
+            },
+            "phase1": {
+              "k": 0,
+              "triggers": 4,
+              "total_iterations": 500.0,
+              "dlb_ctrl": 4,
+              "dlb_work_feedback_m": 4,
+              "skipped": 0,
+              "rejected": 3
+            }
+          }
+        },
+        "errors": []
+      },
+      "evidence": [
+        "replay.json",
+        "parser-fixtures/"
+      ]
+    },
+    {
+      "test": "L6_direct_short_log_replay",
+      "status": "失败",
+      "category": "测试脚本失败（两份既有解析器的 5e-6 时钟约束）",
+      "expected": "直接回放本地短日志成功",
+      "observed": {
+        "k0": [
+          "old",
+          "phase1"
+        ],
+        "skip": [
+          "old",
+          "phase1"
+        ],
+        "rejected": [
+          "old",
+          "phase1"
+        ]
+      },
+      "evidence": [
+        "replay.json"
+      ]
+    },
+    {
+      "test": "L6_comparator_negatives",
+      "status": "通过",
+      "category": "",
+      "expected": "阳性返回 0，粒子、stuck、触发信号三种负样本各返回 1",
+      "observed": {
+        "particle": 1,
+        "positive": 0,
+        "signal": 1,
+        "stuck": 1
+      },
+      "evidence": [
+        "negative.log",
+        "comparator-fixtures/"
+      ]
+    },
+    {
+      "test": "L6_controller_self_test",
+      "status": "通过",
+      "category": "",
+      "expected": "控制器 --self-test 返回 0",
+      "observed": 0,
+      "evidence": [
+        "controller-self-test.log"
+      ]
+    },
+    {
+      "test": "auxiliary_timing",
+      "status": "跳过",
+      "category": "未要求",
+      "expected": "只做正确性验收",
+      "observed": "未安排干净计时",
+      "evidence": []
+    }
+  ],
+  "recovered_attempts": [
+    {
+      "category": "环境失败",
+      "description": "Intel MPI 拒绝首次显式十六进制域，已改数字域宽",
+      "exit_code": -15,
+      "evidence": "invalid-pin-pilot/B0/events.log"
+    },
+    {
+      "category": "测试脚本失败",
+      "description": "首版诊断探针编译缺 OpenFOAM 头文件选项，修复后通过",
+      "evidence": "build_trace-initial.log"
+    },
+    {
+      "category": "测试脚本失败",
+      "description": "首轮 owner 干预字典缺字符串引号，修复后通过",
+      "exit_code": 1,
+      "evidence": "invalid-owner-config-pilot/"
+    },
+    {
+      "category": "测试脚本失败",
+      "description": "离线回放驱动修正兄弟模块导入和模拟绑核拓扑",
+      "evidence": [
+        "replay-initial.stderr",
+        "replay-fixture-initial.json"
+      ]
+    },
+    {
+      "category": "测试脚本失败",
+      "description": "复核矩阵的步 1 粒子行被另一 rank 的启动日志插入，修正比较器后重放",
+      "evidence": "l1-sync-comparison-initial.json"
+    }
+  ],
+  "decisions": [
+    "L1 三臂共用 WorkFeedbackK=true、TriggerWallTime=true、ImbalanceThreshold=1.15，每步输出全局碰撞，写出间隔设到运行末尾之后。",
+    "L1_sync 三臂共用阈值 0.99、MigrationBatchMB=0，其余沿用 L1。",
+    "L2–L5 使用较小的现有 processor 输出种子副本，除非用例明确另行设置。诊断库只在 autoRebalance 返回后读取状态。L3 两臂同样使用生产字典支持的 owner 干预。",
+    "碰撞对比使用 300 步全局累计。粒子与能量取第 300 步。"
+  ]
+}

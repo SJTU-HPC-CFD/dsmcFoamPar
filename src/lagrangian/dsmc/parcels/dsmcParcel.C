@@ -1387,6 +1387,28 @@ inline void trackParcelFaceTransitionThreadSafe
     }
 }
 
+#ifdef _OPENMP
+template<class Callback>
+inline void lockedMoveBoundary(Foam::dsmcCloud& cloud, Foam::label model, Callback control)
+{
+    const int tid = omp_get_thread_num();
+    const bool sample = cloud.sampleMoveBoundary(tid, model);
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point before, acquired, releasing;
+    if (sample) before = Clock::now();
+    #pragma omp critical(dsmcMoveBoundary)
+    {
+        if (sample) acquired = Clock::now();
+        control();
+        if (sample) releasing = Clock::now();
+    }
+    if (sample)
+        cloud.recordMoveBoundarySample(tid, model,
+            std::chrono::duration<double>(acquired-before).count(),
+            std::chrono::duration<double>(releasing-acquired).count());
+}
+#endif
+
 inline void controlCyclicBoundaryThreadSafe
 (
     Foam::dsmcCloud& cloud,
@@ -1395,17 +1417,15 @@ inline void controlCyclicBoundaryThreadSafe
     Foam::dsmcParcel::trackingData& td
 )
 {
+    auto control = [&]() { cloud.boundaries().cyclicBoundaryModels()[modelI]->controlMol(p, td); };
+    #ifdef _OPENMP
     if (useOpenMPMoveCriticals(cloud))
     {
-        #pragma omp critical(dsmcMoveBoundary)
-        {
-            cloud.boundaries().cyclicBoundaryModels()[modelI]->controlMol(p, td);
-        }
+        lockedMoveBoundary(cloud, -1, control);
+        return;
     }
-    else
-    {
-        cloud.boundaries().cyclicBoundaryModels()[modelI]->controlMol(p, td);
-    }
+    #endif
+    control();
 }
 
 inline void controlPatchBoundaryThreadSafe
@@ -1419,18 +1439,22 @@ inline void controlPatchBoundaryThreadSafe
     Foam::dsmcPatchBoundary& model =
         cloud.boundaries().patchBoundaryModels()[modelI]();
 
+    #ifdef _OPENMP
     if (useOpenMPMoveCriticals(cloud))
     {
-        // Patch models may update shared wall measurements and use cloud RNG.
-        #pragma omp critical(dsmcMoveBoundary)
+        if (cloud.moveDeletionEligible(modelI))
         {
+            cloud.recordLockFreeDeletion(omp_get_thread_num());
             model.controlParticle(p, td);
         }
+        else
+        {
+            lockedMoveBoundary(cloud, modelI, [&]() { model.controlParticle(p, td); });
+        }
+        return;
     }
-    else
-    {
-        model.controlParticle(p, td);
-    }
+    #endif
+    model.controlParticle(p, td);
 }
 }
 
@@ -1670,7 +1694,10 @@ void Foam::dsmcParcel::hitWallPatch
     const label& patchModelId = td.cloud().boundaries().patchToModelIds()[patchIndex];
 
     //- apply a boundary model when a molecule collides with this poly patch
-    controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
+    if (!td.cloud().tryDiffuseWall(patchModelId, *this))
+    {
+        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
+    }
 }
 
 
@@ -1686,7 +1713,10 @@ void Foam::dsmcParcel::hitPatch
     const label& patchModelId = td.cloud().boundaries().patchToModelIds()[patchIndex];
 
     //- apply a boundary model when a molecule collides with this poly patch
-    controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
+    if (!td.cloud().tryDiffuseWall(patchModelId, *this))
+    {
+        controlPatchBoundaryThreadSafe(td.cloud(), patchModelId, *this, td);
+    }
 }
 
 

@@ -61,6 +61,9 @@ namespace Foam
                        Class dsmcPatchBoundary Declaration
 \*---------------------------------------------------------------------------*/
 
+class dsmcWallRng;
+struct dsmcWallSide;
+
 class dsmcPatchBoundary
 {
 
@@ -116,6 +119,17 @@ protected:
         //- measured fields at the patch
         scalar preIE_;
         vector preIMom_;
+
+        static void wallBasisFast
+        (
+            dsmcParcel&, vector& n, vector& t1, vector& t2, dsmcWallRng&
+        );
+
+        void measureWallSide
+        (
+            const dsmcParcel&, const vector& n, scalar area, scalar dt,
+            dsmcWallSide&
+        ) const;
 
 
 

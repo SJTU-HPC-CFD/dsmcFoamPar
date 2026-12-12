@@ -264,6 +264,64 @@ void dsmcPatchBoundary::calculateWallUnitVectors
 }
 
 
+void dsmcPatchBoundary::wallBasisFast
+(
+    dsmcParcel& p, vector& n, vector& t1, vector& t2, dsmcWallRng& rng
+)
+{
+    n = p.normal();
+    n /= mag(n);
+    vector u = p.U();
+    vector tangent = u - (u & n)*n;
+    for (int attempt=0; attempt<16 && mag(tangent)<SMALL; ++attempt)
+    {
+        u.x() *= 0.8 + 0.2*rng.sample01();
+        u.y() *= 0.8 + 0.2*rng.sample01();
+        u.z() *= 0.8 + 0.2*rng.sample01();
+        tangent = u - (u & n)*n;
+    }
+    if (mag(tangent) < SMALL)
+    {
+        const vector axis = mag(n.x()) < 0.9 ? vector(1,0,0) : vector(0,1,0);
+        tangent = n ^ axis;
+    }
+    t1 = tangent/mag(tangent);
+    t2 = n ^ t1;
+}
+
+
+void dsmcPatchBoundary::measureWallSide
+(
+    const dsmcParcel& p, const vector& n, scalar area, scalar dt,
+    dsmcWallSide& x
+) const
+{
+    const auto& props = cloud_.constProps(p.typeId());
+    const scalar m = props.mass();
+    const scalar un = p.U() & n;
+    const vector ut = p.U() - un*n;
+    const scalar weight = p.RWF()/max(mag(un)*area*dt, SMALL);
+    const scalar uu = p.U() & p.U();
+    const auto levels = p.vibLevel();
+    const scalar vib = props.eVib_tot(levels);
+    const scalar elec = props.electronicEnergyList()[p.ELevel()];
+
+    x.rhoN = weight;
+    x.rhoM = m*weight;
+    x.linearKE = 0.5*m*uu*weight;
+    x.mcc = m*uu*weight;
+    x.momentum = m*ut*weight;
+    x.eRot = p.ERot()*weight;
+    x.zetaRot = props.rotationalDegreesOfFreedom()*weight;
+    x.eVib = vib*weight;
+    x.modes.setSize(levels.size());
+    forAll(levels, i) x.modes[i] = props.eVib_m(i, levels[i])*weight;
+    x.eElec = elec*weight;
+    x.energy = 0.5*m*uu + p.ERot() + vib + elec;
+    x.impulse = m*p.U();
+}
+
+
 void dsmcPatchBoundary::measurePropertiesBeforeControl(dsmcParcel& p)
 {
     if (measurePropertiesAtWall_)

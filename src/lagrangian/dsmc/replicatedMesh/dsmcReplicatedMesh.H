@@ -198,6 +198,7 @@ private:
 
     // ---- Futile-rebalance back-off (worklog dlb_further_opt.md §5.3) ----
     bool backOffEnabled_;                 // replicatedMeshDLBBackOff
+    word backOffCriterion_;
     scalar backOffChangedRatio_;          // eps: ownership-change ratio floor
     scalar backOffTol_;                   // imbalance improvement tolerance
     label backOffFutileRuns_;             // consecutive futile rebalances
@@ -224,6 +225,17 @@ private:
     List<label> cellCostQtouched_;        // 触及过的 cell（掩码去重后追加）
     List<bool> cellCostTouchedMask_;      // 本窗口触及掩码（防列表无界增长）
     bool workFeedbackK_;
+    word workFeedbackMode_;
+    scalar integralAlpha_, integralGamma_, deadband_, maxStepFactor_;
+    scalar scaleMin_, scaleMax_;
+    List<scalar> workFeedbackLogScale_;
+    label lastFeedbackStep_ = 0;
+    struct FeedbackStats
+    {
+        label deadbandRanks = 0, clampedRanks = 0;
+        label maxWorkRank = -1, minWorkRank = -1;
+    };
+    enum ProposalOutcome { AcceptedChanged, AcceptedNoChange, Rejected };
     label cellWeightK_;                   // 基础 cell 权重 k（§17/§42）
 
     // (Phase B) construct myCells_ from cellOwner_
@@ -243,7 +255,10 @@ private:
     // that minimises data movement while rebalancing vertex weights.
     //- comm_further_opt.md §7: checkImbalance selects the ParMETIS mode
     //- (PartKway when > hybridThreshold, AdaptiveRepart otherwise)
-    label reassignByParMetisAdaptiveRepart(const scalar checkImbalance = -1.0);
+    ProposalOutcome reassignByParMetisAdaptiveRepart
+    (
+        scalar checkImbalance, label& nChanged, FeedbackStats& stats
+    );
 
     // Restore a processor-write checkpoint selected by dsmcFoam+ at startup.
     bool restoreProcessorCheckpoint();

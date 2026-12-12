@@ -217,6 +217,51 @@ void dsmcDiffuseWallPatch::controlParticle
 }
 
 
+bool dsmcDiffuseWallPatch::validWallProperties() const
+{
+    return measurePropertiesAtWall_ && depthAxis_ >= 0 && depthAxis_ < 3
+        && lengthPatch_ > 0 && std::isfinite(lengthPatch_)
+        && std::isfinite(maxDepth_) && std::isfinite(magSqr(velocity_))
+        && temperature_ > 0 && std::isfinite(temperature_)
+        && formationLevelTemperature_ > 0 && std::isfinite(formationLevelTemperature_)
+        && std::isfinite(getLocalTemperature(maxDepth_ - lengthPatch_))
+        && getLocalTemperature(maxDepth_ - lengthPatch_) > 0;
+}
+
+
+void dsmcDiffuseWallPatch::controlParticleFast
+(
+    dsmcParcel& p, label face, dsmcWallRng& rng, dsmcWallHit& hit
+) const
+{
+    const auto& props = cloud_.constProps(p.typeId());
+    const scalar dt = cloud_.deltaTValue(p.cell());
+    vector normal = mesh_.boundaryMesh()[patchId_].faceAreas()[face];
+    const scalar area = mag(normal);
+    normal /= area;
+    hit.rotational = props.rotationalDegreesOfFreedom() > 0;
+    hit.electronic = props.nElectronicLevels() > 1;
+    measureWallSide(p, normal, area, dt, hit.before);
+
+    const scalar T = getLocalTemperature(p.position()[depthAxis_]);
+    vector n, t1, t2;
+    wallBasisFast(p, n, t1, t2, rng);
+    const scalar radius = sqrt(-2.0*log(max(rng.sample01(), VSMALL)));
+    const scalar angle = 2.0*constant::mathematical::pi*rng.sample01();
+    const scalar inward = sqrt(-2.0*log(max(1 - rng.sample01(), VSMALL)));
+    p.U() = sqrt(physicoChemical::k.value()*T/props.mass())
+        *(radius*cos(angle)*t1 + radius*sin(angle)*t2 - inward*n);
+    cloud_.sampleWallInternalEnergy(p, T, rng);
+    p.U() += velocity_;
+
+    measureWallSide(p, normal, area, dt, hit.after);
+    const scalar count = p.RWF()*cloud_.coordSystem().dtModel()
+        .nParticles(patchId_, face);
+    hit.q = count*(hit.before.energy - hit.after.energy)/(dt*area);
+    hit.fD = count*(hit.before.impulse - hit.after.impulse)/(dt*area);
+}
+
+
 void dsmcDiffuseWallPatch::output
 (
     const fileName& fixedPathName,

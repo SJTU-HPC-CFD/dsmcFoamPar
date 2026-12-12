@@ -57,6 +57,24 @@ namespace Foam
 class dsmcParcel;
 
 
+// One collision, owned by the tracking worker until the stripe commit.
+struct dsmcWallSide
+{
+    scalar rhoN, rhoM, linearKE, mcc, eRot, zetaRot, eVib, eElec;
+    vector momentum;
+    scalarField modes;
+    scalar energy;
+    vector impulse;
+};
+
+struct dsmcWallHit
+{
+    dsmcWallSide before, after;
+    bool rotational, electronic;
+    scalar q;
+    vector fD;
+};
+
 class boundaryMeasurements
 {
 
@@ -156,6 +174,17 @@ public:
 
 
     // Member Functions
+
+        bool validWallStorage() const;
+
+        // Caller holds the face stripe. Never touch the sparse lists here.
+        void addWallHit(label s, label patch, label face, const dsmcWallHit&);
+
+        // Serial only, after all tracking passes.
+        void publishWallFace(label s, label patch, label face)
+        {
+            markTouched(s, patch, face);
+        }
 
         void updateFields(dsmcParcel& p);
 

@@ -8,3 +8,4 @@
 - **仅改 `.C` 后核对 `dsmcFoam+` 哈希未变误判未生效** → 按 `doc/ops/baseline.md` §1 同步校验 `libdsmcFoam+.so` 与全套 6 件产物。
 - **稳态不平衡度持续高于 DLB 阈值导致反复空转重平衡** → 先短跑记录触发频次、迁移耗时与收益，再调阈值或冷却步（单站参考见对应站点卡）。
 - **跨站照搬单站硬件/工具链特例**（如把 `bjm8` 并行初始化外推到 `sgty`，或套用别站留核/IB 网卡参数）→ 严禁跨站外推，按目标站点卡独立验真。
+- **高 rank 密度纯 MPI（如 256 ppn / 512 ranks 只读 `base`）在 `Cloud::move()` 陷入全核 `Rl` 忙等挂起** → 停用运行期并发 `srun --overlap`，保持 `I_MPI_COLL_EXTERNAL=0` 并按站点卡切换稳定 OFI provider（`bjm8` `amd_9755-m83` 实测 `I_MPI_FABRICS=shm:ofi I_MPI_OFI_PROVIDER=tcp`，详见 `doc/ops/sites/bjm8.md`）。

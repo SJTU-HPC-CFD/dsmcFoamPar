@@ -38,6 +38,7 @@ License
 #ifdef _OPENMP
     #include <omp.h>
 #endif
+#include <chrono>
 #include <cstdint>
 #include <type_traits>
 #include <cstdio>
@@ -46,6 +47,55 @@ namespace Foam
 {
 namespace cloudOpenMP
 {
+
+template<class Cloud>
+auto recordDispatch(Cloud& cloud, int) -> decltype(cloud.recordMoveDispatch())
+{
+    return cloud.recordMoveDispatch();
+}
+template<class Cloud> bool recordDispatch(Cloud&, long) { return false; }
+
+template<class Cloud>
+auto breakdown(Cloud& cloud, int) -> decltype(cloud.moveBreakdownTotals())
+{
+    return cloud.moveBreakdownTotals();
+}
+template<class Cloud> double* breakdown(Cloud&, long) { return nullptr; }
+
+// Construct before the move temporaries so publish includes their destruction.
+class MoveTimer
+{
+    using Clock = std::chrono::steady_clock;
+    double* totals_;
+    Clock::time_point start_;
+    unsigned phase_ = prep;
+
+public:
+    enum Phase { prep, track, compact, serialDel, publish };
+
+    explicit MoveTimer(double* totals) : totals_(totals)
+    {
+        if (totals_) start_ = Clock::now();
+    }
+
+    void enter(Phase next)
+    {
+        if (!totals_) return;
+        const auto now = Clock::now();
+        totals_[phase_] += std::chrono::duration<double>(now - start_).count();
+        start_ = now;
+        phase_ = next;
+    }
+
+    ~MoveTimer() { enter(publish); }
+};
+
+template<class Cloud>
+auto recordDeletes(Cloud& cloud, label n, int) -> decltype(cloud.recordMoveDeletes(n), void())
+{
+    cloud.recordMoveDeletes(n);
+}
+template<class Cloud> void recordDeletes(Cloud&, label, long) {}
 
 struct OutputMoveAudit
 {
@@ -687,6 +737,9 @@ template<class ParticleType>
 template<class TrackData>
 void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 {
+    using Timer = cloudOpenMP::MoveTimer;
+    double* const times = cloudOpenMP::breakdown(td.cloud(), 0);
+    Timer timer(times);
     const polyBoundaryMesh& pbm = pMesh().boundaryMesh();
     const bool useProcessorPatchTransfer =
         Pstream::parRun()
@@ -791,6 +844,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
             while (true)
             {
+                timer.enter(Timer::prep);
                 particleTransferLists = IDLList<ParticleType>();
 
                 forAll(patchIndexTransferLists, i)
@@ -849,6 +903,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 }
                 omp_set_schedule(sched, int(moveChunk));
 
+                timer.enter(Timer::track);
                 #pragma omp parallel num_threads(moveThreads)
                 {
                     TrackData localTd(td.cloud());
@@ -878,6 +933,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
                 }
 
+                timer.enter(Timer::compact);
                 labelList survivorCounts(moveThreads, 0);
                 labelList transferCounts(moveThreads, 0);
                 labelList deleteCounts(moveThreads, 0);
@@ -998,11 +1054,13 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                     }
                 }
 
+                timer.enter(Timer::serialDel);
                 forAll(deletedParticles, i)
                 {
                     deleteParticle(*deletedParticles[i]);
                 }
 
+                timer.enter(Timer::publish);
                 cloudOpenMP::storeMoveOrderedParcels
                 (
                     td.cloud(),
@@ -1103,6 +1161,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             typename std::remove_reference<decltype(td.cloud())>::type
         > moveAppendCaptureGuard(td.cloud(), moveOrderedReuse);
 
+        const bool block = cloudOpenMP::recordDispatch(td.cloud(), 0);
         List<ParticleType*> particlesStorage;
         const List<ParticleType*>* particlesPtr = nullptr;
         bool usingCloudOrdered = false;
@@ -1206,6 +1265,14 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             threadOffsets[moveThreads] = particles.size();
         }
 
+        if (block)
+        {
+            if (threadOffsets.first() != 0 || threadOffsets.last() != particles.size())
+                FatalErrorInFunction << "Invalid blockStatic endpoints" << exit(FatalError);
+            for (label s=0; s<moveThreads; ++s)
+                if (threadOffsets[s] > threadOffsets[s+1])
+                    FatalErrorInFunction << "Decreasing blockStatic offsets" << exit(FatalError);
+        }
         cloudOpenMP::reportMoveOrder(audit, particles, usingOccupancyInput ? "occ" :
             usingCloudOrdered ? "move" : "list");
         List<unsigned char> keepParticleFlags
@@ -1233,23 +1300,27 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         omp_sched_t effectiveSchedule;
         int effectiveChunk = 0;
         if (audit.rank >= 0) omp_get_schedule(&effectiveSchedule,&effectiveChunk);
+        struct TrackSlot { double elapsed; char pad[64]; };
+        List<TrackSlot> arrivals(times ? moveThreads : 0);
+        timer.enter(Timer::track);
         #pragma omp parallel num_threads(moveThreads) reduction(+:deletedParticleCount,wrongDispatch)
         {
+            using Clock = std::chrono::steady_clock;
+            const auto threadStart = times ? Clock::now() : Clock::time_point();
             TrackData localTd(td.cloud());
             cloudOpenMP::setFastRng(localTd, fastRng, 0);
             cloudOpenMP::setMoveSeed(localTd, omp_get_thread_num(), 0);
 
             const label tid = omp_get_thread_num();
             const label team = omp_get_num_threads();
-            if (audit.rank >= 0 && !tid) actualTeam = team;
+            if ((times || audit.rank >= 0) && !tid) actualTeam = team;
             label visits = 0;
-            #pragma omp for schedule(runtime)
-            for (label i = 0; i < particles.size(); ++i)
+            auto trackParticle = [&](label i)
             {
                 if (audit.rank >= 0)
                 {
                     ++visits;
-                    if (sched == omp_sched_static && tid != (i/moveChunk)%team) ++wrongDispatch;
+                    if (!block && sched == omp_sched_static && tid != (i/moveChunk)%team) ++wrongDispatch;
                 }
                 if (inlineReset)
                 {
@@ -1266,13 +1337,53 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
                 {
                     ++deletedParticleCount;
                 }
+            };
+            if (block)
+            {
+                #pragma omp for schedule(static) nowait
+                for (label s=0; s<moveThreads; ++s)
+                    for (label i=threadOffsets[s]; i<threadOffsets[s+1]; ++i)
+                        trackParticle(i);
             }
-
+            else
+            {
+                #pragma omp for schedule(runtime) nowait
+                for (label i=0; i<particles.size(); ++i) trackParticle(i);
+            }
+            if (times) arrivals[tid].elapsed = std::chrono::duration<double>(Clock::now() - threadStart).count();
             if (audit.rank >= 0) dispatched[tid] = visits;
 
         }
 
-        if (audit.rank >= 0)
+        timer.enter(Timer::publish);
+        if (times)
+        {
+            double low = arrivals[0].elapsed, high = low, sum = 0;
+            for (label t=0; t<actualTeam; ++t)
+            {
+                const double dt = arrivals[t].elapsed;
+                low = min(low,dt);
+                high = max(high,dt);
+                sum += dt;
+            }
+            const double mean = sum / actualTeam;
+            times[7] += low;
+            times[8] += mean;
+            times[9] += high;
+            times[10] += high-mean;
+        }
+        if (audit.rank >= 0 && block)
+        {
+            label visits = 0;
+            forAll(dispatched,t) visits += dispatched[t];
+            std::fprintf(stdout, "sec34_p3_dispatch: rank=%d step=%d mode=blockStatic"
+                " requested=%d team=%d slices=%d visits=%d particles=%d\n",
+                int(audit.rank),int(audit.step),int(moveThreads),int(actualTeam),
+                int(threadOffsets.size()-1),int(visits),int(particles.size()));
+            if (visits != particles.size())
+                FatalErrorInFunction << "Incomplete blockStatic dispatch" << exit(FatalError);
+        }
+        else if (audit.rank >= 0)
         {
             forAll(dispatched,t)
                 std::fprintf(stdout,"sec34_p3_dispatch: rank=%d step=%d thread=%d logical=%d,%d "
@@ -1314,6 +1425,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             return;
         }
 
+        timer.enter(Timer::compact);
         labelList survivorCounts(moveThreads, 0);
         labelList deleteCounts(moveThreads, 0);
 
@@ -1357,6 +1469,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
         if (deleteOffsets.last() == 0)
         {
+            timer.enter(Timer::publish);
             if (!usingCloudOrdered)
             {
                 cloudOpenMP::storeMoveOrderedParcels
@@ -1409,11 +1522,17 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             }
         }
 
+        timer.enter(Timer::serialDel);
         forAll(deletedParticles, i)
         {
             deleteParticle(*deletedParticles[i]);
         }
 
+        if (times)
+        {
+            cloudOpenMP::recordDeletes(td.cloud(), deletedParticles.size(), 0);
+        }
+        timer.enter(Timer::publish);
         cloudOpenMP::transferMoveOrderedParcels
         (
             td.cloud(),
@@ -1519,6 +1638,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
         DynamicList<ParticleType*> survivingParticles;
         DynamicList<ParticleType*> deletedParticles;
 
+        timer.enter(Timer::track);
         forAll(particles, i)
         {
             particles[i]->stepFraction() = 0;
@@ -1552,6 +1672,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             }
         }
 
+        timer.enter(Timer::publish);
         if (!deletedAnyParticle)
         {
             if (!usingCloudOrdered)
@@ -1603,17 +1724,20 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             return;
         }
 
+        timer.enter(Timer::serialDel);
         forAll(deletedParticles, i)
         {
             deleteParticle(*deletedParticles[i]);
         }
 
+        timer.enter(Timer::compact);
         List<ParticleType*> survivingParticleList(survivingParticles.size());
         forAll(survivingParticles, i)
         {
             survivingParticleList[i] = survivingParticles[i];
         }
 
+        timer.enter(Timer::publish);
         singleThreadOffsets[1] = survivingParticleList.size();
 
         if (this->size() == survivingParticleList.size())
@@ -1673,6 +1797,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
             patchIndexTransferLists[i].clear();
         }
 
+        timer.enter(Timer::track);
         // Loop over all particles
         forAllIter(typename Cloud<ParticleType>, *this, pIter)
         {
@@ -1731,6 +1856,7 @@ void Foam::Cloud<ParticleType>::move(TrackData& td, const scalar trackTime)
 
 
         // Clear transfer buffers
+        timer.enter(Timer::publish);
         pBufs.clear();
 
         // Stream into send buffers

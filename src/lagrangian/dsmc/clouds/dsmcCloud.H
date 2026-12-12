@@ -71,6 +71,7 @@ SourceFiles
 #include <omp.h>
 #endif
 
+#include <cstdint>
 #include <fstream>
 #include <memory>
 #include <vector>
@@ -79,6 +80,46 @@ SourceFiles
 
 namespace Foam
 {
+
+// A separate xoshiro256** stream per move worker. No cached Gaussian state.
+class dsmcWallRng
+{
+    uint64_t s_[4];
+
+    static uint64_t mix(uint64_t z)
+    {
+        z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27))*0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    static uint64_t rotate(uint64_t x, unsigned k)
+    {
+        return (x << k) | (x >> (64 - k));
+    }
+
+public:
+    void seed(label rank, label worker, label timeIndex, uint64_t call)
+    {
+        const uint64_t id = (uint64_t(rank) << 32) | uint32_t(worker);
+        uint64_t state = mix(id) ^ mix(uint64_t(timeIndex) + 0x77616c6cULL);
+        state = mix(state) ^ mix(call);
+        for (auto& x : s_) x = mix(state += 0x9e3779b97f4a7c15ULL);
+    }
+
+    scalar sample01()
+    {
+        const uint64_t result = rotate(s_[1]*5, 7)*9;
+        const uint64_t t = s_[1] << 17;
+        s_[2] ^= s_[0];
+        s_[3] ^= s_[1];
+        s_[1] ^= s_[2];
+        s_[0] ^= s_[3];
+        s_[2] ^= t;
+        s_[3] = rotate(s_[3], 45);
+        return scalar((result >> 11)*1.1102230246251565e-16);
+    }
+};
 
 /*---------------------------------------------------------------------------*\
                          Class dsmcCloud Declaration
@@ -144,6 +185,8 @@ private:
         label ompNumThreads_;
         word openmpCollisionSchedule_;
         label openmpCollisionChunk_;
+        struct MovePhase3;
+        std::unique_ptr<MovePhase3> movePhase3_;
         word openmpMoveSchedule_;
         label openmpMoveChunk_;
 
@@ -1079,6 +1122,22 @@ public:
             {
                 return openmpCollisionChunk_;
             }
+
+            bool recordMoveDispatch();
+            double* moveBreakdownTotals();
+            void recordMoveDeletes(label count);
+            bool tryDiffuseWall(label model, dsmcParcel& parcel);
+            void sampleWallInternalEnergy
+            (
+                dsmcParcel&, scalar temperature, dsmcWallRng&
+            ) const;
+            bool moveDeletionEligible(label model) const;
+            void recordLockFreeDeletion(label thread);
+            bool sampleMoveBoundary(label thread, label model);
+            void recordMoveBoundarySample
+            (
+                label thread, label model, double wait, double hold
+            );
 
             inline const word& openmpMoveSchedule() const
             {

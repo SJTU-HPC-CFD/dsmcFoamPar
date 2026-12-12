@@ -1,0 +1,11 @@
+job_id,purpose,partition,nodes,slurm_state,outcome
+6489954,cand-v114p2 isolated build (16c),amd_9755-m83,1,COMPLETED,"PASS (6/6 SHA/ldd, 3/3 -help, libdsmcFoam+.so=14cd03d9...)"
+6490010,6-arm run r1 (initial),amd_9755-m83,"2 (m3cq0106,m3cq0203)",FAILED,FAILED at smoke parser (I_MPI_DEBUG=4 lines mixed in stdout); fixed and archived
+6490034,6-arm run r2 (5 DLB + base),amd_9755-m83,"2 (m3cq0106,m3cq0203)",CANCELLED,5/5 DLB arms COMPLETED & PASS physics (32x16-C2 P0 stdout interleave only); base-512x1 hung at step 33 under mlx + srun --overlap
+6491297,base-512x1 50-step diag1,amd_9755-m83,"2 (m3cq0105,m3cq0106)",COMPLETED,"PASS 50 steps (89.4s, stuck=0, no srun --overlap)"
+6491427,base-512x1 500-step (with 5s srun),amd_9755-m83,"2 (m3cq0105,m3cq0106)",FAILED,Hung at step 60 under mlx + 5s srun --overlap (auto-killed at 120s stall)
+6491590,base-512x1 150-step diag2 (no srun),amd_9755-m83,"2 (m3cq0105,m3cq0106)",COMPLETED,"PASS 150 steps (241.4s, mlx baseline speed 200.18s ExecTime)"
+6491653,base-512x1 500-step clean mlx (no srun),amd_9755-m83,"2 (m3cq0105,m3cq0106)",CANCELLED,Hung at step 30 (256 Rl busy-spin even without srun); proved mlx intermittent deadlock
+6492010,base-512x1 diag3 (gdb bt + probes),amd_9755-m83,"2 (m3cq0105,m3cq0106)",COMPLETED,"Captured gdb bt: Cloud::move reduce<bool,orOp> PMPI_Recv stuck in libmlx-fi.so/uct_dc_mlx5; proved I_MPI_COLL_EXTERNAL=0 mandatory (hcoll crashes)"
+6492095,base-512x1 diag4 (verbs/rc/tcp),amd_9755-m83,"2 (m3cq0105,m3cq0106)",COMPLETED,"verbs corrupted Istream; tcp;ofi_rxm PASSED 200 steps (302.7s, 40/40 stuck=0, step150 ExecTime 200.97s = +0.39% vs mlx)"
+6492211,base-512x1 500-step official baseline (tcp;ofi_rxm),amd_9755-m83,"2 (m3cq0105,m3cq0106)",COMPLETED,"PASS 500 steps (clk10->490=790.0s, clk500=852.0s, mem=65.99/64.63 GiB, 50/50 stuck=0, /proc verified)"
