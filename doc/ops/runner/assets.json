@@ -10,6 +10,7 @@
       "status": "active",
       "path": "doc/ops/runner/bjm8_launcher.sh",
       "verified_from": "Wave 2 native Intel MPI pinning (I_MPI_PIN_DOMAIN) + bjm8 cgroup v1/v2 sampler",
+      "note": "Local 18/18 tests + remote preflight passed; site entry stays 待验证 until first live runner solve",
       "gitignored": false
     },
     {
@@ -18,6 +19,7 @@
       "status": "active",
       "path": "doc/ops/runner/baselines/v114-500w-controlDict",
       "verified_from": "phase4-p2-bjm8-01 collected 8x64-IFB controlDict (V-1.14)",
+      "note": "Static V-1.14 41-key base template; per-arm threads/steps/seed and Phase 4 overrides applied at bundle time",
       "gitignored": false
     },
     {
@@ -27,7 +29,9 @@
       "remote_root": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new",
       "products_sha256_path": "doc/ops/runner/baselines/v114p4-products.sha256",
       "version": "V-1.14p4",
+      "paper_version": "V-2.0",
       "deploy_tag": "deploy-v114p4-20261213",
+      "note": "Paper archive V-2.0 (code/deploy V-1.14p4 / deploy-v114p4-20261213)",
       "gitignored": false
     },
     {
@@ -79,7 +83,7 @@
       "status": "prototype",
       "path": "doc/worklog/v2506/endpoint/20261210-bjm8-base-and-dlb-build-run-guide.md",
       "note": "Untracked historical build/run handbook; visible in registry so read-only explores do not miss it",
-      "gitignored": true
+      "gitignored": false
     }
   ]
 }

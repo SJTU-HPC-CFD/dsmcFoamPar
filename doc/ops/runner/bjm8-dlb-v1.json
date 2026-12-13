@@ -42,6 +42,9 @@
   },
   "baselines": {
     "V-1.14p4-500w": {
+      "paper_version": "V-2.0",
+      "status": "active",
+      "allowed_binary_assets": ["bjm8-prod-v114p4"],
       "asset_id": "baseline-v114-500w",
       "controlDict_path": "doc/ops/runner/baselines/v114-500w-controlDict",
       "controlDict_sha256": "3e8cf7289efbdd1642f66dc148e5bc9dd7f18462764f8373fa974f45829ab233",
@@ -49,11 +52,14 @@
       "products_sha256_sha256": "05a00c6879e9a95159187d5bfe7842d31d1f467dd43f1d79d0b7768b9252e399",
       "input_source": {
         "mode": "copy",
-        "remote_dir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/500wcell-1.5yiparticle-scale/template"
+        "remote_dir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/dlb-new/ocm-moss3d/500wcell-1.5yiparticle-scale/template"
       },
       "default_delta_t": 5e-6
     },
     "V-1.14-500w": {
+      "status": "historical",
+      "allowed_binary_assets": ["bjm8-prod-v114"],
+      "note": "Historical traceability only; forbidden for new production submissions",
       "asset_id": "baseline-v114-500w",
       "controlDict_path": "doc/ops/runner/baselines/v114-500w-controlDict",
       "controlDict_sha256": "3e8cf7289efbdd1642f66dc148e5bc9dd7f18462764f8373fa974f45829ab233",
@@ -61,7 +67,7 @@
       "products_sha256_sha256": "d0c03c43117fe0aed187bd569e5bb14a4f7ec8db9ddd92c67934e66b23f7ccf1",
       "input_source": {
         "mode": "copy",
-        "remote_dir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/500wcell-1.5yiparticle-scale/template"
+        "remote_dir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/dlb-new/ocm-moss3d/500wcell-1.5yiparticle-scale/template"
       },
       "default_delta_t": 5e-6
     }

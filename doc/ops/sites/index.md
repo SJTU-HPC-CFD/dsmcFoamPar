@@ -9,7 +9,8 @@
 | `local-wsl` | 本地小算例正确性与分支回归 | `可用` | `是` | [local-wsl.md](local-wsl.md) | `V-1.13.5` `local-verify-01`（11/11 PASS） |
 | `bjm8` | `dlb-new` 隔离候选构建 | `可用` | `是` | [bjm8.md](bjm8.md) | 候选目录与构建验真见站点卡 |
 | `bjm8` | `dlb-new` 生产 `$D` 原子发布 | `可用` | `是` | [bjm8.md](bjm8.md) | 生效版本、发布记录与回滚点见站点卡 |
-| `bjm8` | `dlb-new` 大规模求解与扫参运行 | `可用` | `是` | [bjm8.md](bjm8.md) | 适用队列、运行条件与实跑记录见站点卡 |
+| `bjm8` | `dlb-new` `500w` 求解运行（Slurm 核心模板） | `可用` | `是` | [bjm8.md](bjm8.md) | `V-2.0`（`deploy-v114p4-20261213`）四档 8/8 PASS（Job `6531935`）；`50w`/`5000w` 为 `待验证` |
+| `bjm8` | `dlb-new` `500w` 声明式 runner（`askgpt --experiment`） | `待验证` | `待指定` | [bjm8.md](bjm8.md) | 已过本地 18/18 与远端 preflight，待首单实跑转正后取代手工模板 |
 | `bjm8` | `base` 对照求解 | `可用` | `待指定` | [bjm8.md](bjm8.md) | 只读基线，含并行初始化（Job `6471786`） |
 | `bja9` | `dlb-new` 全量构建（含源码同步） | `待验证` | `待指定` | [bja9.md](bja9.md) | 脚本 2026-12-11 加固，待远端实跑（前版 Job `12598798`） |
 | `bja9` | `dlb-new` 求解运行 | `待验证` | `否` | [bja9.md](bja9.md) | 仓内无固定提交模板（单次冒烟见 Job `12598827`） |

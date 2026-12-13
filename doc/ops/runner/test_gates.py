@@ -7,12 +7,14 @@ to prove each hard gate deterministically blocks bad submissions and auto-cancel
 """
 import copy
 import fcntl
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stderr
 from unittest import mock
 
 RUNNER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -61,6 +63,21 @@ fastRng         true;
 def _write_json(path, obj):
     with open(path, "w") as f:
         json.dump(obj, f, indent=2)
+
+
+def _bundle_with_mock_remote(bundle_dir):
+    probe_output = '{"version": [3, 6, 8]}\nbjm8-test\nENV_OK\n' + MMLSQUOTA_REAL
+    local_run = subprocess.run
+
+    def fake_probe_run(argv, **kwargs):
+        if argv[:2] == ["bash", "-n"]:
+            return local_run(argv, **kwargs)
+        assert argv[0] == "ssh", argv
+        stdout = probe_output if "mmlsquota" in argv[-1] else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    with mock.patch.object(gates.subprocess, "run", side_effect=fake_probe_run):
+        assert runner.main(["bundle", SAMPLE_EXPERIMENT, "--out", bundle_dir, "--remote"]) == 0
 
 
 def test_01_positive_full_lifecycle_dry_run():
@@ -480,7 +497,7 @@ def test_13_block_manifest_and_resealed_bundle_tampering():
 def test_14_block_concurrent_submit_and_existing_remote_directory():
     with tempfile.TemporaryDirectory(prefix="ops-gate-submit-lock-") as tmp:
         bdir = os.path.join(tmp, "bundle")
-        assert runner.main(["bundle", SAMPLE_EXPERIMENT, "--out", bdir]) == 0
+        _bundle_with_mock_remote(bdir)
         mpath = os.path.join(bdir, "manifest.json")
         manifest = gates.load_json(mpath)
         lock_path = os.path.join(bdir, "submit.lock")
@@ -704,6 +721,122 @@ def test_18_block_deleted_or_tampered_products_manifest_even_when_resealed():
         assert not ok2 and any("products.sha256 SHA differs" in e for e in errs2), errs2
 
 
+def test_19_block_real_submit_without_passing_remote_preflight():
+    def assert_blocked(bundle_dir, message):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), mock.patch.object(runner.subprocess, "run") as proc:
+            assert runner.main(["submit", bundle_dir, "--confirm-real-submit"]) == 1, stderr.getvalue()
+            proc.assert_not_called()
+        assert message in stderr.getvalue(), stderr.getvalue()
+        assert gates.load_json(os.path.join(bundle_dir, "manifest.json"))["state"] == "prepared"
+
+    def reseal_receipt(bundle_dir, receipt):
+        receipt_path = os.path.join(bundle_dir, "preflight_receipt.json")
+        sha_path = os.path.join(bundle_dir, "bundle.sha256")
+        manifest_path = os.path.join(bundle_dir, "manifest.json")
+        _write_json(receipt_path, receipt)
+        with open(sha_path, "w") as f:
+            for rel, digest in runner._compute_bundle_hashes(bundle_dir):
+                f.write("{}  {}\n".format(digest, rel))
+        manifest = gates.load_json(manifest_path)
+        manifest["receipt_sha256"] = gates.sha256_file(receipt_path)
+        manifest["bundle_sha256_digest"] = gates.sha256_file(sha_path)
+        _write_json(manifest_path, manifest)
+
+    with tempfile.TemporaryDirectory(prefix="ops-gate-remote-receipt-") as tmp:
+        offline_dir = os.path.join(tmp, "offline")
+        with mock.patch.object(gates, "run_remote_readonly_probe") as probe:
+            assert runner.main(["bundle", SAMPLE_EXPERIMENT, "--out", offline_dir]) == 0
+            probe.assert_not_called()
+        with mock.patch.object(runner.subprocess, "run") as proc:
+            assert runner.main(["submit", offline_dir, "--dry-run"]) == 0
+            proc.assert_not_called()
+
+        receipt_path = os.path.join(offline_dir, "preflight_receipt.json")
+        receipt = gates.load_json(receipt_path)
+        assert receipt["remote_probe"]["probed"] is False, receipt
+        assert_blocked(offline_dir, "remote preflight was not performed")
+        receipt["remote_probe"]["quota_ok"] = True
+        _write_json(receipt_path, receipt)
+        assert_blocked(offline_dir, "manifest.receipt_sha256 does not match")
+        reseal_receipt(offline_dir, receipt)
+        assert_blocked(offline_dir, "remote preflight was not performed")
+        del receipt["remote_probe"]
+        reseal_receipt(offline_dir, receipt)
+        assert_blocked(offline_dir, "remote preflight was not performed")
+
+        remote_dir = os.path.join(tmp, "remote")
+        _bundle_with_mock_remote(remote_dir)
+        ok, errs, _, receipt = runner.verify_bundle_integrity(remote_dir)
+        assert ok, errs
+        remote = receipt["remote_probe"]
+        assert remote["probed"] is True and remote["quota_ok"] is True and remote["errors"] == [], remote
+
+        for field, value, message in (
+            ("probed", 1, "remote preflight was not performed"),
+            ("quota_ok", None, "quota_ok must be true"),
+            ("quota_ok", False, "quota_ok must be true"),
+            ("quota_ok", 1, "quota_ok must be true"),
+            ("quota", dict(remote["quota"], free_gib=49.99), "quota.free_gib"),
+            ("quota", dict(remote["quota"], free_gib=float("inf")), "quota.free_gib"),
+            ("errors", ["probe failed"], "empty errors list"),
+        ):
+            modified = dict(remote)
+            if value is None:
+                del modified[field]
+            else:
+                modified[field] = value
+            reseal_receipt(remote_dir, dict(receipt, remote_probe=modified))
+            assert_blocked(remote_dir, message)
+
+
+def test_20_block_inactive_baseline_and_unlisted_active_binary():
+    with tempfile.TemporaryDirectory(prefix="ops-gate-baseline-assets-") as tmp:
+        experiment = gates.load_json(SAMPLE_EXPERIMENT)
+        exp_path = os.path.join(tmp, "experiment.json")
+        _write_json(exp_path, dict(experiment, baseline="V-1.14-500w"))
+        ok, errs, _ = gates.validate_experiment(exp_path)
+        assert not ok and any("Baseline 'V-1.14-500w' has status='historical'" in e for e in errs), errs
+
+        profile_path = os.path.join(RUNNER_DIR, experiment["profile"] + ".json")
+        assets_path = os.path.join(RUNNER_DIR, "assets.json")
+        load_json = gates.load_json
+        profile = load_json(profile_path)
+        assets = load_json(assets_path)
+        active_binary = next(a for a in assets["assets"] if a["id"] == experiment["binary_asset"])
+        other_binary = dict(active_binary, id="bjm8-prod-v114p4-other")
+        assert active_binary["status"] == other_binary["status"] == "active"
+        assets["assets"].append(other_binary)
+        _write_json(exp_path, dict(experiment, binary_asset=other_binary["id"]))
+        baseline = profile["baselines"][experiment["baseline"]]
+
+        def load_fixture(path):
+            if path == profile_path:
+                return profile
+            if path == assets_path:
+                return assets
+            return load_json(path)
+
+        with mock.patch.object(gates, "load_json", side_effect=load_fixture):
+            ok, errs, _ = gates.validate_experiment(exp_path)
+            assert not ok and len(errs) == 1 and "allowed_binary_assets" in errs[0], errs
+
+            baseline["allowed_binary_assets"] = [other_binary["id"]]
+            ok, errs, _ = gates.validate_experiment(exp_path)
+            assert ok, errs
+            del baseline["status"]
+            ok, errs, _ = gates.validate_experiment(exp_path)
+            assert not ok and any("baseline.status must be 'active'" in e for e in errs), errs
+
+            baseline["status"] = "active"
+            del baseline["allowed_binary_assets"]
+            for invalid_list in (None, {}, []):
+                if invalid_list is not None:
+                    baseline["allowed_binary_assets"] = invalid_list
+                ok, errs, _ = gates.validate_experiment(exp_path)
+                assert not ok and any("allowed_binary_assets must be a non-empty list" in e for e in errs), errs
+
+
 def main():
     tests = [
         test_01_positive_full_lifecycle_dry_run,
@@ -724,6 +857,8 @@ def main():
         test_16_watchdog_tracks_active_arm_and_fails_unsuccessful_terminal_states,
         test_17_block_baseline_semantic_drift_and_missing_or_tampered_products,
         test_18_block_deleted_or_tampered_products_manifest_even_when_resealed,
+        test_19_block_real_submit_without_passing_remote_preflight,
+        test_20_block_inactive_baseline_and_unlisted_active_binary,
     ]
     passed = 0
     for fn in tests:

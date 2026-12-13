@@ -8,7 +8,7 @@
 
 | 操作 / 身份 | 唯一正式入口 | 适用范围与前置条件 | 最近验真 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| 全量构建（`dlb-new`，含同步） | `doc/scripts/sync-build-3clusters.sh`（target=`sgwz`） | 非独占 `-p wzacnormal -n 16`；守卫与 6/6 校验同 `bja9.md`，全部产物验收在计算节点执行 | `待核`（2026-12-11 加固版待远端实跑） | `待验证` |
+| 全量构建（`dlb-new`，含同步） | `doc/scripts/sync-build-3clusters.sh`（target=`sgwz`） | 非独占 `-p wzacnormal -n 16`；遵循 `baseline.md` §1 三站共享原地同步守卫，全部产物验收在计算节点执行 | `待核`（2026-12-11 加固版待远端实跑） | `待验证` |
 | 求解运行（`dlb-new`） | `待核` | 待补齐实跑模板与验收记录 | `待核` | `待验证` |
 | 历史底座参考 | `doc/scripts/sgwz/`、`doc/scripts/BUILD-sgty-sgwz.md` | 仅作历史底座参考（替代：`doc/scripts/sync-build-3clusters.sh`） | — | `历史` |
 

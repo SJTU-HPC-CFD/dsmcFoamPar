@@ -10,7 +10,7 @@
 | 环境加载（主工作树） | `doc/scripts/env.sh` | 主 checkout；运行前核对 `which dsmcFoam+` 与 `which mpirun` | `local-build-01` | `可用` |
 | 环境加载（Worktree） | `doc/scripts/env-worktree.sh` | 仅 `.worktrees/<topic>` 隔离环境 | `t3-cellcost` `local-verify-01/02` | `可用` |
 | 本地编译（主工作树） | `doc/scripts/build-dsmcFoam.sh` | 默认 `-j 8` 编 6 目标；加 `--with-reconstruct` 编 8 目标并自动 6/6 `ldd`+`-help`+`sha256sum`；禁用于超算 | 2026-12-11 本地 `-j 8 --with-reconstruct`（`VERIFY_OK`） | `可用` |
-| 本地编译（Worktree） | `doc/scripts/build-worktree.sh` | **仅编 6 目标**（改头文件/ABI/写盘须补编 `reconstruct` 两目标）；带 `-j` 上限与主树泄漏 `AUDIT: OK` | `t3-cellcost` `build-recheck-01` | `可用` |
+| 本地编译（Worktree） | `doc/scripts/build-worktree.sh` | **仅编 6 目标**（触及头文件/ABI/写盘时不得单独作完整门禁，须在 worktree `source doc/scripts/env-worktree.sh` 后按 `baseline.md` §1 补编 `reconstruct` 两目标并校 6/6 `ldd`/`-help`）；带 `-j` 上限与主树泄漏 `AUDIT: OK` | `t3-cellcost` `build-recheck-01` | `可用` |
 | 本地清理（主工作树） | `doc/scripts/clean-dsmcFoam.sh` | 独立清理工具，仅清主工作树构建产物 | `待核` | `待验证` |
 | 小算例回归 | `source doc/scripts/env.sh` + `dsmcFoam+` / `mpirun`（`zb-cylinder-react-validate`） | 须在独立副本目录运行；`replicatedMesh` 禁加 `-parallel` | `local-verify-01`（11/11 PASS） | `可用` |
 
@@ -26,9 +26,10 @@ export OMP_NUM_THREADS=2 OMP_DYNAMIC=false OMP_PROC_BIND=close OMP_PLACES=cores
 export I_MPI_PIN=on I_MPI_PIN_DOMAIN=2 I_MPI_PIN_ORDER=compact
 mpirun -np 4 dsmcFoam+ > log.mpi4omp2 2>&1
 
-# 3) 标准 decomposed MPI 对照（仅限独立副本 mpi8origin）
+# 3) 标准 decomposed MPI 对照（仅限独立副本 mpi8origin；独立 shell 或显式重设 I_MPI_PIN_DOMAIN=1）
 cd <独立副本>/mpi8origin
 export OMP_NUM_THREADS=1 OMP_DYNAMIC=false
+export I_MPI_PIN=on I_MPI_PIN_DOMAIN=1 I_MPI_PIN_ORDER=compact
 decomposePar -force > log.decomposePar 2>&1
 mpirun -np 8 dsmcFoam+ -parallel > log.mpi8origin 2>&1
 

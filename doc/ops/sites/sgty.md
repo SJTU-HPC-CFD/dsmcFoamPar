@@ -8,8 +8,8 @@
 
 | 操作 / 身份 | 唯一正式入口 | 适用范围与前置条件 | 最近验真 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| 全量构建（`dlb-new`，含同步） | `doc/scripts/sync-build-3clusters.sh`（target=`sgty`） | 非独占 `-p tyhcnormal -n 16`；守卫与 6/6 校验同 `bja9.md`，`--dry-run` 仅为静态预演 | `待核`（2026-12-11 加固版待远端实跑） | `待验证` |
-| 求解运行（`dlb-new`） | `sgty:$D/case/ltz-paper/dlb-new/ocm-moss3d/*/template/run.slurm` | 拷至独立目录后 `sbatch run.slurm`（含原地防呆）；4N 推荐满核 `F_8x4` 或 `F_4x8` | Job `11179153`、`11204460`（`V-1.13.3` 50w 4N） | `可用` |
+| 全量构建（`dlb-new`，含同步） | `doc/scripts/sync-build-3clusters.sh`（target=`sgty`） | 非独占 `-p tyhcnormal -n 16`；遵循 `baseline.md` §1 三站共享原地同步守卫 | `待核`（2026-12-11 加固版待远端实跑） | `待验证` |
+| 求解运行（`dlb-new`） | `sgty:$D/case/ltz-paper/dlb-new/ocm-moss3d/50wcell-1500wparticle-scale/template/run.slurm` | **仅限已实跑 `50w` 模板**（`500w`/`5000w` 为 `待验证`）；拷至独立目录后 `sbatch run.slurm`（含原地防呆）；4N 推荐满核 `F_8x4` 或 `F_4x8` | Job `11179153`、`11204460`（`V-1.13.3` 50w 4N） | `可用` |
 | 对照求解（`base`） | `sgty:$D/case/ltz-paper/base/ocm-moss3d/50wcell-1500wparticle-scale/template/run.slurm` | **仅限已实跑 `50w` 模板**（`500w`/`5000w` 未实跑，尤其 `5000w` 并行初始化仍待排查）；拷至独立目录后 `sbatch run.slurm`，纯 MPI `OMP_NUM_THREADS=1` | Job `11179549`、`11204460`（50w 4N `128x1`） | `可用` |
 | 历史底座参考 | `doc/scripts/sgty/`、`doc/scripts/sgty-gcc12/`、`doc/scripts/BUILD-sgty-sgwz.md` | 仅作历史底座参考（替代：`doc/scripts/sync-build-3clusters.sh`） | — | `历史` |
 

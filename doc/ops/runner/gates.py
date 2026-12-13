@@ -582,7 +582,7 @@ def check_assets_registry(assets, exp, profile, repo_root):
 def run_remote_readonly_probe(profile, binary_asset, repo_root):
     """Zero-compute read-only SSH probe on bjm8 login node (no sbatch, no compute nodes)."""
     errors = []
-    info = {}
+    info = {"quota_ok": False}
     host = profile["ssh_host"]
     prod_root = profile["remote_prod_root"]
     min_ver = tuple(profile.get("remote_python_min", [3, 6]))
@@ -643,7 +643,8 @@ def run_remote_readonly_probe(profile, binary_asset, repo_root):
         )
         info["quota"] = qinfo
         min_free = float(profile.get("min_free_quota_gib", 50.0))
-        if qinfo["free_gib"] < min_free:
+        info["quota_ok"] = qinfo["free_gib"] >= min_free
+        if not info["quota_ok"]:
             errors.append("Remote free quota {} GiB < required {} GiB".format(
                 qinfo["free_gib"], min_free))
     except ValueError as exc:
@@ -743,7 +744,20 @@ def validate_experiment(exp_path, repo_root=REPO_ROOT, remote_probe=False, write
     if errors:
         return False, errors, None
 
-    # 2. Asset status gate (only 'active' assets allowed).
+    # 2. Active baseline and asset status gates.
+    bcfg = profile["baselines"][exp["baseline"]]
+    status = bcfg.get("status")
+    if status != "active":
+        errors.append("Baseline '{}' has status={!r} (baseline.status must be 'active')".format(
+            exp["baseline"], status))
+    allowed_assets = bcfg.get("allowed_binary_assets")
+    if not isinstance(allowed_assets, list) or not allowed_assets:
+        errors.append("Baseline '{}' allowed_binary_assets must be a non-empty list".format(
+            exp["baseline"]))
+    elif exp["binary_asset"] not in allowed_assets:
+        errors.append("Binary asset '{}' is not in baseline '{}' allowed_binary_assets".format(
+            exp["binary_asset"], exp["baseline"]))
+
     asset_errs, assets_by_id = check_assets_registry(assets, exp, profile, repo_root)
     errors.extend(asset_errs)
 
@@ -788,7 +802,6 @@ def validate_experiment(exp_path, repo_root=REPO_ROOT, remote_probe=False, write
             errors.append("Unknown watchdog fields: {}".format(bad_wd))
 
     # 6. Frozen baseline input_source & snapshot SHA check + per-arm semantic config diff.
-    bcfg = profile["baselines"][exp["baseline"]]
     errors.extend(validate_input_source(bcfg, profile))
     products_rel = bcfg.get("products_sha256_path")
     products_path = os.path.join(repo_root, products_rel) if products_rel else None
@@ -895,13 +908,12 @@ def validate_experiment(exp_path, repo_root=REPO_ROOT, remote_probe=False, write
         }
 
     # 7. Optional read-only remote SSH preflight probe (0 compute hours).
-    remote_info = {"probed": False}
+    remote_info = {"probed": False, "quota_ok": False, "errors": []}
     if remote_probe and not errors:
         bin_asset = assets_by_id.get(exp["binary_asset"], {})
         r_errs, r_info = run_remote_readonly_probe(profile, bin_asset, repo_root)
         errors.extend(r_errs)
-        remote_info = r_info
-        remote_info["probed"] = True
+        remote_info = dict(r_info, probed=True, errors=r_errs)
 
     if errors:
         return False, errors, None

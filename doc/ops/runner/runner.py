@@ -10,6 +10,7 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -508,7 +509,7 @@ def cmd_submit(args):
 
 
 def _submit_locked(args, bundle_dir):
-    ok, errs, manifest, _ = verify_bundle_integrity(bundle_dir)
+    ok, errs, manifest, receipt = verify_bundle_integrity(bundle_dir)
     if not ok:
         for e in errs:
             sys.stderr.write("SUBMIT BLOCKED: {}\n".format(e))
@@ -563,6 +564,26 @@ def _submit_locked(args, bundle_dir):
             "SUBMIT BLOCKED: pass --dry-run to verify, or --confirm-real-submit after explicit user approval.\n"
         )
         return 2
+
+    remote = receipt.get("remote_probe")
+    if not isinstance(remote, dict) or remote.get("probed") is not True:
+        sys.stderr.write("SUBMIT BLOCKED: remote preflight was not performed; rebuild with bundle --remote.\n")
+        return 1
+    if remote.get("errors") != []:
+        sys.stderr.write("SUBMIT BLOCKED: remote preflight must record an empty errors list.\n")
+        return 1
+    if remote.get("quota_ok") is not True:
+        sys.stderr.write("SUBMIT BLOCKED: remote preflight quota_ok must be true; rebuild with bundle --remote.\n")
+        return 1
+
+    quota = remote.get("quota")
+    free_gib = quota.get("free_gib") if isinstance(quota, dict) else None
+    profile = gates.load_json(os.path.join(REPO_ROOT, RUNNER_REL, receipt["profile"] + ".json"))
+    min_free = float(profile.get("min_free_quota_gib", 50.0))
+    if type(free_gib) not in (int, float) or not min_free <= free_gib < math.inf:
+        sys.stderr.write("SUBMIT BLOCKED: remote quota.free_gib must be finite and at least {} GiB.\n".format(
+            min_free))
+        return 1
 
     # Write submitting intent BEFORE calling SSH/sbatch (no-duplicate-submit contract).
     manifest_path = os.path.join(bundle_dir, "manifest.json")
