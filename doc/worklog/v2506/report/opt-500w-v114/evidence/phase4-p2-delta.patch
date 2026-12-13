@@ -1,0 +1,689 @@
+--- a/src/lagrangian/dsmc/clouds/dsmcCloud.C
++++ b/src/lagrangian/dsmc/clouds/dsmcCloud.C
+@@ -6046,19 +6046,29 @@
+     std::fprintf(stdout, "Phase4Next summary: rank=%d mask=N1:%d,N2:%d,N3:%d,N4:%d,N5:%d,D1:%d"
+         " n1Skip=%lld n1Refresh=%lld n2Hit=%lld n2Miss=%lld n2Fallback=%lld"
+         " n3Hit=%lld n3Fallback=%lld n4Hit=%lld n4Fallback=%lld"
+-        " n5Hit=%lld n5Parcels=%lld n5Fallback=%lld\n",
++        " n5Hit=%lld n5Parcels=%lld n5Fallback=%lld"
++        " m1DelBeforeUnpack=%d m2RelSendBeforeUnpack=%d f1CellWeight=%.17g f2OwnedCache=%d"
++        " m1DelHits=%lld m1DelParcels=%lld m2RelHits=%lld m2RelBytes=%lld f1Hits=%lld f2Hits=%lld\n",
+         rank, x.lazyCounts, x.fluxCache, x.faceBlocks, x.parallelScan, x.batchId, x.diag,
+         x.n1Skip, x.n1Refresh, x.n2Hit, x.n2Miss, x.n2Fallback,
+         x.n3Hit, x.n3Fallback, x.n4Hit, x.n4Fallback,
+-        x.n5Hit, x.n5Parcels, x.n5Fallback);
++        x.n5Hit, x.n5Parcels, x.n5Fallback,
++        x.m1Delete, x.m2Release, double(x.f1Weight), x.f2Cache,
++        x.m1DelHits, x.m1DelParcels, x.m2RelHits, x.m2RelBytes, x.f1Hits, x.f2Hits);
+     if (x.diag)
+     {
+         const ParallelPhases& p = cloudPhase2.at(this).phases;
+         double peak = 0, sum = 0;
+-        for (double seconds : x.directThreadSeconds)
+-        {
+-            peak = max(peak, seconds);
+-            sum += seconds;
++        long long pMax = 0, cMax = 0, pSum = 0, cSum = 0;
++        const int team = int(x.directThreads.size());
++        for (const auto& t : x.directThreads)
++        {
++            peak = max(peak, t.seconds);
++            sum += t.seconds;
++            if (t.parcels > pMax) pMax = t.parcels;
++            if (t.cells > cMax) cMax = t.cells;
++            pSum += t.parcels;
++            cSum += t.cells;
+         }
+         for (const auto& c : x.checkpoints)
+         {
+@@ -6070,11 +6080,14 @@
+             " preBarrierA=%.17g midMig=%.17g postBarrier=%.17g"
+             " unpackParcels=%lld unpackChunks=%lld unpackNsPerParcel=%.17g"
+             " n5Hit=%lld n5Fallback=%lld field_directActiveCells=%lld"
+-            " field_directThreadMax=%.17g field_directThreadMean=%.17g n4Scan=%.17g\n",
++            " field_directThreadMax=%.17g field_directThreadMean=%.17g n4Scan=%.17g"
++            " field_directTeam=%d field_directPMax=%lld field_directPMean=%.17g"
++            " field_directCMax=%lld field_directCMean=%.17g\n",
+             rank, p.steps, p.beforeMove + p.move, x.midMig, p.build + p.collision + p.post,
+             x.inbound, x.chunks, x.inbound ? 1e9*x.unpack/x.inbound : 0,
+             x.n5Hit, x.n5Fallback, x.directCells, peak,
+-            x.directThreadSeconds.empty() ? 0 : sum/x.directThreadSeconds.size(), x.scan);
++            team ? sum/team : 0, x.scan, team, pMax, team ? double(pSum)/team : 0,
++            cMax, team ? double(cSum)/team : 0);
+     }
+ 
+     std::int64_t totals[] = {unifyMoveOccInputs_, unifyMoveReleases_, unifyDlbOccInputs_, unifyZeroDelCopies_};
+--- a/src/lagrangian/dsmc/clouds/dsmcCloud.H
++++ b/src/lagrangian/dsmc/clouds/dsmcCloud.H
+@@ -142,7 +142,16 @@
+         long long n5Hit = 0, n5Parcels = 0, n5Fallback = 0;
+         long long inbound = 0, chunks = 0, directCells = 0;
+         double midMig = 0, unpack = 0, scan = 0;
+-        std::vector<double> directThreadSeconds;
++        bool m1Delete = false, m2Release = false, f2Cache = false;
++        scalar f1Weight = 0;
++        long long m1DelHits = 0, m1DelParcels = 0, m2RelHits = 0, m2RelBytes = 0;
++        long long f1Hits = 0, f2Hits = 0;
++        struct DirectThread
++        {
++            double seconds = 0;
++            long long parcels = 0, cells = 0;
++        };
++        std::vector<DirectThread> directThreads;
+         struct Checkpoint
+         {
+             label step;
+--- a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C
++++ b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C
+@@ -49,6 +49,7 @@
+ #include "OSspecific.H"
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <cstdint>
+ #include <climits>
+ #include <cstdlib>
+@@ -1019,23 +1020,40 @@
+         const bool balance,
+         bool* balanced,
+         const SampleCell& sample,
+-        double* threadSeconds, int& actualThreads
++        const scalar cellWeight,
++        dsmcCloud::Phase4Next::DirectThread* threads, int& actualThreads
+     )
+     {
+         const int team = omp_get_num_threads();
+         const int tid = omp_get_thread_num();
+         using Clock = std::chrono::steady_clock;
+-        const auto start = threadSeconds ? Clock::now() : Clock::time_point();
++        const auto start = threads ? Clock::now() : Clock::time_point();
++        long long parcels = 0, cells = 0;
+         const auto record = [&]()
+         {
+             if (!tid) actualThreads = team;
+-            threadSeconds[tid] += std::chrono::duration<double>(Clock::now() - start).count();
++            threads[tid].seconds = std::chrono::duration<double>(Clock::now() - start).count();
++            threads[tid].parcels = parcels;
++            threads[tid].cells = cells;
+         };
+         if (!balance || team < 2 || count < 2)
+         {
+-            #pragma omp for schedule(static) nowait
+-            for (label i = 0; i < count; ++i) sample(i);
+-            if (threadSeconds) record();
++            if (threads)
++            {
++                #pragma omp for schedule(static) nowait
++                for (label i = 0; i < count; ++i)
++                {
++                    const label n = sample(i);
++                    parcels += n;
++                    cells += n > 0;
++                }
++                record();
++            }
++            else
++            {
++                #pragma omp for schedule(static) nowait
++                for (label i = 0; i < count; ++i) sample(i);
++            }
+             #pragma omp barrier
+             return;
+         }
+@@ -1045,6 +1063,23 @@
+         {
+             if (!part) return 0;
+             if (part == team) return count;
++            if (cellWeight > 0)
++            {
++                const double w = double(cellWeight);
++                const double total = double(offsets->last()) + w*double(count);
++                const double target = total*double(part)/double(team);
++                label lo = 0, hi = count;
++                while (lo < hi)
++                {
++                    const label j = lo + (hi - lo)/2;
++                    const label c = (*active)[j];
++                    const double lower = double((*offsets)[c]) + w*double(j);
++                    const double upper = double((*offsets)[c+1]) + w*double(j+1);
++                    if (upper - target <= target - lower) lo = j + 1;
++                    else hi = j;
++                }
++                return lo;
++            }
+             const std::int64_t total = offsets->last();
+             const label target = (total/team)*part + (total%team)*part/team;
+             label lo = 0, hi = count;
+@@ -1061,7 +1096,12 @@
+         };
+         const label begin = cut(tid), end = cut(tid + 1);
+         for (label i = begin; i < end; ++i) sample(i);
+-        if (threadSeconds) record();
++        if (threads)
++        {
++            cells = end - begin;
++            if (cells) parcels = (*offsets)[(*active)[end-1]+1] - (*offsets)[(*active)[begin]];
++            record();
++        }
+     }
+     #endif
+ 
+@@ -1670,7 +1710,8 @@
+             // caller guarantees cloud.openmpEnabled())
+             const dsmcVolDirectSink* directSink = nullptr,
+             const bool balanceDirect = false,
+-            bool* balanced = nullptr
++            bool* balanced = nullptr,
++            const scalar cellWeight = 0
+         )
+         {
+             const bool direct = (directSink != nullptr);
+@@ -2303,14 +2344,13 @@
+             if (cloud.openmpEnabled())
+             {
+                 auto& stats = cloud.phase4Next();
+-                std::vector<double> seconds;
++                std::vector<dsmcCloud::Phase4Next::DirectThread> threads;
+                 int actualThreads = 0;
+                 if (direct && stats.diag)
+                 {
+-                    stats.directCells += cloud.occupancyActiveCells().size();
+-                    seconds.resize(omp_get_max_threads(), 0.0);
+-                }
+-                double* const timings = seconds.empty() ? nullptr : seconds.data();
++                    threads.resize(omp_get_max_threads());
++                }
++                auto* const timings = threads.empty() ? nullptr : threads.data();
+                 const bool balance =
+                     balanceDirect && direct && useFlatOccupancy
+                  && occupancyCellOffsetsPtr->first() == 0
+@@ -2551,11 +2591,12 @@
+ 	                            }
+ 
+ 	                            nActiveTypes = 0;
+-	                        };
++                            return parcelCount;
++                        };
+                         sampleCellRange
+                         (
+                             loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
+-                            balance, balanced, sampleCell, timings, actualThreads
++                            balance, balanced, sampleCell, cellWeight, timings, actualThreads
+                         );
+ 
+ 	                        if (doDetailedProfile)
+@@ -2776,11 +2817,12 @@
+                             activeTypes,
+                             direct ? &column : nullptr
+                         );
++                        return parcelCount;
+                     };
+                     sampleCellRange
+                     (
+                         loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
+-                        balance, balanced, sampleCell, timings, actualThreads
++                        balance, balanced, sampleCell, cellWeight, timings, actualThreads
+                     );
+ 
+                     if (doDetailedProfile)
+@@ -2794,9 +2836,15 @@
+                 }
+                 if (timings)
+                 {
+-                    auto& totals = stats.directThreadSeconds;
+-                    if (int(totals.size()) < actualThreads) totals.resize(actualThreads, 0.0);
+-                    for (int tid = 0; tid < actualThreads; ++tid) totals[tid] += seconds[tid];
++                    auto& totals = stats.directThreads;
++                    if (int(totals.size()) < actualThreads) totals.resize(actualThreads);
++                    for (int tid = 0; tid < actualThreads; ++tid)
++                    {
++                        totals[tid].seconds += threads[tid].seconds;
++                        totals[tid].parcels += threads[tid].parcels;
++                        totals[tid].cells += threads[tid].cells;
++                        stats.directCells += threads[tid].cells;
++                    }
+                 }
+             }
+             else
+@@ -3257,6 +3305,13 @@
+         controlDict.lookupOrDefault<bool>("profileParallelPhases", false);
+     balanceDirectSampling_ =
+         controlDict.lookupOrDefault<bool>("openmpDirectSamplingBalance", false);
++    directCellWeight_ = controlDict.lookupOrDefault<scalar>("openmpDirectSamplingCellWeight", 0);
++    if (!std::isfinite(directCellWeight_) || directCellWeight_ < 0 || directCellWeight_ > 1e6)
++        FatalErrorInFunction << "openmpDirectSamplingCellWeight must be finite in [0, 1e6]"
++            << abort(FatalError);
++    directOwnedCache_ = controlDict.lookupOrDefault<Switch>("openmpDirectSamplingOwnedCache", false);
++    cloud_.phase4Next().f1Weight = directCellWeight_;
++    cloud_.phase4Next().f2Cache = directOwnedCache_;
+ }
+ 
+ 
+@@ -7481,6 +7536,7 @@
+                 // The statements are those of the shared-cache combine
+                 // loop below with column[typeId] in place of
+                 // cache[typeId][cell].
++                const bool cacheOwned = directOwnedCache_;
+                 const dsmcVolDirectSink directSink =
+                 [&](const label cell, dsmcVolCellColumn& col)
+                 {
+@@ -7491,6 +7547,11 @@
+                         return;
+                     }
+ 
++                    const label owned = cacheOwned ? toOwned(cell) : -1;
++                    const auto slot = [&]() -> label
++                    {
++                        return cacheOwned ? owned : toOwned(cell);
++                    };
+                     const scalar cellNParticles = cloud_.nParticles(cell);
+                     scalar dsmcNLocal = 0.0;
+                     scalar dsmcMLocal = 0.0;
+@@ -7534,18 +7595,18 @@
+                         momentumLocal = dsmcMomentumLocal*cellNParticles;
+                         linearKELocal = dsmcLinearKELocal*cellNParticles;
+ 
+-                        dsmcNSpeciesCum_[0][toOwned(cell)] += dsmcNLocal;
++                        dsmcNSpeciesCum_[0][slot()] += dsmcNLocal;
+                         if (keepDeadCumArrays())
+                         {
+-                            dsmcMccSpeciesCum_[0][toOwned(cell)] += dsmcLinearKELocal;
++                            dsmcMccSpeciesCum_[0][slot()] += dsmcLinearKELocal;
+                         }
+-                        nSpeciesCum_[0][toOwned(cell)] += nLocal;
++                        nSpeciesCum_[0][slot()] += nLocal;
+ 
+                         if (needVibrational)
+                         {
+                             forAll(dsmcSpeciesEvibModCum_[0], mod)
+                             {
+-                                dsmcSpeciesEvibModCum_[0][mod][toOwned(cell)] +=
++                                dsmcSpeciesEvibModCum_[0][mod][slot()] +=
+                                     col.dsmcSpeciesEvibMod[onlyTypeId][mod];
+                             }
+                         }
+@@ -7617,18 +7678,18 @@
+                                     speciesDsmcLinearKE*cellNParticles;
+                             }
+ 
+-                            dsmcNSpeciesCum_[i][toOwned(cell)] += speciesDsmcN;
++                            dsmcNSpeciesCum_[i][slot()] += speciesDsmcN;
+                             if (keepDeadCumArrays())
+                             {
+-                                dsmcMccSpeciesCum_[i][toOwned(cell)] += speciesDsmcLinearKE;
++                                dsmcMccSpeciesCum_[i][slot()] += speciesDsmcLinearKE;
+                             }
+-                            nSpeciesCum_[i][toOwned(cell)] += speciesNReal;
++                            nSpeciesCum_[i][slot()] += speciesNReal;
+ 
+                             if (needVibrational)
+                             {
+                                 forAll(dsmcSpeciesEvibModCum_[i], mod)
+                                 {
+-                                    dsmcSpeciesEvibModCum_[i][mod][toOwned(cell)] +=
++                                    dsmcSpeciesEvibModCum_[i][mod][slot()] +=
+                                         col.dsmcSpeciesEvibMod[typeId][mod];
+                                 }
+                             }
+@@ -7660,51 +7721,51 @@
+                         }
+                     }
+ 
+-                    dsmcNCum_[toOwned(cell)] += dsmcNLocal;
++                    dsmcNCum_[slot()] += dsmcNLocal;
+                     if (fieldsLive) { dsmcN_.cell(cell) += dsmcNLocal; }
+                     if (allocateHeatFluxCumArrays())
+                     {
+-                        dsmcMCum_[toOwned(cell)] += dsmcMLocal;
++                        dsmcMCum_[slot()] += dsmcMLocal;
+                     }
+                     if (keepDeadCumArrays())
+                     {
+-                        dsmcLinearKECum_[toOwned(cell)] += dsmcLinearKELocal;
+-                        dsmcMomentumCum_[toOwned(cell)] += dsmcMomentumLocal;
++                        dsmcLinearKECum_[slot()] += dsmcLinearKELocal;
++                        dsmcMomentumCum_[slot()] += dsmcMomentumLocal;
+                     }
+-                    dsmcErotCum_[toOwned(cell)] += dsmcErotLocal;
+-                    dsmcZetaRotCum_[toOwned(cell)] += dsmcZetaRotLocal;
++                    dsmcErotCum_[slot()] += dsmcErotLocal;
++                    dsmcZetaRotCum_[slot()] += dsmcZetaRotLocal;
+                     if (keepDeadCumArrays())
+                     {
+-                        dsmcNElecLvlCum_[toOwned(cell)] += dsmcNElecLvlLocal;
++                        dsmcNElecLvlCum_[slot()] += dsmcNElecLvlLocal;
+                     }
+-                    nCum_[toOwned(cell)] += nLocal;
+-                    mCum_[toOwned(cell)] += mLocal;
+-                    momentumCum_[toOwned(cell)] += momentumLocal;
+-                    linearKECum_[toOwned(cell)] += linearKELocal;
++                    nCum_[slot()] += nLocal;
++                    mCum_[slot()] += mLocal;
++                    momentumCum_[slot()] += momentumLocal;
++                    linearKECum_[slot()] += linearKELocal;
+ 
+                     if (needHeatFluxShearStress)
+                     {
+-                        dsmcMuuCum_[toOwned(cell)] += dsmcMuuLocal;
+-                        dsmcMuvCum_[toOwned(cell)] += dsmcMuvLocal;
+-                        dsmcMuwCum_[toOwned(cell)] += dsmcMuwLocal;
+-                        dsmcMvvCum_[toOwned(cell)] += dsmcMvvLocal;
+-                        dsmcMvwCum_[toOwned(cell)] += dsmcMvwLocal;
+-                        dsmcMwwCum_[toOwned(cell)] += dsmcMwwLocal;
+-                        dsmcMccCum_[toOwned(cell)] += dsmcMccLocal;
+-                        dsmcMccuCum_[toOwned(cell)] += dsmcMccuLocal;
+-                        dsmcMccvCum_[toOwned(cell)] += dsmcMccvLocal;
+-                        dsmcMccwCum_[toOwned(cell)] += dsmcMccwLocal;
+-                        dsmcEuCum_[toOwned(cell)] += dsmcEuLocal;
+-                        dsmcEvCum_[toOwned(cell)] += dsmcEvLocal;
+-                        dsmcEwCum_[toOwned(cell)] += dsmcEwLocal;
+-                        dsmcECum_[toOwned(cell)] += dsmcECumLocal;
++                        dsmcMuuCum_[slot()] += dsmcMuuLocal;
++                        dsmcMuvCum_[slot()] += dsmcMuvLocal;
++                        dsmcMuwCum_[slot()] += dsmcMuwLocal;
++                        dsmcMvvCum_[slot()] += dsmcMvvLocal;
++                        dsmcMvwCum_[slot()] += dsmcMvwLocal;
++                        dsmcMwwCum_[slot()] += dsmcMwwLocal;
++                        dsmcMccCum_[slot()] += dsmcMccLocal;
++                        dsmcMccuCum_[slot()] += dsmcMccuLocal;
++                        dsmcMccvCum_[slot()] += dsmcMccvLocal;
++                        dsmcMccwCum_[slot()] += dsmcMccwLocal;
++                        dsmcEuCum_[slot()] += dsmcEuLocal;
++                        dsmcEvCum_[slot()] += dsmcEvLocal;
++                        dsmcEwCum_[slot()] += dsmcEwLocal;
++                        dsmcECum_[slot()] += dsmcECumLocal;
+                     }
+ 
+                     if (needClassification)
+                     {
+-                        dsmcNClassICum_[toOwned(cell)] += dsmcNClassILocal;
+-                        dsmcNClassIICum_[toOwned(cell)] += dsmcNClassIILocal;
+-                        dsmcNClassIIICum_[toOwned(cell)] += dsmcNClassIIILocal;
++                        dsmcNClassICum_[slot()] += dsmcNClassILocal;
++                        dsmcNClassIICum_[slot()] += dsmcNClassIILocal;
++                        dsmcNClassIIICum_[slot()] += dsmcNClassIIILocal;
+                     }
+                 };
+ 
+@@ -7727,8 +7788,13 @@
+                     profileDetailEnabled_,
+                     &directSink,
+                     balanceDirectSampling_ && useOpenMPSampling,
+-                    profileParallelPhases_ ? &balanced : nullptr
++                    (profileParallelPhases_ || directCellWeight_ > 0) ? &balanced : nullptr,
++                    directCellWeight_
+                 );
++
++                auto& stats = cloud_.phase4Next();
++                if (balanced && directCellWeight_ > 0) ++stats.f1Hits;
++                if (cacheOwned && cloud_.size()) ++stats.f2Hits;
+ 
+                 if (profileParallelPhases_)
+                 {
+--- a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H
++++ b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H
+@@ -305,6 +305,8 @@
+         bool profileDetailEnabled_;
+         bool profileParallelPhases_ = false;
+         bool balanceDirectSampling_ = false;
++        scalar directCellWeight_ = 0;
++        Switch directOwnedCache_{false};
+         unsigned long long directCalls_ = 0;
+         unsigned long long balancedCalls_ = 0;
+         unsigned long long directParcels_ = 0;
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+@@ -2450,6 +2450,14 @@
+         << " (" << transferChunkBytes_ << " bytes)" << endl;
+ 
+     {
++        const dictionary& controls = mesh_.time().controlDict();
++        deleteBeforeUnpack_ = controls.lookupOrDefault<Switch>
++            ("replicatedMeshDLBDeleteBeforeUnpack", false);
++        releaseSendBeforeUnpack_ = controls.lookupOrDefault<Switch>
++            ("replicatedMeshDLBReleaseSendBeforeUnpack", false);
++        cloud_.phase4Next().m1Delete = deleteBeforeUnpack_;
++        cloud_.phase4Next().m2Release = releaseSendBeforeUnpack_;
++
+         // mem24 S3 option A (bounded-batch DLB migration)
+         const label reqMB =
+             mesh_.time().controlDict().lookupOrDefault<label>
+@@ -7216,7 +7224,8 @@
+ //      bounded by the batch), parallel pack of <= batch records per
+ //      destination from the pointer lists, Isend, wait, parallel unpack and
+ //      serial append, wait for the sends, then delete the parcels of THIS
+-//      round (their slots can serve the unpack of the next round).
++//      round. For flat records M1 can delete before unpack, and M2 can
++//      wait and release the packed sends independently at that same point.
+ // Staging memory per rank is bounded by (nProcs-1) x batch on each side.
+ void dsmcReplicatedMesh::migrateParticlesBatched()
+ {
+@@ -7439,6 +7448,31 @@
+     gathered.clear();
+ 
+ 
++    // Declared before the buffers, so the final sample observes their
++    // normal destruction. Intermediate rounds retain capacity for reuse.
++    struct RoundInfo
++    {
++        int rank = 0, step = 0;
++        long long round = 0, free0 = 0, finalDeleted = -1;
++        label unpackBlocks = 0;
++        double earlyWait = 0;
++
++        void print(const char* point, I64 sendBytes, I64 recvBytes, I64 deleted) const
++        {
++            std::fprintf(stdout, "Phase4Next diag: rank=%d step=%d round=%lld point=%s"
++                " sendBufBytes=%lld recvBufBytes=%lld deleted=%lld arenaFreeDelta=%lld"
++                " unpackNewBlocks=%d earlySendWait=%.17g\n",
++                rank, step, round, point,
++                (long long)sendBytes, (long long)recvBytes, (long long)deleted,
++                dsmcParcel::arenaFreeSlotsApprox() - free0, int(unpackBlocks), earlyWait);
++        }
++
++        ~RoundInfo()
++        {
++            if (finalDeleted >= 0) print("postReturn", 0, 0, finalDeleted);
++        }
++    } info;
++
+     // ---- rounds
+     List<DynamicList<TD>> sendBuf(nP), recvBuf(nP);
+     DynamicList<dsmcParcel*> recvPtrs;
+@@ -7458,6 +7492,30 @@
+         cloud_.arenaBatchCompactEnabled() && nOutTotal > nRecvTotal;
+     I64 nBatchCompact = 0, movedBatchCompact = 0, bytesBatchCompact = 0;
+     double tBatchCompact = 0;
++
++    auto& next = cloud_.phase4Next();
++    const bool earlyDelete = !extended && deleteBeforeUnpack_;
++    const bool earlyRelease = !extended && releaseSendBeforeUnpack_;
++    I64 sentTotal = 0;
++    // Sole commit point. Only the packed prefix is dead; compact uses the tail.
++    const auto deleteRound = [&]()
++    {
++        for (label d = 0; d < nP; ++d)
++        {
++            if (cnt[d] > 0)
++            {
++                List<dsmcParcel*>& ol = outList[d];
++                const I64 b0 = cursor[d];
++                for (I64 j = 0; j < cnt[d]; ++j)
++                {
++                    cloud_.deleteParcel(ol[label(b0 + j)]);
++                    ol[label(b0 + j)] = nullptr;
++                }
++                cursor[d] += cnt[d];
++                delCursor[d] += cnt[d];
++            }
++        }
++    };
+ 
+     for (std::int64_t round = 0; round < nRounds; ++round)
+     {
+@@ -7513,6 +7571,24 @@
+         MPI_Alltoall(cnt.data(), 1, MPI_INT64_T, rcnt.data(), 1, MPI_INT64_T, MPI_COMM_WORLD);
+         tCount += std::chrono::duration<double>(clk::now() - tc0).count();
+ 
++        sentTotal += sentThis;
++        if (next.diag)
++        {
++            info.rank = myRank_;
++            info.step = mesh_.time().timeIndex();
++            info.round = round;
++            info.free0 = dsmcParcel::arenaFreeSlotsApprox();
++            info.unpackBlocks = 0;
++            info.earlyWait = 0;
++        }
++        const auto snapshot = [&](const char* point, I64 deleted)
++        {
++            I64 sendBytes = 0, recvBytes = 0;
++            forAll(sendBuf, d) sendBytes += I64(sendBuf[d].capacity())*recBytes;
++            forAll(recvBuf, d) recvBytes += I64(recvBuf[d].capacity())*recBytes;
++            info.print(point, sendBytes, recvBytes, deleted);
++        };
++
+         if (extended)
+         {
+             labelList bytes(nP, 0), incoming(nP, 0);
+@@ -7525,6 +7601,12 @@
+                 MPI_Request req;
+                 MPI_Isend(messages[d].data(), bytes[d], MPI_BYTE, d, 4101, MPI_COMM_WORLD, &req);
+                 sendReqs.append(req);
++            }
++            if (next.diag)
++            {
++                snapshot("postPack", 0);
++                snapshot("postReleasePreUnpack", 0);
++                info.unpackBlocks = dsmcParcel::unpackArenaBlockCount();
+             }
+             forAll(incoming, src)
+             {
+@@ -7545,6 +7627,11 @@
+                 recvThis += rcnt[src];
+                 recvCum[src] += rcnt[src];
+                 nRecv += rcnt[src];
++            }
++            if (next.diag)
++            {
++                info.unpackBlocks = dsmcParcel::unpackArenaBlockCount() - info.unpackBlocks;
++                snapshot("postUnpack", 0);
+             }
+             if (sendReqs.size())
+                 waitMigrationRequests(sendReqs, "extended-dlb");
+@@ -7603,6 +7690,7 @@
+             }
+             tPack += std::chrono::duration<double>(clk::now() - tp0).count();
+ 
++            if (next.diag) snapshot("postPack", 0);
+             // stage memory of this round (both sides)
+             {
+                 I64 st = (I64)recvPtrs.capacity()*8L;
+@@ -7640,6 +7728,32 @@
+                 }
+             }
+             tWait += std::chrono::duration<double>(clk::now() - tw0).count();
++            // Isend owns the packed bytes only. Send-only ranks also reach here.
++            if (earlyDelete)
++            {
++                deleteRound();
++                if (sentThis) ++next.m1DelHits;
++                next.m1DelParcels += sentThis;
++            }
++            if (earlyRelease && sendReqs.size())
++            {
++                const auto start = clk::now();
++                waitMigrationRequests(sendReqs, "batched-flat");
++                info.earlyWait = std::chrono::duration<double>(clk::now() - start).count();
++                tWait += info.earlyWait;
++                ++next.m2RelHits;
++                forAll(sendBuf, d)
++                {
++                    if (!sendBuf[d].capacity()) continue;
++                    next.m2RelBytes += I64(sendBuf[d].capacity())*recBytes;
++                    sendBuf[d].clearStorage();
++                }
++            }
++            if (next.diag)
++            {
++                snapshot("postReleasePreUnpack", earlyDelete ? sentThis : 0);
++                info.unpackBlocks = dsmcParcel::unpackArenaBlockCount();
++            }
+             for (label k = 0; k < recvSrc.size(); ++k)
+             {
+                 const label s = recvSrc[k];
+@@ -7674,7 +7788,12 @@
+                 recvCum[s] += n;
+                 nRecv += n;
+             }
+-            if (sendReqs.size() > 0)
++            if (next.diag)
++            {
++                info.unpackBlocks = dsmcParcel::unpackArenaBlockCount() - info.unpackBlocks;
++                snapshot("postUnpack", earlyDelete ? sentThis : 0);
++            }
++            if (!earlyRelease && sendReqs.size() > 0)
+             {
+                 const auto tw1 = clk::now();
+                 waitMigrationRequests(sendReqs, "batched-flat");
+@@ -7683,23 +7802,7 @@
+         }
+         // the round is complete: both its receives and its sends have finished
+ 
+-        // delete the parcels of this round on the sender
+-        for (label d = 0; d < nP; ++d)
+-        {
+-            if (cnt[d] > 0)
+-            {
+-                List<dsmcParcel*>& ol = outList[d];
+-                const I64 b0 = cursor[d];
+-                for (I64 j = 0; j < cnt[d]; ++j)
+-                {
+-                    cloud_.deleteParcel(ol[label(b0 + j)]);
+-                    ol[label(b0 + j)] = nullptr;
+-                }
+-                cursor[d] += cnt[d];
+-                delCursor[d] += cnt[d];
+-            }
+-        }
+-
++        if (!earlyDelete) deleteRound();
+ 
+         // batchcompact 27.7: the parcels of this round are deleted; give the
+         // freed slots back before the next round's receives grow the arena.
+@@ -7753,9 +7856,25 @@
+                 bytesBatchCompact += br;
+             }
+         }
++        if (next.diag)
++        {
++            if (round + 1 == nRounds) info.finalDeleted = sentThis;
++            else snapshot("postReturn", sentThis);
++        }
+     }
+ 
+     // ---- end-of-migration invariants
++    I64 deletedTotal = 0;
++    forAll(cursor, d)
++    {
++        deletedTotal += delCursor[d];
++        if (cursor[d] != sendTot[d] || delCursor[d] != cursor[d] || recvCum[d] != recvTot[d])
++            FatalErrorInFunction << "Batched migration count mismatch for peer " << d
++                << abort(FatalError);
++    }
++    if (sentTotal != nOutTotal || deletedTotal != nOutTotal || nRecv != nRecvTotal
++        || cloud_.size() != nKept + nRecv || kept.size() != cloud_.size())
++        FatalErrorInFunction << "Batched migration conservation failure" << abort(FatalError);
+ 
+     if (batchCompact)
+     {
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H
+@@ -183,6 +183,7 @@
+     bool useFlatTransfer_;                // flat POD buffer serialization
+     // mem24 S3 option A: bounded-batch DLB migration (see
+     // migrateParticlesBatched); 0 bytes = today's code path
++    Switch deleteBeforeUnpack_{false}, releaseSendBeforeUnpack_{false};
+     label dlbMigBatchBytes_;              // bytes per destination per round
+     label transferChunkBytes_;            // maximum bytes per MPI transfer chunk
+     // §36 A/B switches (default true = the §36 behaviour).  Both default

@@ -156,6 +156,30 @@ protected:
         //- Local particle id on originating processor
         label origId_;
 
+        //- For ordered construction with an identity already reserved by
+        //  the caller. No lookup or counter mutation on a worker thread.
+        particle
+        (
+            const polyMesh& mesh,
+            const vector& position,
+            const label cellI,
+            const label tetFaceI,
+            const label tetPtI,
+            const label origProc,
+            const label origId
+        )
+        :
+            mesh_(mesh),
+            position_(position),
+            cellI_(cellI),
+            faceI_(-1),
+            stepFraction_(0.0),
+            tetFaceI_(tetFaceI),
+            tetPtI_(tetPtI),
+            origProc_(origProc),
+            origId_(origId)
+        {}
+
 
     // Private Member Functions
 

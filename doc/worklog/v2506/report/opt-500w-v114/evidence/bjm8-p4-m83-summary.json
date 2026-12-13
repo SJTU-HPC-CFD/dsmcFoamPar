@@ -1,0 +1,901 @@
+{
+  "jobs": {
+    "build": {
+      "state": "COMPLETED",
+      "job": "6502201",
+      "failures": {},
+      "elapsed_node_seconds": 140
+    },
+    "run": {
+      "state": "COMPLETED",
+      "job": "6502253",
+      "failures": {},
+      "elapsed_node_seconds": 530,
+      "combined_elapsed_node_seconds": 670
+    }
+  },
+  "arms": {
+    "64x8-GW": {
+      "arm": "64x8-GW",
+      "physics": {
+        "particles": "151313240",
+        "energy": "7428.33922",
+        "collisions": "2864927",
+        "stuck": "0",
+        "step": 150,
+        "frames": 15,
+        "cum_printed": "25910830",
+        "clock_10_s": "34",
+        "clock_150_s": "97"
+      },
+      "difference_percent": {
+        "particles": "0.0003145782236952002421247786949",
+        "energy": "0.0009759555979419933385011657212",
+        "collisions": "0.05030754937692948814336186304",
+        "cum_printed": "0.01847148767478698269078447949"
+      },
+      "time": {
+        "real": 99.07,
+        "user": 0.02,
+        "sys": 0.1
+      },
+      "timing_summary": {
+        "total_loop max [s]": 66.33294683,
+        "full evolve max [s]": 64.36978702,
+        "move max [s]": 28.12215448,
+        "build_occupancy max [s]": 6.666903974,
+        "coll max [s]": 3.19920415,
+        "post max [s]": 13.24509012,
+        "comm total max [s]": 38.00582564,
+        "migration wall max [s]": 38.07362812,
+        "migration ext-check max [s]": 31.866257,
+        "migration pack max [s]": 4.453461921,
+        "DLB checks": 150.0,
+        "DLB rebalances": 1.0,
+        "other_residual max [s]": 12.72478987,
+        "rank_wall_min_s": "369.74",
+        "rank_wall_max_s": "437.13",
+        "particles_per_rank": "min 93792 max 2930293 max/min 31.24246204"
+      },
+      "dlb_triggers": [
+        "Phase C auto DLB triggered (SAR) at step 75: sar=0.5530834065 loadImbalance=2.556407293 threshold=1.15 particleMaxMin=6.764616203",
+        "Phase C auto DLB triggered (SAR) at step 150: sar=0.3100262365 loadImbalance=4.382312381 threshold=1.15 particleMaxMin=31.24246204"
+      ],
+      "memory": {
+        "m3cq0205": {
+          "samples": 196,
+          "arm_sample_max_bytes": 87873531904,
+          "job_peak_bytes": 87882321920
+        },
+        "m3cq0403": {
+          "samples": 194,
+          "arm_sample_max_bytes": 85230542848,
+          "job_peak_bytes": 87643590656
+        }
+      },
+      "dlbDecisions": [
+        "Phase C DLB-CTRL: step=75 windowSteps=75 mode=integralScale backOffCriterion=imbalance reason=escalate action=execute lastI=0 I=2.556407293 futile=0 rem=0 nChanged=1847505 outcome=AcceptedChanged mMin=1 mMax=1 deadbandRanks=0 clampedRanks=0 maxWorkRank=-1 minWorkRank=-1",
+        "Phase C DLB-CTRL: step=150 windowSteps=75 mode=integralScale backOffCriterion=imbalance reason=nearEnd action=skip lastI=2.556407293 I=4.382312381 futile=0 rem=0 nChanged=0 outcome=Skipped mMin=1 mMax=1 deadbandRanks=0 clampedRanks=0 maxWorkRank=-1 minWorkRank=-1"
+      ],
+      "pearsonAcrossRanks": {
+        "inflow_total_s--effectiveWork": 0.3118952789334877,
+        "move--extCheck": -0.9556493384234956,
+        "field_parcels--field_direct_s": -0.2646479631803298
+      },
+      "feedback": [],
+      "logSHA256": "7e9c030375e758d3312b8093fe5a089c5f7e985757ca21cc0c07357bd93a33de",
+      "controlSHA256": "a1637c99f1a094fd124791199105a68af0d0c82e13c78f56b6bf03544cd79282",
+      "maxPhaseClosureError_s": "6.714E-14",
+      "rankStats": {
+        "steps": {
+          "mean": 150.0,
+          "peak": 150.0,
+          "peakRank": 0,
+          "minimum": 150.0
+        },
+        "full": {
+          "mean": 63.98940972414063,
+          "peak": 64.36975838199997,
+          "peakRank": 46,
+          "minimum": 63.62401215300001
+        },
+        "beforeMove": {
+          "mean": 4.005359232515625,
+          "peak": 8.118944585999998,
+          "peakRank": 39,
+          "minimum": 2.965651701999999
+        },
+        "move": {
+          "mean": 21.328906304906248,
+          "peak": 28.12283231699999,
+          "peakRank": 8,
+          "minimum": 9.018228443
+        },
+        "migration": {
+          "mean": 20.110602610625,
+          "peak": 38.714579273999995,
+          "peakRank": 42,
+          "minimum": 10.215512503
+        },
+        "build": {
+          "mean": 5.4674845379375006,
+          "peak": 6.080361169,
+          "peakRank": 36,
+          "minimum": 2.782115614
+        },
+        "collision": {
+          "mean": 1.759620230390625,
+          "peak": 3.199811337,
+          "peakRank": 50,
+          "minimum": 1.2368274949999998
+        },
+        "post": {
+          "mean": 9.221459309453124,
+          "peak": 13.245696797999999,
+          "peakRank": 46,
+          "minimum": 6.7509961749999965
+        },
+        "dlb": {
+          "mean": 1.876668765796875,
+          "peak": 1.9292874259999997,
+          "peakRank": 42,
+          "minimum": 1.8221925129999994
+        },
+        "other": {
+          "mean": 0.2193087325156251,
+          "peak": 0.516317050999999,
+          "peakRank": 36,
+          "minimum": 0.13238569300000036
+        },
+        "reactions": {
+          "mean": 0.000367749515625,
+          "peak": 0.00046550800000000017,
+          "peakRank": 33,
+          "minimum": 0.00026237099999999996
+        },
+        "calculate": {
+          "mean": 8.733940971531249,
+          "peak": 12.987521946999998,
+          "peakRank": 46,
+          "minimum": 6.476064977000001
+        },
+        "write": {
+          "mean": 0.001511142578125,
+          "peak": 0.002180361999999999,
+          "peakRank": 48,
+          "minimum": 0.0011754059999999997
+        },
+        "controllers": {
+          "mean": 0.00015845965625,
+          "peak": 0.00026189,
+          "peakRank": 48,
+          "minimum": 8.212999999999996e-05
+        },
+        "boundaries": {
+          "mean": 0.000378603171875,
+          "peak": 0.0007270839999999997,
+          "peakRank": 48,
+          "minimum": 0.00021709799999999988
+        },
+        "measurements": {
+          "mean": 8.2885359375e-05,
+          "peak": 0.00014066599999999998,
+          "peakRank": 48,
+          "minimum": 4.537899999999998e-05
+        },
+        "trackingClean": {
+          "mean": 8.7715328125e-05,
+          "peak": 0.00014379800000000005,
+          "peakRank": 63,
+          "minimum": 4.014700000000001e-05
+        },
+        "boundaryClean": {
+          "mean": 0.030428418515625003,
+          "peak": 0.10916655400000003,
+          "peakRank": 36,
+          "minimum": 0.012929797
+        },
+        "cellClean": {
+          "mean": 0.454503363796875,
+          "peak": 0.7452174619999999,
+          "peakRank": 60,
+          "minimum": 0.23733528699999995
+        },
+        "sizeExchange": {
+          "mean": 14.129306369390624,
+          "peak": 35.111019528,
+          "peakRank": 42,
+          "minimum": 4.286556771999999
+        },
+        "extCheck": {
+          "mean": 13.26537056284375,
+          "peak": 31.866231088999992,
+          "peakRank": 42,
+          "minimum": 3.372221954
+        },
+        "extScan": {
+          "mean": 0.00011254025000001441,
+          "peak": 0.0001819880000000062,
+          "peakRank": 16,
+          "minimum": 8.432899999980328e-05
+        },
+        "wait": {
+          "mean": 0.45404043242187503,
+          "peak": 0.9927542829999999,
+          "peakRank": 23,
+          "minimum": 0.06315230100000005
+        },
+        "countUpdate": {
+          "mean": 0.5618087079999999,
+          "peak": 1.2078654970000005,
+          "peakRank": 0,
+          "minimum": 0.1261124260000002
+        },
+        "countPost": {
+          "mean": 0.001942253390625,
+          "peak": 0.0028415889999999994,
+          "peakRank": 48,
+          "minimum": 0.001498408
+        },
+        "countWait": {
+          "mean": 0.56177469378125,
+          "peak": 1.207836117,
+          "peakRank": 0,
+          "minimum": 0.1260688430000002
+        },
+        "unpack": {
+          "mean": 0.565605158921875,
+          "peak": 1.1675972249999997,
+          "peakRank": 60,
+          "minimum": 0.050071378
+        },
+        "append": {
+          "mean": 0.02015285721875,
+          "peak": 0.04105406100000001,
+          "peakRank": 60,
+          "minimum": 0.0035362610000000023
+        },
+        "asyncCalls": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "stepWall": {
+          "mean": 66.33008787337499,
+          "peak": 66.33122104099999,
+          "peakRank": 56,
+          "minimum": 66.327941498
+        },
+        "stepWait": {
+          "mean": 15.388416492046876,
+          "peak": 36.77280665999999,
+          "peakRank": 42,
+          "minimum": 5.645764985
+        },
+        "effectiveWork": {
+          "mean": 50.94167138132813,
+          "peak": 60.68377444799998,
+          "peakRank": 8,
+          "minimum": 29.557982334000016
+        },
+        "inletCells": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "wallCells": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "initialHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "initialFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "dlbHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "dlbFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "unpackHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "unpackFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "overlapHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "overlapFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "serialChunks": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_hits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_parcels": {
+          "mean": 1804211.484375,
+          "peak": 9547183.0,
+          "peakRank": 39,
+          "minimum": 0.0
+        },
+        "inflow_parallelParcels": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_plan_s": {
+          "mean": 3.138368568480465,
+          "peak": 3.4475888300167217,
+          "peakRank": 39,
+          "minimum": 2.9645395490000004
+        },
+        "inflow_generate_s": {
+          "mean": 0.40122095432558263,
+          "peak": 2.072518505978758,
+          "peakRank": 39,
+          "minimum": 0.0
+        },
+        "inflow_commit_s": {
+          "mean": 0.4652379657095771,
+          "peak": 2.598376276004519,
+          "peakRank": 39,
+          "minimum": 0.0
+        },
+        "inflow_total_s": {
+          "mean": 4.004827488515625,
+          "peak": 8.118483611999999,
+          "peakRank": 39,
+          "minimum": 2.965016267
+        },
+        "field_directCalls": {
+          "mean": 150.0,
+          "peak": 150.0,
+          "peakRank": 0,
+          "minimum": 150.0
+        },
+        "field_hits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "field_parcels": {
+          "mean": 344231665.6875,
+          "peak": 413986441.0,
+          "peakRank": 36,
+          "minimum": 135208146.0
+        },
+        "field_direct_s": {
+          "mean": 5.32168634571875,
+          "peak": 10.403501383,
+          "peakRank": 46,
+          "minimum": 3.366546279
+        },
+        "field_cells_s": {
+          "mean": 0.005884547484375,
+          "peak": 0.011211847000000002,
+          "peakRank": 14,
+          "minimum": 0.0036569009999999993
+        },
+        "field_boundary_s": {
+          "mean": 3.3298245735625,
+          "peak": 4.321141441999998,
+          "peakRank": 56,
+          "minimum": 2.2683835099999996
+        },
+        "field_output_s": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "sync_accounted_s": {
+          "mean": 15.147097763203126,
+          "peak": 36.44858994,
+          "peakRank": 42,
+          "minimum": 5.433583770000001
+        },
+        "migration_other_s": {
+          "mean": 4.377634291031249,
+          "peak": 4.960865370000008,
+          "peakRank": 58,
+          "minimum": 1.9521763059999984
+        }
+      }
+    },
+    "8x64-GW": {
+      "arm": "8x64-GW",
+      "physics": {
+        "particles": "151311939",
+        "energy": "7428.247955",
+        "collisions": "2864025",
+        "stuck": "0",
+        "step": 150,
+        "frames": 15,
+        "cum_printed": "25908110",
+        "clock_10_s": "42",
+        "clock_150_s": "132"
+      },
+      "difference_percent": {
+        "particles": "0.0009820868092966452225214076915",
+        "energy": "0.00004651166234498608655113600528",
+        "collisions": "0.04428864891351463410037504005",
+        "cum_printed": "0.0008568818886356155314551305764"
+      },
+      "time": {
+        "real": 136.13,
+        "user": 0.02,
+        "sys": 0.08
+      },
+      "timing_summary": {
+        "total_loop max [s]": 99.21797895,
+        "full evolve max [s]": 96.01973441,
+        "move max [s]": 27.0873345,
+        "build_occupancy max [s]": 14.03060037,
+        "coll max [s]": 3.433354462,
+        "post max [s]": 10.47692535,
+        "comm total max [s]": 38.11028502,
+        "migration wall max [s]": 46.0051873,
+        "migration ext-check max [s]": 27.53705386,
+        "migration pack max [s]": 4.872326625,
+        "DLB checks": 150.0,
+        "DLB rebalances": 1.0,
+        "other_residual max [s]": 30.55213161,
+        "rank_wall_min_s": "4772.54",
+        "rank_wall_max_s": "4987.25",
+        "particles_per_rank": "min 14084695 max 21397910 max/min 1.519231336"
+      },
+      "dlb_triggers": [
+        "Phase C auto DLB triggered (threshold) at step 100: sar=-0.1441110578 loadImbalance=1.629948306 threshold=1.15 particleMaxMin=1.657056879"
+      ],
+      "memory": {
+        "m3cq0205": {
+          "samples": 270,
+          "arm_sample_max_bytes": 24317767680,
+          "job_peak_bytes": 87882321920
+        },
+        "m3cq0403": {
+          "samples": 268,
+          "arm_sample_max_bytes": 26506059776,
+          "job_peak_bytes": 87643590656
+        }
+      },
+      "dlbDecisions": [
+        "Phase C DLB-CTRL: step=100 windowSteps=100 mode=integralScale backOffCriterion=imbalance reason=threshold action=execute lastI=0 I=1.629948306 futile=0 rem=0 nChanged=1650591 outcome=AcceptedChanged mMin=1 mMax=1 deadbandRanks=0 clampedRanks=0 maxWorkRank=-1 minWorkRank=-1"
+      ],
+      "pearsonAcrossRanks": {
+        "inflow_total_s--effectiveWork": 0.9209487370716691,
+        "move--extCheck": -0.8167670755877141,
+        "field_parcels--field_direct_s": -0.10893358503807966
+      },
+      "feedback": [],
+      "logSHA256": "c18e8054c8d2d65cb6df8bcc48d9d6d2274b5ca87329ef0f068b83c4c0d2b889",
+      "controlSHA256": "b7d9acbae15d0907e2c3790007d5ad7a14f6489b5fbb4f756af547009ed003d9",
+      "maxPhaseClosureError_s": "8.40E-14",
+      "rankStats": {
+        "steps": {
+          "mean": 150.0,
+          "peak": 150.0,
+          "peakRank": 0,
+          "minimum": 150.0
+        },
+        "full": {
+          "mean": 95.77689629625,
+          "peak": 96.01971442199996,
+          "peakRank": 6,
+          "minimum": 95.43484630900005
+        },
+        "beforeMove": {
+          "mean": 10.609705582875,
+          "peak": 22.241501841999987,
+          "peakRank": 1,
+          "minimum": 4.910535964000004
+        },
+        "move": {
+          "mean": 24.256826336499998,
+          "peak": 27.090481534,
+          "peakRank": 0,
+          "minimum": 20.476999548999995
+        },
+        "migration": {
+          "mean": 35.364484902125,
+          "peak": 44.666203223999986,
+          "peakRank": 4,
+          "minimum": 19.685148480000002
+        },
+        "build": {
+          "mean": 6.011303589125,
+          "peak": 7.375606112999999,
+          "peakRank": 0,
+          "minimum": 5.150387473999997
+        },
+        "collision": {
+          "mean": 2.3479419367500003,
+          "peak": 3.436209787,
+          "peakRank": 0,
+          "minimum": 1.6669363680000004
+        },
+        "post": {
+          "mean": 7.788523892125,
+          "peak": 10.479869396000009,
+          "peakRank": 0,
+          "minimum": 6.1031005989999985
+        },
+        "dlb": {
+          "mean": 4.0169290885,
+          "peak": 4.102157716000001,
+          "peakRank": 6,
+          "minimum": 3.9558967239999987
+        },
+        "other": {
+          "mean": 5.38118096825,
+          "peak": 6.373582447000001,
+          "peakRank": 0,
+          "minimum": 4.419930347999996
+        },
+        "reactions": {
+          "mean": 0.0005226962499999999,
+          "peak": 0.000669145,
+          "peakRank": 6,
+          "minimum": 0.00043586300000000004
+        },
+        "calculate": {
+          "mean": 7.489428321374999,
+          "peak": 10.059154010999999,
+          "peakRank": 0,
+          "minimum": 5.876647211999999
+        },
+        "write": {
+          "mean": 0.0012567768749999998,
+          "peak": 0.0014773609999999997,
+          "peakRank": 6,
+          "minimum": 0.0011113
+        },
+        "controllers": {
+          "mean": 0.000145689875,
+          "peak": 0.000205756,
+          "peakRank": 2,
+          "minimum": 0.00011581799999999997
+        },
+        "boundaries": {
+          "mean": 0.000380529875,
+          "peak": 0.000573332,
+          "peakRank": 2,
+          "minimum": 0.00026314099999999994
+        },
+        "measurements": {
+          "mean": 7.265262499999999e-05,
+          "peak": 9.3787e-05,
+          "peakRank": 2,
+          "minimum": 4.718499999999998e-05
+        },
+        "trackingClean": {
+          "mean": 7.616875e-05,
+          "peak": 0.00011618300000000001,
+          "peakRank": 6,
+          "minimum": 4.995800000000002e-05
+        },
+        "boundaryClean": {
+          "mean": 0.07204013812499997,
+          "peak": 0.197504755,
+          "peakRank": 5,
+          "minimum": 0.009599419
+        },
+        "cellClean": {
+          "mean": 0.224600918375,
+          "peak": 0.23204679499999994,
+          "peakRank": 2,
+          "minimum": 0.21453672200000007
+        },
+        "sizeExchange": {
+          "mean": 20.402779262625007,
+          "peak": 30.87869083900002,
+          "peakRank": 4,
+          "minimum": 2.7775941719999997
+        },
+        "extCheck": {
+          "mean": 18.214081566124992,
+          "peak": 27.537020862999977,
+          "peakRank": 4,
+          "minimum": 2.5118698070000005
+        },
+        "extScan": {
+          "mean": 0.00016043087499999833,
+          "peak": 0.00023036899999998028,
+          "peakRank": 2,
+          "minimum": 0.00011641399999998963
+        },
+        "wait": {
+          "mean": 1.9797037647500002,
+          "peak": 4.8404037240000015,
+          "peakRank": 1,
+          "minimum": 0.206807913
+        },
+        "countUpdate": {
+          "mean": 2.6591646156250004,
+          "peak": 5.434990276,
+          "peakRank": 0,
+          "minimum": 0.464889427
+        },
+        "countPost": {
+          "mean": 0.0028381838749999997,
+          "peak": 0.0038508979999999997,
+          "peakRank": 1,
+          "minimum": 0.001866268000000001
+        },
+        "countWait": {
+          "mean": 2.6591250525000003,
+          "peak": 5.434950845000002,
+          "peakRank": 0,
+          "minimum": 0.464842378
+        },
+        "unpack": {
+          "mean": 3.1506726178750006,
+          "peak": 4.468159087000002,
+          "peakRank": 7,
+          "minimum": 0.7513107940000001
+        },
+        "append": {
+          "mean": 0.18928045075,
+          "peak": 0.3096070360000002,
+          "peakRank": 7,
+          "minimum": 0.03594467199999999
+        },
+        "asyncCalls": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "stepWall": {
+          "mean": 99.21662597762501,
+          "peak": 99.21754453900006,
+          "peakRank": 3,
+          "minimum": 99.21602031499995
+        },
+        "stepWait": {
+          "mean": 25.343474572250003,
+          "peak": 34.486377957000016,
+          "peakRank": 4,
+          "minimum": 11.455289905999999
+        },
+        "effectiveWork": {
+          "mean": 73.873151405375,
+          "peak": 87.761357755,
+          "peakRank": 1,
+          "minimum": 64.730331653
+        },
+        "inletCells": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "wallCells": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "initialHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "initialFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "dlbHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "dlbFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "unpackHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "unpackFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "overlapHits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "overlapFallback": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "serialChunks": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_hits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_parcels": {
+          "mean": 14433710.0,
+          "peak": 37005482.0,
+          "peakRank": 1,
+          "minimum": 3510609.0
+        },
+        "inflow_parallelParcels": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "inflow_plan_s": {
+          "mean": 3.6931308112255468,
+          "peak": 4.452356786225897,
+          "peakRank": 1,
+          "minimum": 3.211554553004417
+        },
+        "inflow_generate_s": {
+          "mean": 3.164983089340514,
+          "peak": 7.988606637667867,
+          "peakRank": 1,
+          "minimum": 0.7575481130002023
+        },
+        "inflow_commit_s": {
+          "mean": 3.751089016433941,
+          "peak": 9.800030062106247,
+          "peakRank": 1,
+          "minimum": 0.9410405089953799
+        },
+        "inflow_total_s": {
+          "mean": 10.609202917000001,
+          "peak": 22.24099348600001,
+          "peakRank": 1,
+          "minimum": 4.910143174999999
+        },
+        "field_directCalls": {
+          "mean": 150.0,
+          "peak": 150.0,
+          "peakRank": 0,
+          "minimum": 150.0
+        },
+        "field_hits": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "field_parcels": {
+          "mean": 2753742846.125,
+          "peak": 2958925183.0,
+          "peakRank": 1,
+          "minimum": 2261592885.0
+        },
+        "field_direct_s": {
+          "mean": 5.378986947624999,
+          "peak": 8.255456883999997,
+          "peakRank": 0,
+          "minimum": 3.794186624999999
+        },
+        "field_cells_s": {
+          "mean": 0.06648423749999999,
+          "peak": 0.23444747699999996,
+          "peakRank": 4,
+          "minimum": 0.011098403
+        },
+        "field_boundary_s": {
+          "mean": 1.902732965,
+          "peak": 2.547040228,
+          "peakRank": 4,
+          "minimum": 1.7037314770000005
+        },
+        "field_output_s": {
+          "mean": 0.0,
+          "peak": 0.0,
+          "peakRank": 0,
+          "minimum": 0.0
+        },
+        "sync_accounted_s": {
+          "mean": 25.044485826875004,
+          "peak": 34.212416658000016,
+          "peakRank": 4,
+          "minimum": 11.222347243000002
+        },
+        "migration_other_s": {
+          "mean": 6.979885575749994,
+          "peak": 7.6754293570000005,
+          "peakRank": 1,
+          "minimum": 6.309457757999972
+        }
+      }
+    }
+  },
+  "reference": [
+    {
+      "arm": "64x8-GW",
+      "job": "6494218",
+      "step": 150,
+      "frames": 15,
+      "particles": "151313716",
+      "energy": "7428.411718",
+      "collisions": "2866369",
+      "cum_printed": 25915617.0,
+      "stuckMax": 0.0,
+      "logSHA256": "bbd16632ef95510a512655bf5e11bc07cf1908e095b7add8167b1b80815c24aa",
+      "dictSHA256": "2e864f305ee0023bb4ee4bb4cfb49b475bce1fdc2456b9cd412a892b47130001"
+    },
+    {
+      "arm": "8x64-GW",
+      "job": "6494218",
+      "step": 150,
+      "frames": 15,
+      "particles": "151310453",
+      "energy": "7428.2445",
+      "collisions": "2865294",
+      "cum_printed": 25907888.0,
+      "stuckMax": 0.0,
+      "logSHA256": "efaddb721a2e5227b12cb8d12b9bbf56fc0a7528e1c2b27aea63651f951cd921",
+      "dictSHA256": "ded65419dc3b15955dc484b1d03527d3a258db5ce08fc4fc8870e2cc79e495d0"
+    }
+  ]
+}

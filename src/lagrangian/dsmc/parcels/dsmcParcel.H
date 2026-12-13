@@ -1305,6 +1305,42 @@ public:
             const UList<label>& vibLevel
         );
 
+        //- Ordered inflow only. Each origin must be reserved exactly once
+        //  from particleCount_ before any worker constructs its parcel.
+        struct InflowOrigin
+        {
+            label proc, id;
+        };
+
+        inline dsmcParcel
+        (
+            const polyMesh& mesh,
+            const vector& position,
+            const vector& U,
+            const scalar RWF,
+            const scalar ERot,
+            const label ELevel,
+            const label cellI,
+            const label tetFaceI,
+            const label tetPtI,
+            const label typeId,
+            const label newParcel,
+            const UList<label>& vibLevel,
+            const InflowOrigin origin
+        )
+        :
+            particle(mesh, position, cellI, tetFaceI, tetPtI, origin.proc, origin.id),
+            U_(U),
+            ERot_(ERot),
+            ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
+        {
+            setRWF(RWF);
+            setELevel(ELevel);
+            setTypeId(typeId);
+            setNewParcel(newParcel);
+            setVibLevel(vibLevel);
+        }
+
         //- Skeleton parcel from position and cell for filtered initial
         //  reads; tet data located on demand, field data assigned later
         //  (readFieldsFiltered)
@@ -1396,6 +1432,16 @@ public:
     static void* operator new(size_t, void* ptr) noexcept;
     static void operator delete(void* ptr) noexcept;
     static void operator delete(void* ptr, size_t) noexcept;
+
+    //- Master thread only. Reserve unconstructed base-size parcels in
+    //  operator new order. The caller must placement-construct them all.
+    static void allocateInflowSlots
+    (
+        dsmcParcel** slots,
+        const label count,
+        label& refills,
+        label& indexedRefills
+    );
 
     // Member Functions
 
@@ -1673,6 +1719,13 @@ public:
                 label nVibModes;
                 label vibLevel[maxVibModes];
             };
+
+            // Only for a validated flat chunk with a pre-reserved origin.
+            dsmcParcel
+            (
+                const polyMesh& mesh, const TransferData& td,
+                label origProc, label origId
+            );
 
             void packTransfer(TransferData& td) const;
 

@@ -1,0 +1,242 @@
+{
+  "jobs": {
+    "build": {
+      "job": "6504717",
+      "state": "COMPLETED",
+      "exit": "0:0",
+      "elapsed": 133,
+      "nodes": 1,
+      "cpus": 16,
+      "node_seconds": 133,
+      "allocation": "6504717|v114p4q-20261212-build|amd_9755-m83|COMPLETED|0:0|133|1|16|m3cq0105|07:04.152||billing=16,cpu=16,mem=43200M,node=1|billing=16,cpu=16,mem=43200M,node=1",
+      "rc": 0,
+      "failures": {},
+      "manifest_sha256": "b9873c3d0640ddeca177babf39cea379f8171b93206364105f8f3d8ac10c2edd",
+      "summary_sha256": "e9e6ca5f9d3d87981ec6b49fa5775befaa9bc9c8880ebf0d11ca8fcc454ecafe",
+      "accounting_sha256": "e4f751c0e84a89a038ce43ddf8456e5dc27cd37175ee233359347381000b7e79",
+      "artifact_sha256": "ecbc2117fb96d4c4562ca79be619cb99ef7a365cc624c44b88c62eb9ddda564b",
+      "stages": [
+        "PASS src/lagrangian/basic",
+        "PASS src/parallel/decompose/decompose",
+        "PASS src/parallel/reconstruct/reconstruct",
+        "PASS src/lagrangian/molecularDynamics/general",
+        "PASS src/lagrangian/dsmc",
+        "PASS applications/solvers/discreteMethods/dsmc/dsmcFoam+",
+        "PASS applications/utilities/preProcessing/dsmc/dsmcInitialise+",
+        "PASS applications/utilities/parallelProcessing/reconstructPar",
+        "VERIFY_OK"
+      ]
+    },
+    "8x64": {
+      "job": "6504776",
+      "state": "COMPLETED",
+      "exit": "0:0",
+      "elapsed": 2355,
+      "nodes": 2,
+      "cpus": 512,
+      "node_seconds": 4710,
+      "allocation": "6504776|v114p4q-20261212-8x64|amd_9755-m83|COMPLETED|0:0|2355|2|512|m3cq[0205,0403]|12-02:26:22||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "rc": 0,
+      "failures": {},
+      "manifest_sha256": "2c016d34e893b845ca17072d7bc0db968466a39f8c931f7c5f45d706369cde36",
+      "summary_sha256": "be68295f9e8d29fd457df5e4343fa66d5701cb80ba16a19d0322c619bcd34a8f",
+      "accounting_sha256": "67c0f7736b8fd26ffc21617fe1814e118472250a0d2f468d6d3e4a5c741a95fd",
+      "provenance": {
+        "candidate_build_job": "6504717",
+        "candidate_manifest_sha256": "ecbc2117fb96d4c4562ca79be619cb99ef7a365cc624c44b88c62eb9ddda564b",
+        "prior_candidate_sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+        "source_patch_sha256": "3d1f9837133231e277289c1ef143934fff9a8ced5107dd3c37da77eb30ff35b4",
+        "source_base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+        "local_gate_sha256": "41aaad4de7c19f36685faa2143765c3069da2653cec80a58dc8a8ee25b77f6c5"
+      },
+      "order": [
+        "GW",
+        "IFB",
+        "S",
+        "M",
+        "SM",
+        "BD",
+        "PD"
+      ],
+      "seed": 412153,
+      "arm_specs_sha256": "ef46437c936b794c97b91878d20e730f12c6c0fd1f76d2fe3e38e2fedac961bc",
+      "prepared_sha256": "71517d6d3866344ffff67f77e0ec2d2a4c72590c12ccda60bf117757d4201846"
+    },
+    "16x32": {
+      "job": "6504778",
+      "state": "FAILED",
+      "exit": "1:0",
+      "elapsed": 1992,
+      "nodes": 2,
+      "cpus": 512,
+      "node_seconds": 3984,
+      "allocation": "6504778|v114p4q-20261212-16x32|amd_9755-m83|FAILED|1:0|1992|2|512|m3cq[0404-0405]|10-11:29:12||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "rc": 1,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "16x32-BD": {
+            "physics": "iteration/time mismatch at step 50",
+            "remote_verify": "remote verify.exit 1",
+            "reference": [
+              "missing comparable published physical samples"
+            ]
+          },
+          "16x32-IFB": {
+            "diagnostic_gate": {
+              "physics": "iteration/time mismatch at step 50",
+              "remote_verify": "remote verify.exit 1",
+              "reference": [
+                "missing comparable published physical samples"
+              ]
+            }
+          },
+          "16x32-S": {
+            "ifb_arm_failed": {
+              "diagnostic_gate": {
+                "physics": "iteration/time mismatch at step 50",
+                "remote_verify": "remote verify.exit 1",
+                "reference": [
+                  "missing comparable published physical samples"
+                ]
+              }
+            }
+          },
+          "16x32-M": {
+            "vs_ifb": {
+              "memory": [
+                "m3cq0404 exceeds 105% of IFB"
+              ]
+            },
+            "ifb_arm_failed": {
+              "diagnostic_gate": {
+                "physics": "iteration/time mismatch at step 50",
+                "remote_verify": "remote verify.exit 1",
+                "reference": [
+                  "missing comparable published physical samples"
+                ]
+              }
+            }
+          },
+          "16x32-SM": {
+            "ifb_arm_failed": {
+              "diagnostic_gate": {
+                "physics": "iteration/time mismatch at step 50",
+                "remote_verify": "remote verify.exit 1",
+                "reference": [
+                  "missing comparable published physical samples"
+                ]
+              }
+            }
+          }
+        },
+        "16x32-BD": "remote verify.exit 1"
+      },
+      "manifest_sha256": "ef13e35190d415f96a45428d9a77b72a9504c8eacfc2483893e6c3b9f3930e74",
+      "summary_sha256": "b43097f6328ccb11010949d8f835437f07a65dd137e983ad7cfabd321d1b8729",
+      "accounting_sha256": "27d4ec386c81897adbf9fb18c0b0493110c7039fc77fe2247c37ac7990ab4c1d",
+      "provenance": {
+        "candidate_build_job": "6504717",
+        "candidate_manifest_sha256": "ecbc2117fb96d4c4562ca79be619cb99ef7a365cc624c44b88c62eb9ddda564b",
+        "prior_candidate_sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+        "source_patch_sha256": "3d1f9837133231e277289c1ef143934fff9a8ced5107dd3c37da77eb30ff35b4",
+        "source_base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+        "local_gate_sha256": "41aaad4de7c19f36685faa2143765c3069da2653cec80a58dc8a8ee25b77f6c5"
+      },
+      "order": [
+        "GW",
+        "PD",
+        "BD",
+        "SM",
+        "M",
+        "S",
+        "IFB"
+      ],
+      "seed": 412153,
+      "arm_specs_sha256": "d765ab742748f0a6755a0eb2335f3392e641eaa154f66ed7b734df8abca1ca36",
+      "prepared_sha256": "4318ba9797a235f2da567cb7676ad945a3e08d20dd039118372b49d682406a01",
+      "offline_matrix_sha256": "5ab03552c87e858103f55b9ee7beefeea7d4fc68495dd4b1e9207dbef68cefc3",
+      "offline_failures": {
+        "16x32-M": {
+          "vs_ifb": {
+            "memory": [
+              "m3cq0404 exceeds 105% of IFB"
+            ]
+          }
+        }
+      },
+      "replay_trace": {
+        "file": "16x32-BD/solver.stdout",
+        "first_line": 2316,
+        "last_line": 2317,
+        "original_line_2316": "Time = V1135_AFF host=m3cq0405.para.bscc pid=38645 tid=0 team=1 cpus=96\n",
+        "original_line_2317": "0.00025\n",
+        "removed_record_with_lf": "V1135_AFF host=m3cq0405.para.bscc pid=38645 tid=0 team=1 cpus=96\n",
+        "offset_0_based": 192644,
+        "end_offset_exclusive": 192709,
+        "before_sha256": "252079300bea0406682c95882631a75d974925ba4ce0f77b38a9dcfce7d3b80c",
+        "after_sha256": "165e0e97f1ad45b1c819da27a1c9f176c2925ac41b19b6d79795c682319f77f1",
+        "standalone_identical_records_preserved": 37
+      },
+      "replay_status": {
+        "16x32-GW": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        },
+        "16x32-PD": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        },
+        "16x32-BD": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 1,
+          "verify_exit_replay": 0
+        },
+        "16x32-SM": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        },
+        "16x32-M": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        },
+        "16x32-S": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        },
+        "16x32-IFB": {
+          "solver_exit_original": 0,
+          "verify_exit_original": 0,
+          "verify_exit_replay": 0
+        }
+      }
+    }
+  },
+  "budget_node_seconds": 14400,
+  "node_seconds": 8827,
+  "files": {
+    "bjm8-p4-p0-inputs.json": "a89b58af8bdc6e2fada4b3b4a1c47ea6701f856c0a2ff24ef924f899c372d7d5",
+    "bjm8-p4-p0-m83.sha256": "ecbc2117fb96d4c4562ca79be619cb99ef7a365cc624c44b88c62eb9ddda564b",
+    "phase4-p0-source.json": "460ac0294c263e0b14036ddc14757772820eec668d7985830acfcebeb1c23151",
+    "phase4-p0-local.json": "41aaad4de7c19f36685faa2143765c3069da2653cec80a58dc8a8ee25b77f6c5",
+    "phase4-p0-delta.patch": "c2db41208c6133ecdecca7faf55dadc1ae2957c92752e86a055fca2a2e2eb975",
+    "phase4-p0.patch": "3d1f9837133231e277289c1ef143934fff9a8ced5107dd3c37da77eb30ff35b4",
+    "report_tables.py": "e86f36fb0af4e2e9966ba4dbb026847cb466882b9b1889095a9f98982799d397",
+    "replay/replay_bd.py": "0eec588936d3c0a1a0c4f589f072406d414d429385938cdd03375a7953c03e9f",
+    "replay/16x32/results.json": "3d5784031d7b13ec4f5c1294cf26d47eb79d95aea3938ee12bff99915c60e4f9",
+    "replay/16x32/matrix.original.json": "fc460972aff44f8446d908c7db0fe88919ac36c1a48e47d3351b6a90b0b4e7c6",
+    "replay/16x32/splice.json": "8d50795ee753a5c2a158c8a1ff2ef7c88ab264bb9c6268a8881adaa05f8310b7",
+    "replay/16x32/source-files.sha256.json": "3d8a9acc53ad4cb4df3eb80c853db45a223d8796c46431bbcef62c3574c51774",
+    "bjm8-p4-p0-memory.csv": "a20a80e21a7de8b867c17862ba7f4349a0e5511eff227a424158165694e07cd9",
+    "bjm8-p4-p0-summary.csv": "f54291a238b29938ed228d4b70d7d07ba27fc3305939d6cbb0b8043bd7038fa9",
+    "bjm8-p4-p0-diagnostics.csv": "7d209cac66dc35eb296a2294dd04e10cbab7d58218e19a441ef4d47ed643096c",
+    "bjm8-p4-p0-ranks.csv": "c9da25a8300931d0a4b7e38208063db1bf7338a1ea53272cd0ff707eb7665249",
+    "bjm8-p4-p0-frames.csv": "3026c0135b52709fcbb3d38d106e858913623e9f12aec1d11e865510d121000c",
+    "bjm8-p4-p0-dlb.csv": "dac2c18045ef20ed7000e40dac469c081765497608fc99c05a3d2dc0d12206d3"
+  }
+}

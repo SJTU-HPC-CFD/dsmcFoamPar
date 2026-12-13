@@ -1,0 +1,111 @@
+{
+  "jobs": {
+    "build": {
+      "job": "6503518",
+      "state": "COMPLETED",
+      "exit": "0:0",
+      "elapsed": 134,
+      "nodes": 1,
+      "cpus": 16,
+      "node_seconds": 134,
+      "allocation": "6503518|v114p4c-20261212-build|amd_9755-m83|COMPLETED|0:0|134|1|16|m3cq0105|07:13.596||billing=16,cpu=16,mem=43200M,node=1|billing=16,cpu=16,mem=43200M,node=1",
+      "rc": 0,
+      "failures": {},
+      "manifest_sha256": "7e12e18da1f5e20c0c90fa43c64ec94d6ce7263cda4d40e0f797c6a97071aaa2",
+      "summary_sha256": "6c597a02320170518508c012e76e6f976d98f37846aa4275cb89e104506901a4",
+      "accounting_sha256": "7592686881051ef3cb556fbcff8e97dada665c2fa62268a45042f632c46a6e4f",
+      "artifact_sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+      "stages": [
+        "PASS src/lagrangian/basic",
+        "PASS src/parallel/decompose/decompose",
+        "PASS src/parallel/reconstruct/reconstruct",
+        "PASS src/lagrangian/molecularDynamics/general",
+        "PASS src/lagrangian/dsmc",
+        "PASS applications/solvers/discreteMethods/dsmc/dsmcFoam+",
+        "PASS applications/utilities/preProcessing/dsmc/dsmcInitialise+",
+        "PASS applications/utilities/parallelProcessing/reconstructPar",
+        "VERIFY_OK"
+      ]
+    },
+    "8x64": {
+      "job": "6503545",
+      "state": "COMPLETED",
+      "exit": "0:0",
+      "elapsed": 1720,
+      "nodes": 2,
+      "cpus": 512,
+      "node_seconds": 3440,
+      "allocation": "6503545|v114p4c-20261212-8x64|amd_9755-m83|COMPLETED|0:0|1720|2|512|m3cq[0403-0404]|8-19:25:38||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "rc": 0,
+      "failures": {},
+      "manifest_sha256": "d556883acb6bfb70a384565c75ec5c08e2afa070f0c8d5320ef1d4f109e0dab2",
+      "summary_sha256": "9dad5eb6abe1f7b42131edbc51f318cf81e55c87ca2aee278def6aa0550226cf",
+      "accounting_sha256": "b3b45c8f28234396e19b53deb4381b2390d8c79995f87fed803f678bb774eab9",
+      "provenance": {
+        "candidate_build_job": "6503518",
+        "candidate_manifest_sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+        "prior_candidate_sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7",
+        "source_patch_sha256": "266bb6dd74c03196bed72f0a1e73e83c0b49f86c818cda346d171691907e3b3f",
+        "source_base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+        "local_gate_sha256": "7af049fd6a8bdad36b61205102f5946d9260b680855f70b2ab846199661fa47d"
+      },
+      "order": [
+        "GW",
+        "IF",
+        "IFB",
+        "ID",
+        "BD"
+      ],
+      "seed": 412153,
+      "arm_specs_sha256": "46a8e06c16c97875eefb2ce1a12aafe56bb19aca1f61132135895e7d16c117b7",
+      "prepared_sha256": "f1d2638af6573f187917a40bc688b412b44581a49cb191662a4cb72b0b776b07"
+    },
+    "16x32": {
+      "job": "6503546",
+      "state": "COMPLETED",
+      "exit": "0:0",
+      "elapsed": 1452,
+      "nodes": 2,
+      "cpus": 512,
+      "node_seconds": 2904,
+      "allocation": "6503546|v114p4c-20261212-16x32|amd_9755-m83|COMPLETED|0:0|1452|2|512|m3cq[0405,1203]|7-14:38:09||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "rc": 0,
+      "failures": {},
+      "manifest_sha256": "07d3edfa192f9d6292433c97f0961392ac5b0c5684ceea9750065435f2815343",
+      "summary_sha256": "2f9ce26282e330709b07766e45c35c65c469830459f6ebb37ec39155309c9f74",
+      "accounting_sha256": "932f770630bf237c94ec64b5c9ce5168707e7518e6a92a0c32a8951eaa7c47a2",
+      "provenance": {
+        "candidate_build_job": "6503518",
+        "candidate_manifest_sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+        "prior_candidate_sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7",
+        "source_patch_sha256": "266bb6dd74c03196bed72f0a1e73e83c0b49f86c818cda346d171691907e3b3f",
+        "source_base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+        "local_gate_sha256": "7af049fd6a8bdad36b61205102f5946d9260b680855f70b2ab846199661fa47d"
+      },
+      "order": [
+        "GW",
+        "BD",
+        "ID",
+        "IFB",
+        "IF"
+      ],
+      "seed": 412153,
+      "arm_specs_sha256": "6623a363ebfc7f2963ebc5f56d249800cf67417d5ebdbe49400b2c4d173f6ab7",
+      "prepared_sha256": "ddbdca2eaa6ae2ac74898f05797c108086fcfe523f671ac752e464fa2e8d574e"
+    }
+  },
+  "budget_node_seconds": 10800,
+  "node_seconds": 6478,
+  "files": {
+    "bjm8-p4-commit-inputs.json": "5dbf089d700a93702852f75b37d094d2bfe36bd68fd8925012bbf327eb30f9e3",
+    "bjm8-p4-commit-m83.sha256": "28546dd44ab846b6276a194f5ec5d028e6c58a9b5e6e54625cb50dc1168b6292",
+    "phase4-commit-source.json": "5f1365502728ce926bdaeda426fb7915a315d169d3d848ea2df2c97f255ed426",
+    "phase4-commit-local.json": "7af049fd6a8bdad36b61205102f5946d9260b680855f70b2ab846199661fa47d",
+    "report_tables.py": "1f0468b74a09de335acf5d84471e033bb6272a2144d06798100ac320ef01f0ef",
+    "bjm8-p4-commit-summary.csv": "6a09e0b99dd16914315e0936728aae9a874900ef98784b17ebd5311f48a63179",
+    "bjm8-p4-commit-diagnostics.csv": "147c14f9237d78e37533b13c61eb614d9262ddc9d8925abce234353aa1d7bd88",
+    "bjm8-p4-commit-ranks.csv": "03a4a1f775becae1b94171639d6b5581a785c90963846b2c221ce7ba761e0b95",
+    "bjm8-p4-commit-frames.csv": "cc1abfe374c8fabadab4af409b06d2d520bfd49a014304619829dd6f0c686599",
+    "bjm8-p4-commit-dlb.csv": "4100b2c2846ea96c32ffd7f9309a9b59d111c13f48d693362d9bbb92a2cf3242"
+  }
+}

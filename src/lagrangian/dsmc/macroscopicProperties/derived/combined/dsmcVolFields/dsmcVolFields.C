@@ -49,6 +49,7 @@ and are also written.
 #include "OSspecific.H"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <climits>
 #include <cstdlib>
@@ -1005,6 +1006,105 @@ namespace
     typedef std::function<void(const Foam::label, dsmcVolCellColumn&)>
         dsmcVolDirectSink;
 
+    #ifdef _OPENMP
+    // occupancyActiveCells is ascending. Its starting offsets are already a
+    // prefix sum of parcel counts, even when there are gaps of empty cells.
+    // Cut at the nearest cell boundary, never within a cell. Repeated cuts
+    // (e.g. one very large cell) give an empty range to the intervening thread.
+    template<class SampleCell>
+    inline void sampleCellRange
+    (
+        const label count,
+        const UList<label>* active,
+        const labelList* offsets,
+        const bool balance,
+        bool* balanced,
+        const SampleCell& sample,
+        const scalar cellWeight,
+        dsmcCloud::Phase4Next::DirectThread* threads, int& actualThreads
+    )
+    {
+        const int team = omp_get_num_threads();
+        const int tid = omp_get_thread_num();
+        using Clock = std::chrono::steady_clock;
+        const auto start = threads ? Clock::now() : Clock::time_point();
+        long long parcels = 0, cells = 0;
+        const auto record = [&]()
+        {
+            if (!tid) actualThreads = team;
+            threads[tid].seconds = std::chrono::duration<double>(Clock::now() - start).count();
+            threads[tid].parcels = parcels;
+            threads[tid].cells = cells;
+        };
+        if (!balance || team < 2 || count < 2)
+        {
+            if (threads)
+            {
+                #pragma omp for schedule(static) nowait
+                for (label i = 0; i < count; ++i)
+                {
+                    const label n = sample(i);
+                    parcels += n;
+                    cells += n > 0;
+                }
+                record();
+            }
+            else
+            {
+                #pragma omp for schedule(static) nowait
+                for (label i = 0; i < count; ++i) sample(i);
+            }
+            #pragma omp barrier
+            return;
+        }
+
+        if (!tid && balanced) *balanced = true;
+        const auto cut = [&](const int part) -> label
+        {
+            if (!part) return 0;
+            if (part == team) return count;
+            if (cellWeight > 0)
+            {
+                const double w = double(cellWeight);
+                const double total = double(offsets->last()) + w*double(count);
+                const double target = total*double(part)/double(team);
+                label lo = 0, hi = count;
+                while (lo < hi)
+                {
+                    const label j = lo + (hi - lo)/2;
+                    const label c = (*active)[j];
+                    const double lower = double((*offsets)[c]) + w*double(j);
+                    const double upper = double((*offsets)[c+1]) + w*double(j+1);
+                    if (upper - target <= target - lower) lo = j + 1;
+                    else hi = j;
+                }
+                return lo;
+            }
+            const std::int64_t total = offsets->last();
+            const label target = (total/team)*part + (total%team)*part/team;
+            label lo = 0, hi = count;
+            while (lo < hi)
+            {
+                const label mid = lo + (hi - lo)/2;
+                const label c = (*active)[mid];
+                if ((*offsets)[c+1] - target <= target - (*offsets)[c])
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return lo;
+        };
+        const label begin = cut(tid), end = cut(tid + 1);
+        for (label i = begin; i < end; ++i) sample(i);
+        if (threads)
+        {
+            cells = end - begin;
+            if (cells) parcels = (*offsets)[(*active)[end-1]+1] - (*offsets)[(*active)[begin]];
+            record();
+        }
+    }
+    #endif
+
     struct dsmcVolSharedSampleCache
     {
         struct BuildProfile
@@ -1608,7 +1708,10 @@ namespace
             // array is allocated, cleared, written or read; every finished
             // cell is handed to the sink (OpenMP cell loops only: the
             // caller guarantees cloud.openmpEnabled())
-            const dsmcVolDirectSink* directSink = nullptr
+            const dsmcVolDirectSink* directSink = nullptr,
+            const bool balanceDirect = false,
+            bool* balanced = nullptr,
+            const scalar cellWeight = 0
         )
         {
             const bool direct = (directSink != nullptr);
@@ -2240,6 +2343,18 @@ namespace
             #ifdef _OPENMP
             if (cloud.openmpEnabled())
             {
+                auto& stats = cloud.phase4Next();
+                std::vector<dsmcCloud::Phase4Next::DirectThread> threads;
+                int actualThreads = 0;
+                if (direct && stats.diag)
+                {
+                    threads.resize(omp_get_max_threads());
+                }
+                auto* const timings = threads.empty() ? nullptr : threads.data();
+                const bool balance =
+                    balanceDirect && direct && useFlatOccupancy
+                 && occupancyCellOffsetsPtr->first() == 0
+                 && occupancyCellOffsetsPtr->last() > 0;
                 const bool baseVibFastPath =
                     needVibrational
                  && !needElectronic
@@ -2286,8 +2401,7 @@ namespace
                         const label loopSize =
                             activeCellsPtr ? activeCellsPtr->size() : nCells;
 
-                        #pragma omp for schedule(static)
-                        for (label activeI = 0; activeI < loopSize; ++activeI)
+                        const auto sampleCell = [&](const label activeI)
                         {
                             const label celli =
                                 activeCellsPtr ? (*activeCellsPtr)[activeI] : activeI;
@@ -2477,7 +2591,13 @@ namespace
 	                            }
 
 	                            nActiveTypes = 0;
-	                        }
+                            return parcelCount;
+                        };
+                        sampleCellRange
+                        (
+                            loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
+                            balance, balanced, sampleCell, cellWeight, timings, actualThreads
+                        );
 
 	                        if (doDetailedProfile)
 	                        {
@@ -2589,8 +2709,7 @@ namespace
                     const label loopSize =
                         activeCellsPtr ? activeCellsPtr->size() : nCells;
 
-                    #pragma omp for schedule(static)
-                    for (label activeI = 0; activeI < loopSize; ++activeI)
+                    const auto sampleCell = [&](const label activeI)
                     {
                         const label celli =
                             activeCellsPtr ? (*activeCellsPtr)[activeI] : activeI;
@@ -2698,7 +2817,13 @@ namespace
                             activeTypes,
                             direct ? &column : nullptr
                         );
-                    }
+                        return parcelCount;
+                    };
+                    sampleCellRange
+                    (
+                        loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
+                        balance, balanced, sampleCell, cellWeight, timings, actualThreads
+                    );
 
                     if (doDetailedProfile)
                     {
@@ -2708,6 +2833,18 @@ namespace
                         buildProfile->detailSampleParcels += localDetailSampleParcels;
                     }
                 }
+                }
+                if (timings)
+                {
+                    auto& totals = stats.directThreads;
+                    if (int(totals.size()) < actualThreads) totals.resize(actualThreads);
+                    for (int tid = 0; tid < actualThreads; ++tid)
+                    {
+                        totals[tid].seconds += threads[tid].seconds;
+                        totals[tid].parcels += threads[tid].parcels;
+                        totals[tid].cells += threads[tid].cells;
+                        stats.directCells += threads[tid].cells;
+                    }
                 }
             }
             else
@@ -3164,6 +3301,17 @@ dsmcVolFields::dsmcVolFields
         controlDict.lookupOrDefault<bool>("profileSummary", true);
     profileDetailEnabled_ =
         controlDict.lookupOrDefault<bool>("profileDetail", false);
+    profileParallelPhases_ =
+        controlDict.lookupOrDefault<bool>("profileParallelPhases", false);
+    balanceDirectSampling_ =
+        controlDict.lookupOrDefault<bool>("openmpDirectSamplingBalance", false);
+    directCellWeight_ = controlDict.lookupOrDefault<scalar>("openmpDirectSamplingCellWeight", 0);
+    if (!std::isfinite(directCellWeight_) || directCellWeight_ < 0 || directCellWeight_ > 1e6)
+        FatalErrorInFunction << "openmpDirectSamplingCellWeight must be finite in [0, 1e6]"
+            << abort(FatalError);
+    directOwnedCache_ = controlDict.lookupOrDefault<Switch>("openmpDirectSamplingOwnedCache", false);
+    cloud_.phase4Next().f1Weight = directCellWeight_;
+    cloud_.phase4Next().f2Cache = directOwnedCache_;
 }
 
 
@@ -6594,6 +6742,48 @@ void dsmcVolFields::releaseOutputFields()
 }
 
 
+void dsmcVolFields::rebuildSampledBoundaryPatches()
+{
+    sampledFaceBlocks_.clear();
+    DynamicList<label> sampledPatchIds(mesh_.boundaryMesh().size());
+    forAll(mesh_.boundaryMesh(), patchi)
+    {
+        const polyPatch& patch = mesh_.boundaryMesh()[patchi];
+        const word& patchType = patch.type();
+
+        if
+        (
+            patch.size()
+         && patchType != "processor"
+         && patchType != "empty"
+         && patchType != "symmetry"
+         && patchType != "wedge"
+        )
+        {
+            sampledPatchIds.append(patchi);
+        }
+    }
+
+    sampledPatchIds.shrink();
+    sampledBoundaryPatches_.setSize(sampledPatchIds.size());
+    forAll(sampledPatchIds, i)
+    {
+        sampledBoundaryPatches_[i] = sampledPatchIds[i];
+        if (cloud_.phase4Next().faceBlocks)
+        {
+            const label patch = sampledPatchIds[i];
+            const label n = mesh_.boundaryMesh()[patch].size();
+            for (label first = 0; first < n; )
+            {
+                const label end = first + min(label(1024), n - first);
+                sampledFaceBlocks_.append(FaceBlock{patch, first, end});
+                first = end;
+            }
+        }
+    }
+}
+
+
 void dsmcVolFields::createField()
 {
     dsmcMemProfile::mark("dsmcVolFields createField: entry (after ctor incl. constructOutputFields)");
@@ -6776,31 +6966,7 @@ void dsmcVolFields::createField()
         }
     }
 
-    DynamicList<label> sampledPatchIds(nPatches);
-    forAll(mesh_.boundaryMesh(), patchi)
-    {
-        const polyPatch& patch = mesh_.boundaryMesh()[patchi];
-        const word& patchType = patch.type();
-
-        if
-        (
-            patch.size()
-         && patchType != "processor"
-         && patchType != "empty"
-         && patchType != "symmetry"
-         && patchType != "wedge"
-        )
-        {
-            sampledPatchIds.append(patchi);
-        }
-    }
-
-    sampledPatchIds.shrink();
-    sampledBoundaryPatches_.setSize(sampledPatchIds.size());
-    forAll(sampledPatchIds, i)
-    {
-        sampledBoundaryPatches_[i] = sampledPatchIds[i];
-    }
+    rebuildSampledBoundaryPatches();
 
     calculateWallUnitVectors();
 
@@ -7126,6 +7292,7 @@ void dsmcVolFields::calculateField()
     const scalar kB = physicoChemical::k.value();
     const scalar NAvo = physicoChemical::NA.value();
     const bool doProfile = profileDetailEnabled_;
+    const bool phaseTiming = doProfile || profileParallelPhases_;
 
     auto wallClockNow = []()
     {
@@ -7140,6 +7307,28 @@ void dsmcVolFields::calculateField()
         };
 
     ++profileCalls_;
+    const auto reportPhases = [&]()
+    {
+        if
+        (
+            profileParallelPhases_
+         && (profileCalls_ == 1 || time_.time().value() >= time_.time().endTime().value() - SMALL)
+        )
+        {
+            std::fprintf
+            (
+                stdout,
+                "Phase4 field rank=%d field=%s calls=%lld directCalls=%llu hits=%llu"
+                " parcels=%llu direct_s=%.17g cells_s=%.17g boundary_s=%.17g output_s=%.17g\n",
+                int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
+                fieldName_.c_str(), static_cast<long long>(profileCalls_),
+                directCalls_, balancedCalls_, directParcels_, directSeconds_,
+                double(profileCellReduceWallTime_), double(profileBoundaryAccumWallTime_),
+                double(profileOutputTimeWallTime_)
+            );
+            std::fflush(stdout);
+        }
+    };
     
     // outfields (memory_opt.md 27.4): an output step builds the output
     // fields now (they are written after this call by the solver and then
@@ -7315,8 +7504,9 @@ void dsmcVolFields::calculateField()
             if (directSample)
             {
                 const auto directStart =
-                    doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
+                    phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
                 dsmcVolSharedSampleCache::BuildProfile directProfile;
+                bool balanced = false;
 
                 const bool singleSpeciesField = (speciesIds_.size() == 1);
                 const label onlyTypeId =
@@ -7346,6 +7536,7 @@ void dsmcVolFields::calculateField()
                 // The statements are those of the shared-cache combine
                 // loop below with column[typeId] in place of
                 // cache[typeId][cell].
+                const bool cacheOwned = directOwnedCache_;
                 const dsmcVolDirectSink directSink =
                 [&](const label cell, dsmcVolCellColumn& col)
                 {
@@ -7356,6 +7547,11 @@ void dsmcVolFields::calculateField()
                         return;
                     }
 
+                    const label owned = cacheOwned ? toOwned(cell) : -1;
+                    const auto slot = [&]() -> label
+                    {
+                        return cacheOwned ? owned : toOwned(cell);
+                    };
                     const scalar cellNParticles = cloud_.nParticles(cell);
                     scalar dsmcNLocal = 0.0;
                     scalar dsmcMLocal = 0.0;
@@ -7399,18 +7595,18 @@ void dsmcVolFields::calculateField()
                         momentumLocal = dsmcMomentumLocal*cellNParticles;
                         linearKELocal = dsmcLinearKELocal*cellNParticles;
 
-                        dsmcNSpeciesCum_[0][toOwned(cell)] += dsmcNLocal;
+                        dsmcNSpeciesCum_[0][slot()] += dsmcNLocal;
                         if (keepDeadCumArrays())
                         {
-                            dsmcMccSpeciesCum_[0][toOwned(cell)] += dsmcLinearKELocal;
+                            dsmcMccSpeciesCum_[0][slot()] += dsmcLinearKELocal;
                         }
-                        nSpeciesCum_[0][toOwned(cell)] += nLocal;
+                        nSpeciesCum_[0][slot()] += nLocal;
 
                         if (needVibrational)
                         {
                             forAll(dsmcSpeciesEvibModCum_[0], mod)
                             {
-                                dsmcSpeciesEvibModCum_[0][mod][toOwned(cell)] +=
+                                dsmcSpeciesEvibModCum_[0][mod][slot()] +=
                                     col.dsmcSpeciesEvibMod[onlyTypeId][mod];
                             }
                         }
@@ -7482,18 +7678,18 @@ void dsmcVolFields::calculateField()
                                     speciesDsmcLinearKE*cellNParticles;
                             }
 
-                            dsmcNSpeciesCum_[i][toOwned(cell)] += speciesDsmcN;
+                            dsmcNSpeciesCum_[i][slot()] += speciesDsmcN;
                             if (keepDeadCumArrays())
                             {
-                                dsmcMccSpeciesCum_[i][toOwned(cell)] += speciesDsmcLinearKE;
+                                dsmcMccSpeciesCum_[i][slot()] += speciesDsmcLinearKE;
                             }
-                            nSpeciesCum_[i][toOwned(cell)] += speciesNReal;
+                            nSpeciesCum_[i][slot()] += speciesNReal;
 
                             if (needVibrational)
                             {
                                 forAll(dsmcSpeciesEvibModCum_[i], mod)
                                 {
-                                    dsmcSpeciesEvibModCum_[i][mod][toOwned(cell)] +=
+                                    dsmcSpeciesEvibModCum_[i][mod][slot()] +=
                                         col.dsmcSpeciesEvibMod[typeId][mod];
                                 }
                             }
@@ -7525,51 +7721,51 @@ void dsmcVolFields::calculateField()
                         }
                     }
 
-                    dsmcNCum_[toOwned(cell)] += dsmcNLocal;
+                    dsmcNCum_[slot()] += dsmcNLocal;
                     if (fieldsLive) { dsmcN_.cell(cell) += dsmcNLocal; }
                     if (allocateHeatFluxCumArrays())
                     {
-                        dsmcMCum_[toOwned(cell)] += dsmcMLocal;
+                        dsmcMCum_[slot()] += dsmcMLocal;
                     }
                     if (keepDeadCumArrays())
                     {
-                        dsmcLinearKECum_[toOwned(cell)] += dsmcLinearKELocal;
-                        dsmcMomentumCum_[toOwned(cell)] += dsmcMomentumLocal;
+                        dsmcLinearKECum_[slot()] += dsmcLinearKELocal;
+                        dsmcMomentumCum_[slot()] += dsmcMomentumLocal;
                     }
-                    dsmcErotCum_[toOwned(cell)] += dsmcErotLocal;
-                    dsmcZetaRotCum_[toOwned(cell)] += dsmcZetaRotLocal;
+                    dsmcErotCum_[slot()] += dsmcErotLocal;
+                    dsmcZetaRotCum_[slot()] += dsmcZetaRotLocal;
                     if (keepDeadCumArrays())
                     {
-                        dsmcNElecLvlCum_[toOwned(cell)] += dsmcNElecLvlLocal;
+                        dsmcNElecLvlCum_[slot()] += dsmcNElecLvlLocal;
                     }
-                    nCum_[toOwned(cell)] += nLocal;
-                    mCum_[toOwned(cell)] += mLocal;
-                    momentumCum_[toOwned(cell)] += momentumLocal;
-                    linearKECum_[toOwned(cell)] += linearKELocal;
+                    nCum_[slot()] += nLocal;
+                    mCum_[slot()] += mLocal;
+                    momentumCum_[slot()] += momentumLocal;
+                    linearKECum_[slot()] += linearKELocal;
 
                     if (needHeatFluxShearStress)
                     {
-                        dsmcMuuCum_[toOwned(cell)] += dsmcMuuLocal;
-                        dsmcMuvCum_[toOwned(cell)] += dsmcMuvLocal;
-                        dsmcMuwCum_[toOwned(cell)] += dsmcMuwLocal;
-                        dsmcMvvCum_[toOwned(cell)] += dsmcMvvLocal;
-                        dsmcMvwCum_[toOwned(cell)] += dsmcMvwLocal;
-                        dsmcMwwCum_[toOwned(cell)] += dsmcMwwLocal;
-                        dsmcMccCum_[toOwned(cell)] += dsmcMccLocal;
-                        dsmcMccuCum_[toOwned(cell)] += dsmcMccuLocal;
-                        dsmcMccvCum_[toOwned(cell)] += dsmcMccvLocal;
-                        dsmcMccwCum_[toOwned(cell)] += dsmcMccwLocal;
-                        dsmcEuCum_[toOwned(cell)] += dsmcEuLocal;
-                        dsmcEvCum_[toOwned(cell)] += dsmcEvLocal;
-                        dsmcEwCum_[toOwned(cell)] += dsmcEwLocal;
-                        dsmcECum_[toOwned(cell)] += dsmcECumLocal;
+                        dsmcMuuCum_[slot()] += dsmcMuuLocal;
+                        dsmcMuvCum_[slot()] += dsmcMuvLocal;
+                        dsmcMuwCum_[slot()] += dsmcMuwLocal;
+                        dsmcMvvCum_[slot()] += dsmcMvvLocal;
+                        dsmcMvwCum_[slot()] += dsmcMvwLocal;
+                        dsmcMwwCum_[slot()] += dsmcMwwLocal;
+                        dsmcMccCum_[slot()] += dsmcMccLocal;
+                        dsmcMccuCum_[slot()] += dsmcMccuLocal;
+                        dsmcMccvCum_[slot()] += dsmcMccvLocal;
+                        dsmcMccwCum_[slot()] += dsmcMccwLocal;
+                        dsmcEuCum_[slot()] += dsmcEuLocal;
+                        dsmcEvCum_[slot()] += dsmcEvLocal;
+                        dsmcEwCum_[slot()] += dsmcEwLocal;
+                        dsmcECum_[slot()] += dsmcECumLocal;
                     }
 
                     if (needClassification)
                     {
-                        dsmcNClassICum_[toOwned(cell)] += dsmcNClassILocal;
-                        dsmcNClassIICum_[toOwned(cell)] += dsmcNClassIILocal;
-                        dsmcNClassIIICum_[toOwned(cell)] += dsmcNClassIIILocal;
+                        dsmcNClassICum_[slot()] += dsmcNClassILocal;
+                        dsmcNClassIICum_[slot()] += dsmcNClassIILocal;
+                        dsmcNClassIIICum_[slot()] += dsmcNClassIIILocal;
                     }
                 };
 
@@ -7590,9 +7786,24 @@ void dsmcVolFields::calculateField()
                     needHeatFluxShearStress,
                     doProfile ? &directProfile : nullptr,
                     profileDetailEnabled_,
-                    &directSink
+                    &directSink,
+                    balanceDirectSampling_ && useOpenMPSampling,
+                    (profileParallelPhases_ || directCellWeight_ > 0) ? &balanced : nullptr,
+                    directCellWeight_
                 );
 
+                auto& stats = cloud_.phase4Next();
+                if (balanced && directCellWeight_ > 0) ++stats.f1Hits;
+                if (cacheOwned && cloud_.size()) ++stats.f2Hits;
+
+                if (profileParallelPhases_)
+                {
+                    directSeconds_ += wallSeconds(directStart, wallClockNow());
+                    ++directCalls_;
+                    balancedCalls_ += balanced;
+                    directParcels_ += cloud_.hasOccupancyOrderedParcels()
+                        ? cloud_.occupancyOrderedParcels().size() : cloud_.size();
+                }
                 dsmcMemProfile::stageMark("dsmcVolFields calculateField: after direct sampling (no shared sample cache)");
 
                 if (doProfile)
@@ -7961,7 +8172,7 @@ void dsmcVolFields::calculateField()
 
             //- Loop over all cells
             const auto cellReduceStart =
-                doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
+                phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
             const UList<label>* reduceCellsPtr =
                 cloud_.replicatedMeshActive()
               ? static_cast<const UList<label>*>(&cloud_.replicatedMesh().myCells())
@@ -8051,7 +8262,7 @@ void dsmcVolFields::calculateField()
             }
             #endif
 
-            if (doProfile)
+            if (phaseTiming)
             {
                 profileCellReduceWallTime_ +=
                     wallSeconds(cellReduceStart, wallClockNow());
@@ -8059,83 +8270,114 @@ void dsmcVolFields::calculateField()
 
             //- Obtain boundary measurements
             const auto boundaryAccumStart =
-                doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
+                phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
             const boundaryMeasurements& boundaryFlux =
                 cloud_.boundaryFluxMeasurements();
             // Wall hits are recorded on the rank where the move occurs;
             // migration to the cell owner happens only after the move.
             // Accumulate every local face here and apply ownership only when
             // processor output is selected below.
-            forAll(speciesIds_, i)
+            const auto accumulate = [&](label i, label j, label first, label end)
             {
                 const label spId = speciesIds_[i];
-
-                // Boundary accumulation is per-face disjoint (each face's
-                // slots are written only here) and the boundaryFlux
-                // accessors are const reads — OMP over the sampled patches
-                // (§8.6).
-                const label nSampledPatches = sampledBoundaryPatches_.size();
-                #ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic)
-                #endif
-                for (label patchi = 0; patchi < nSampledPatches; ++patchi)
+                for (label k = first; k < end; ++k)
                 {
-                    const label j = sampledBoundaryPatches_[patchi];
-                    const label nFaces = mesh_.boundaryMesh()[j].size();
-                    for (label facei = 0; facei < nFaces; ++facei)
+                    rhoNBF_[j][k] +=
+                        boundaryFlux.speciesRhoNBF(spId, j, k);
+                    rhoMBF_[j][k] +=
+                        boundaryFlux.speciesRhoMBF(spId, j, k);
+                    linearKEBF_[j][k] +=
+                        boundaryFlux.speciesLinearKEBF(spId, j, k);
+                    momentumBF_[j][k] +=
+                        boundaryFlux.speciesMomentumBF(spId, j, k);
+                    ErotBF_[j][k] +=
+                        boundaryFlux.speciesErotBF(spId, j, k);
+                    zetaRotBF_[j][k] +=
+                        boundaryFlux.speciesZetaRotBF(spId, j, k);
+                    rhoNIntBF_[j][k] +=
+                        boundaryFlux.speciesRhoNIntBF(spId, j, k);
+                    rhoNElecBF_[j][k] +=
+                        boundaryFlux.speciesRhoNElecBF(spId, j, k);
+                    qBF_[j][k] +=
+                        boundaryFlux.speciesqBF(spId, j, k);
+                    fDBF_[j][k] +=
+                        boundaryFlux.speciesfDBF(spId, j, k);
+
+                    speciesRhoNBF_[i][j][k] +=
+                        boundaryFlux.speciesRhoNBF(spId, j, k);
+                    speciesEvibBF_[i][j][k] +=
+                        boundaryFlux.speciesEvibBF(spId, j, k);
+                    speciesEelecBF_[i][j][k] +=
+                        boundaryFlux.speciesEelecBF(spId, j, k);
+                    speciesMccBF_[i][j][k] +=
+                        boundaryFlux.speciesMccBF(spId, j, k);
+                }
+            };
+            const auto accumulateMode =
+                [&](label i, label mod, label j, label first, label end)
+            {
+                const label spId = speciesIds_[i];
+                for (label k = first; k < end; ++k)
+                {
+                    speciesEvibModBF_[i][mod][j][k] +=
+                        boundaryFlux.speciesEvibModBF(spId, mod, j, k);
+                }
+            };
+
+            auto& next = cloud_.phase4Next();
+            #ifdef _OPENMP
+            if (next.faceBlocks && cloud_.openmpEnabled()
+                && cloud_.ompNumThreads() > 1 && sampledFaceBlocks_.size())
+            {
+                ++next.n3Hit;
+                const label nBlocks = sampledFaceBlocks_.size();
+                #pragma omp parallel num_threads(cloud_.ompNumThreads())
+                {
+                    #pragma omp for schedule(static)
+                    for (label b = 0; b < nBlocks; ++b)
                     {
-                        const label k = facei;
-                        rhoNBF_[j][k] +=
-                            boundaryFlux.speciesRhoNBF(spId, j, k);
-                        rhoMBF_[j][k] +=
-                            boundaryFlux.speciesRhoMBF(spId, j, k);
-                        linearKEBF_[j][k] +=
-                            boundaryFlux.speciesLinearKEBF(spId, j, k);
-                        momentumBF_[j][k] +=
-                            boundaryFlux.speciesMomentumBF(spId, j, k);
-                        ErotBF_[j][k] +=
-                            boundaryFlux.speciesErotBF(spId, j, k);
-                        zetaRotBF_[j][k] +=
-                            boundaryFlux.speciesZetaRotBF(spId, j, k);
-                        rhoNIntBF_[j][k] +=
-                            boundaryFlux.speciesRhoNIntBF(spId, j, k);
-                        rhoNElecBF_[j][k] +=
-                            boundaryFlux.speciesRhoNElecBF(spId, j, k);
-                        qBF_[j][k] +=
-                            boundaryFlux.speciesqBF(spId, j, k);
-                        fDBF_[j][k] +=
-                            boundaryFlux.speciesfDBF(spId, j, k);
-                        
-                        speciesRhoNBF_[i][j][k] +=
-                            boundaryFlux.speciesRhoNBF(spId, j, k);
-                        speciesEvibBF_[i][j][k] +=
-                            boundaryFlux.speciesEvibBF(spId, j, k);
-                        speciesEelecBF_[i][j][k] +=
-                            boundaryFlux.speciesEelecBF(spId, j, k);
-                        speciesMccBF_[i][j][k] +=
-                            boundaryFlux.speciesMccBF(spId, j, k);
+                        const FaceBlock block = sampledFaceBlocks_[b];
+                        forAll(speciesIds_, i)
+                        {
+                            accumulate(i, block.patch, block.begin, block.end);
+                            forAll(speciesEvibModBF_[i], mod)
+                            {
+                                accumulateMode(i, mod, block.patch, block.begin, block.end);
+                            }
+                        }
                     }
                 }
-
-                forAll(speciesEvibModBF_[i], mod)
+            }
+            else
+            #endif
+            {
+                if (next.faceBlocks) ++next.n3Fallback;
+                const label nPatches = sampledBoundaryPatches_.size();
+                forAll(speciesIds_, i)
                 {
                     #ifdef _OPENMP
                     #pragma omp parallel for schedule(dynamic)
                     #endif
-                    for (label patchi = 0; patchi < nSampledPatches; ++patchi)
+                    for (label p = 0; p < nPatches; ++p)
                     {
-                        const label j = sampledBoundaryPatches_[patchi];
-                        const label nFaces = mesh_.boundaryMesh()[j].size();
-                        for (label facei = 0; facei < nFaces; ++facei)
+                        const label j = sampledBoundaryPatches_[p];
+                        accumulate(i, j, 0, mesh_.boundaryMesh()[j].size());
+                    }
+                    forAll(speciesEvibModBF_[i], mod)
+                    {
+                        #ifdef _OPENMP
+                        #pragma omp parallel for schedule(dynamic)
+                        #endif
+                        for (label p = 0; p < nPatches; ++p)
                         {
-                            speciesEvibModBF_[i][mod][j][facei] +=
-                                boundaryFlux.speciesEvibModBF(spId, mod, j, facei);
+                            const label j = sampledBoundaryPatches_[p];
+                            accumulateMode(i, mod, j, 0, mesh_.boundaryMesh()[j].size());
                         }
                     }
                 }
             }
 
-            if (doProfile)
+            if (phaseTiming)
             {
                 profileBoundaryAccumWallTime_ +=
                     wallSeconds(boundaryAccumStart, wallClockNow());
@@ -8150,7 +8392,7 @@ void dsmcVolFields::calculateField()
     if (time_.time().outputTime())
     {
         const auto outputTimeStart =
-            doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
+            phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
         const scalar nAvTimeSteps = nTimeSteps_;
 
         if (nAvTimeSteps <= SMALL)
@@ -8164,6 +8406,11 @@ void dsmcVolFields::calculateField()
                     << fieldName_ << '.' << endl;
             }
 
+            if (profileParallelPhases_)
+            {
+                profileOutputTimeWallTime_ += wallSeconds(outputTimeStart, wallClockNow());
+                reportPhases();
+            }
             return;
         }
 
@@ -10245,12 +10492,14 @@ void dsmcVolFields::calculateField()
             }
         }
 
-        if (doProfile)
+        if (phaseTiming)
         {
             profileOutputTimeWallTime_ +=
                 wallSeconds(outputTimeStart, wallClockNow());
         }
     }
+
+    reportPhases();
 
     if
     (
@@ -10610,6 +10859,8 @@ void dsmcVolFields::resetField()
             boundaryCells_[j][k] = patch.faceCells()[k];
         }
     }
+
+    rebuildSampledBoundaryPatches();
 }
 
 

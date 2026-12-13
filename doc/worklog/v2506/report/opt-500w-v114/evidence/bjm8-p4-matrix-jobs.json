@@ -1,0 +1,553 @@
+{
+  "groups": {
+    "64x8-A": {
+      "job": "6502617",
+      "allocation": "6502617|v114p4-matrix-m83-20261212-64x8-A|amd_9755-m83|FAILED|1:0|1318|2|512|m3cq[0205,0403]|6-18:52:45||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2636,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "64x8-ALL": {
+            "identity": "wrong OpenMP team size"
+          },
+          "64x8-HIT": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "64x8-ALL": "remote verify.exit 1",
+        "64x8-HIT": "remote verify.exit 1"
+      },
+      "summary_sha256": "cf9b55af7377451185ff7083ed4f408ba56fbc5623413ef431ccb74806a7eaf0",
+      "arm_specs_sha256": "77acad94e347b0838c074ba72d75875d36b55b4ae391eecc8d8ad426cb4bca21",
+      "manifest_sha256": "1284634461acb905258cc1d3210277b65240541fd2d65e5331c2310cc9f5535c",
+      "prepared_sha256": "a219c816141bdb8574caab4c7266010dc9fc5eb7c44fea7a499d92034d2f41c0",
+      "audit_origin": {
+        "job": "6502617",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "64x8-ALL",
+          "64x8-HIT"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1318,
+        "original_summary_sha256": "cf9b55af7377451185ff7083ed4f408ba56fbc5623413ef431ccb74806a7eaf0"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "04016c45f951847fcf7fda9021e61fe1142ef3ad0573fb731e988062be2a373c",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "I",
+        "F",
+        "ALL"
+      ],
+      "arm_order": [
+        "GW",
+        "I",
+        "F",
+        "ALL",
+        "HIT"
+      ]
+    },
+    "64x8-B": {
+      "job": "6502618",
+      "allocation": "6502618|v114p4-matrix-m83-20261212-64x8-B|amd_9755-m83|FAILED|1:0|1341|2|512|m3cq[0404-0405]|6-21:46:43||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2682,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "64x8-U": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "64x8-U": "remote verify.exit 1"
+      },
+      "summary_sha256": "db5b86d2f744d3c7c7f718f64acf2ed77c6294a22f2f76e12ad8b70f3f754cc7",
+      "arm_specs_sha256": "25a7e12d8e64a52046c669942bab508d90c9a0524784271cf768d834a9f1c140",
+      "manifest_sha256": "f9a04bca0c1a7f24093aafe04b26b65b41ba0a90d1aea59328817208ccb09d7c",
+      "prepared_sha256": "7070ee460d25add267974538f7d150647e2c5471a581e77ee12f15493f57a63a",
+      "audit_origin": {
+        "job": "6502618",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "64x8-U"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1341,
+        "original_summary_sha256": "db5b86d2f744d3c7c7f718f64acf2ed77c6294a22f2f76e12ad8b70f3f754cc7"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "713995bc606ff34fb30565e8397b9207da4267950a0ab92499e5112b7c67c2c8",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "A",
+        "L",
+        "U",
+        "C"
+      ],
+      "arm_order": [
+        "GW",
+        "A",
+        "L",
+        "U",
+        "C"
+      ]
+    },
+    "32x16-A": {
+      "job": "6502619",
+      "allocation": "6502619|v114p4-matrix-m83-20261212-32x16-A|amd_9755-m83|FAILED|1:0|1382|2|512|m3cq[1203-1204]|7-02:10:37||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2764,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "32x16-HIT": {
+            "identity": "wrong OpenMP team size",
+            "memory": [
+              "m3cq1204 exceeds 105% of GW"
+            ]
+          },
+          "32x16-ALL": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "32x16-HIT": "remote verify.exit 1",
+        "32x16-ALL": "remote verify.exit 1"
+      },
+      "summary_sha256": "2ca8c1101700d6dc65d9b2cb1830adfaff17782d3763eab2803e760cb9f5cd71",
+      "arm_specs_sha256": "36898ccea40d257d3367dc488fde905a5aee9ec03f4aea7be44520562fa461e0",
+      "manifest_sha256": "d0fa5b32d57787555f4b9bff604c493ae762c778b8aa681fd4924425cade002f",
+      "prepared_sha256": "fbfcd7cfc9a935ae5a5930010cbce74777ab344c1abc3f60fff68d6874e024ba",
+      "audit_origin": {
+        "job": "6502619",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "32x16-ALL",
+          "32x16-HIT"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {
+          "matrix": {
+            "32x16-HIT": {
+              "memory": [
+                "m3cq1204 exceeds 105% of GW"
+              ]
+            }
+          }
+        },
+        "elapsed_seconds": 1382,
+        "original_summary_sha256": "2ca8c1101700d6dc65d9b2cb1830adfaff17782d3763eab2803e760cb9f5cd71"
+      },
+      "audit_status": "FAIL",
+      "audit_failures": {
+        "32x16-HIT": {
+          "memory": [
+            "m3cq1204 exceeds 105% of GW"
+          ]
+        }
+      },
+      "accounting_sha256": "49e5e377be102ecc9bee674b873e56c7aa44267878ec65ec9283a20bc1d22c72",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "ALL",
+        "F",
+        "I"
+      ],
+      "arm_order": [
+        "GW",
+        "HIT",
+        "ALL",
+        "F",
+        "I"
+      ]
+    },
+    "32x16-B": {
+      "job": "6502620",
+      "allocation": "6502620|v114p4-matrix-m83-20261212-32x16-B|amd_9755-m83|FAILED|1:0|1396|2|512|m3cq[1205,1303]|7-05:37:59||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2792,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "32x16-C": {
+            "memory": [
+              "m3cq1303 exceeds 105% of GW"
+            ]
+          },
+          "32x16-U": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "32x16-U": "remote verify.exit 1"
+      },
+      "summary_sha256": "899157c7ca75cdfa7155539c4ec7f3497ac233d4f513fce3ba26544315717bea",
+      "arm_specs_sha256": "31a87f90e20131fcddb0403dfed5b979c527f87988e6d258c6e3b52285b9af83",
+      "manifest_sha256": "155655ee2ebd332452b06e9eb0200fcd2b790a585e3ea395b443e9b6e4c0311c",
+      "prepared_sha256": "20f822b122e28d9b857351723e84613b398f72637bcf6ce2783d5315e969d4e3",
+      "audit_origin": {
+        "job": "6502620",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "32x16-U"
+        ],
+        "remaining_arm_verifier_failures": {
+          "32x16-C": {
+            "verify_exit": "0",
+            "frozen_errors": {
+              "memory": [
+                "m3cq1303 exceeds 105% of GW"
+              ]
+            }
+          }
+        },
+        "remaining_original_job_failures": {
+          "slurm": "FAILED",
+          "matrix": {
+            "32x16-C": {
+              "memory": [
+                "m3cq1303 exceeds 105% of GW"
+              ]
+            }
+          }
+        },
+        "elapsed_seconds": 1396,
+        "original_summary_sha256": "899157c7ca75cdfa7155539c4ec7f3497ac233d4f513fce3ba26544315717bea"
+      },
+      "audit_status": "FAIL",
+      "audit_failures": {
+        "32x16-C": {
+          "memory": [
+            "m3cq1303 exceeds 105% of GW"
+          ]
+        }
+      },
+      "accounting_sha256": "b05ab488f5b94b5063ee12dd8781ec0e4c40461cd6929ba72fb63a8c7bedb9bb",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "U",
+        "L",
+        "A"
+      ],
+      "arm_order": [
+        "GW",
+        "C",
+        "U",
+        "L",
+        "A"
+      ]
+    },
+    "16x32-A": {
+      "job": "6502621",
+      "allocation": "6502621|v114p4-matrix-m83-20261212-16x32-A|amd_9755-m83|FAILED|1:0|1474|2|512|m3cq[1304-1305]|7-13:23:09||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2948,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "16x32-ALL": {
+            "identity": "wrong OpenMP team size"
+          },
+          "16x32-HIT": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "16x32-ALL": "remote verify.exit 1",
+        "16x32-HIT": "remote verify.exit 1"
+      },
+      "summary_sha256": "850592743e48bb7835496ef4c14235e40c64f11530253a69f4d26d1919b92102",
+      "arm_specs_sha256": "f1bcbc5ed603eef58b61fb6528260939a7168253f1d315a76f2fc00adebecab8",
+      "manifest_sha256": "bc94dbfd7d03da6b12dffa5ff8da8a2845c8cc46998722c9ab75e503d9de3329",
+      "prepared_sha256": "57b7445b6a32bb1b78cee29d047da49dde9d053e5acb5707a116ef429c487d36",
+      "audit_origin": {
+        "job": "6502621",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "16x32-ALL",
+          "16x32-HIT"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1474,
+        "original_summary_sha256": "850592743e48bb7835496ef4c14235e40c64f11530253a69f4d26d1919b92102"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "7f023af1da8d3e89e8ee1bc4dbad65235b4b6245c27ca60618f46f3482d04c23",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "I",
+        "F",
+        "ALL"
+      ],
+      "arm_order": [
+        "GW",
+        "I",
+        "F",
+        "ALL",
+        "HIT"
+      ]
+    },
+    "16x32-B": {
+      "job": "6502622",
+      "allocation": "6502622|v114p4-matrix-m83-20261212-16x32-B|amd_9755-m83|FAILED|1:0|1513|2|512|m3cq[1403-1404]|7-19:59:03||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 3026,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "16x32-U": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "16x32-U": "remote verify.exit 1"
+      },
+      "summary_sha256": "2f349dbe04a471a991a47dbb38bed2fb7d48e910996981ae49936cc148272bbd",
+      "arm_specs_sha256": "1f6236709ae4e9a1e8bdef40adc4419e7b30ae8b53749c2a2bf5c487038d42dd",
+      "manifest_sha256": "cd81ba712a86a25319082a4646dc1ad5b93b92aac74c074e90be4594b05e3615",
+      "prepared_sha256": "32e1b022f85e384b2fb61ec2fefb356c1a47342ed8002d0d1fb3ecd369278af8",
+      "audit_origin": {
+        "job": "6502622",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "16x32-U"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1513,
+        "original_summary_sha256": "2f349dbe04a471a991a47dbb38bed2fb7d48e910996981ae49936cc148272bbd"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "38d2b1e635b8b5000a4f096d45698caf4e501d5e29dfebc68b184faadf29ef37",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "A",
+        "L",
+        "U",
+        "C"
+      ],
+      "arm_order": [
+        "GW",
+        "A",
+        "L",
+        "U",
+        "C"
+      ]
+    },
+    "8x64-A": {
+      "job": "6502623",
+      "allocation": "6502623|v114p4-matrix-m83-20261212-8x64-A|amd_9755-m83|FAILED|1:0|1736|2|512|m3cq[2003-2004]|8-18:58:13||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 3472,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "8x64-HIT": {
+            "identity": "wrong OpenMP team size"
+          },
+          "8x64-ALL": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "8x64-HIT": "remote verify.exit 1",
+        "8x64-ALL": "remote verify.exit 1"
+      },
+      "summary_sha256": "3f549301fb94a8a2d762e114995dc4ed71ff3519ebdf02ed9b71123ddab753d3",
+      "arm_specs_sha256": "f752ac54299363eb5e2bdd802292e8ab4781556b1162529bfe20a82566a4effa",
+      "manifest_sha256": "e1532640e28936ef371396aa3a77158f53be60b8479aa30fc427965192f396e2",
+      "prepared_sha256": "23397290e5d72087e3faa261b482c9f05f30ebca734cecbad73c6217119f3bd0",
+      "audit_origin": {
+        "job": "6502623",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "8x64-ALL",
+          "8x64-HIT"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1736,
+        "original_summary_sha256": "3f549301fb94a8a2d762e114995dc4ed71ff3519ebdf02ed9b71123ddab753d3"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "f0a680d0eb5b504c4130f65b5d82b856926a2f29a71a3fa3be70a4e269e3bd09",
+      "successful_numbered_steps": 12,
+      "eligible_pairs": [
+        "ALL",
+        "F",
+        "I"
+      ],
+      "arm_order": [
+        "GW",
+        "HIT",
+        "ALL",
+        "F",
+        "I"
+      ]
+    },
+    "8x64-B": {
+      "job": "6502624",
+      "allocation": "6502624|v114p4-matrix-m83-20261212-8x64-B|amd_9755-m83|FAILED|1:0|2144|2|512|m3cq[2005,2203]|10-22:44:42||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 4288,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "8x64-U": {
+            "identity": "wrong OpenMP team size"
+          },
+          "8x64-L": {
+            "memory": [
+              "m3cq2203 exceeds 105% of GW"
+            ]
+          }
+        },
+        "8x64-U": "remote verify.exit 1"
+      },
+      "summary_sha256": "ba8cc54788551f4d82fb822f5a0c198158dbc7eed47e7ba260e3672a7d527056",
+      "arm_specs_sha256": "541033d00dd3025c8c0dbad34c3985ecc46c3308df5fd173fb95ae5baab0dd7e",
+      "manifest_sha256": "0f87f71fb2f102d3408b1a47a163212658804bbe39895f16bb8170dc8565d50a",
+      "prepared_sha256": "3fd0be209dc50e292549786ab09dfe2afc8ca83472fa9f1400592c41384fe76c",
+      "audit_origin": {
+        "job": "6502624",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "8x64-U"
+        ],
+        "remaining_arm_verifier_failures": {
+          "8x64-L": {
+            "verify_exit": "0",
+            "frozen_errors": {
+              "memory": [
+                "m3cq2203 exceeds 105% of GW"
+              ]
+            }
+          }
+        },
+        "remaining_original_job_failures": {
+          "slurm": "FAILED",
+          "matrix": {
+            "8x64-L": {
+              "memory": [
+                "m3cq2203 exceeds 105% of GW"
+              ]
+            }
+          }
+        },
+        "elapsed_seconds": 2144,
+        "original_summary_sha256": "ba8cc54788551f4d82fb822f5a0c198158dbc7eed47e7ba260e3672a7d527056"
+      },
+      "audit_status": "FAIL",
+      "audit_failures": {
+        "8x64-L": {
+          "memory": [
+            "m3cq2203 exceeds 105% of GW"
+          ]
+        }
+      },
+      "accounting_sha256": "bc8332c9002c0de5857a69b41f91f6a454098f353c6e4e2823086915f997727c",
+      "successful_numbered_steps": 14,
+      "eligible_pairs": [
+        "C",
+        "U",
+        "I",
+        "A"
+      ],
+      "arm_order": [
+        "GW",
+        "C",
+        "U",
+        "I",
+        "L",
+        "A"
+      ]
+    },
+    "8x64-S": {
+      "job": "6502625",
+      "allocation": "6502625|v114p4-matrix-m83-20261212-8x64-S|amd_9755-m83|FAILED|1:0|1049|2|512|m3cq[2204-2205]|5-07:02:31||billing=512,cpu=512,mem=1350G,node=2|billing=512,cpu=512,mem=1350G,node=2",
+      "terminal": "FAILED",
+      "rc": 1,
+      "elapsed_node_seconds": 2098,
+      "failures": {
+        "slurm": "FAILED",
+        "matrix": {
+          "8x64-ALL": {
+            "identity": "wrong OpenMP team size"
+          }
+        },
+        "8x64-ALL": "remote verify.exit 1"
+      },
+      "summary_sha256": "71a74a7a52a4a2fcde3e482971c9a8c515d98102281ccffa976bba382f404e0f",
+      "arm_specs_sha256": "b5b75d5ba7acd1c8f86c4ae6fe8acaaa867e71b0de1a905c93b7314d9b131bc8",
+      "manifest_sha256": "6b3cf4f1df2572ef1660794f1e409e8e7df22d77ce0322bef341ff0b1f257f13",
+      "prepared_sha256": "d28f635597c9310bccaebf55ea99f90ed06643c104ce0e044f486b89700e27c9",
+      "audit_origin": {
+        "job": "6502625",
+        "frozen_slurm_state": "FAILED",
+        "slurm_exit": "1:0",
+        "explained_affinity_only_arms": [
+          "8x64-ALL"
+        ],
+        "remaining_arm_verifier_failures": {},
+        "remaining_original_job_failures": {},
+        "elapsed_seconds": 1049,
+        "original_summary_sha256": "71a74a7a52a4a2fcde3e482971c9a8c515d98102281ccffa976bba382f404e0f"
+      },
+      "audit_status": "PASS",
+      "audit_failures": {},
+      "accounting_sha256": "8a4044aac756a818812fc5b88a04a6b06df38fa722dd9afa0855c58b2dde1ad5",
+      "successful_numbered_steps": 8,
+      "eligible_pairs": [
+        "ALL",
+        "I"
+      ],
+      "arm_order": [
+        "GW",
+        "ALL",
+        "I"
+      ]
+    }
+  },
+  "allocated_node_seconds": 26706,
+  "allocated_core_seconds": 6836736,
+  "candidate_sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7",
+  "source_patch_sha256": "4a5622606f1ea5c80dda9bdeaa3d3f01e9b9c24f09e58d3fb51e124ebce129ec",
+  "sha256": {
+    "batch.json": "8708c0bc15606ab4d1e63f64644f199ceab9eb49b89010b95097f994d99f1874",
+    "matrix_ctl.py": "6421592f575a1b82532309f3bea1617bd300f4862d622304a8f473454616bb37",
+    "matrix_check.py": "ecd02c98ddee75b45c9f172218189610329ff3052d82c03515dd25e6ebf44aa6",
+    "audit_matrix.py": "46587dd3c60d23e9a5a45cfdac35268b99e86563cd6e9df3ea00ddeae5c1fef7",
+    "test_audit_matrix.py": "b20e4de8d46fadb5729ff03072fad701677c0bfbdd3cace6eefc4d9bb79ac0e8",
+    "audit-selftest-02.log": "0eceeb8ce535268e7cb76486f6329e6ee61fd3c709336a4a6493a2a956855345",
+    "report_tables.py": "e06e171d29543e7c5dd31b9e02e32a0a09cd3a4a5f90c6e83005d57f0ea869d6",
+    "audit-final.json": "0e06805117e58f09769dcc603eb2a6952960bc33968b3665b12851d2c064e7f2",
+    "bjm8-p4-matrix-inputs.json": "4a9ee543400ced87c0123aa8e3b778c7259b5b3b7653417f56b51ba4fc3fa3c4",
+    "bjm8-p4-matrix-summary.csv": "d2cc275f5c2e2355b8cbae2c985d65d0394093b1c422f84e6e5aa2dc2fa90c29",
+    "bjm8-p4-matrix-frames.csv": "cc90b7daa156207bd1614455c0e39ba4650583d7526b778c3834207f1a3a639a",
+    "bjm8-p4-matrix-dlb.csv": "060f2ac2bd3109f7f54cd2257e0e39947164541e7e7c8c7a1d8daf1e88987123",
+    "bjm8-p4-matrix-feedback.csv": "710576a05bfac58c5c60b177bd122b6de82acbde84f3caa1e956d902e4759bc6",
+    "bjm8-p4-matrix-hit-ranks.csv": "19abdfa660a7d72e8868be2d13e6bc1cf870b77bdbd6ece7de41a3082ae0d218",
+    "bjm8-p4-matrix-work.csv": "37eb7afb780238433028b622b656c4bbd07adfc2950e0105a3bf07ee5daeb1e4"
+  }
+}

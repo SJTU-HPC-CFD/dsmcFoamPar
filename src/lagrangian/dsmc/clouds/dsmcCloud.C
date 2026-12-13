@@ -571,15 +571,61 @@ namespace
         long long hits = 0, fallback = 0, slackMaxB = 0;
     };
 
+    // Disjoint intervals on a single rank, measured only inside evolve().
+    // A mark closes the preceding interval. No cross-rank maxima, CPU
+    // queries or new collectives. Each report line is one stdio call.
+    struct ParallelPhases
+    {
+        bool enabled, active = false;
+        long long steps = 0;
+        steadyWallClock::time_point start, last;
+        double full = 0, beforeMove = 0, move = 0, migration = 0, build = 0;
+        double collision = 0, dlb = 0, post = 0, other = 0;
+        double reactions = 0, calculate = 0, write = 0, controllers = 0;
+        double boundaries = 0, measurements = 0, trackingClean = 0;
+        double boundaryClean = 0, cellClean = 0;
+
+        explicit ParallelPhases(const Foam::dictionary& dict)
+        :
+            enabled(dict.lookupOrDefault<bool>("profileParallelPhases", false))
+        {}
+
+        void mark(double& total)
+        {
+            if (!active) return;
+            const auto now = steadyWallClock::now();
+            total += std::chrono::duration<double>(now-last).count();
+            last = now;
+        }
+
+        void report(int rank) const
+        {
+            if (!enabled) return;
+            std::fprintf(stdout, "Phase4 phases: rank=%d steps=%lld full=%.17g"
+                " beforeMove=%.17g move=%.17g migration=%.17g build=%.17g"
+                " collision=%.17g post=%.17g dlb=%.17g other=%.17g\n",
+                rank, steps, full, beforeMove, move, migration, build,
+                collision, post, dlb, other);
+            std::fprintf(stdout, "Phase4 post: rank=%d reactions=%.17g"
+                " calculate=%.17g write=%.17g controllers=%.17g boundaries=%.17g"
+                " measurements=%.17g trackingClean=%.17g boundaryClean=%.17g"
+                " cellClean=%.17g\n", rank, reactions, calculate, write,
+                controllers, boundaries, measurements, trackingClean,
+                boundaryClean, cellClean);
+        }
+    };
+
     struct CloudPhase2
     {
         explicit CloudPhase2(const Foam::dictionary& dict)
         :
+            phases(dict),
             noShrink(dict.lookupOrDefault<bool>("replicatedMeshMigTakeNoShrink", false)),
             skipDerived(dict.lookupOrDefault<bool>("reactionOccupancySkipStableDerived", false)),
             reuseCursor(dict.lookupOrDefault<bool>("dsmcOccupancyReuseCountCursor", false)),
             tiledShift(dict.lookupOrDefault<bool>("reactionOccupancyTiledShift", false))
         {}
+        ParallelPhases phases;
         bool noShrink, skipDerived, reuseCursor, tiledShift;
         bool reactionSnapshot = false, batchedTake = false;
         TakeStats flat, batched;
@@ -1333,6 +1379,17 @@ void Foam::dsmcCloud::releaseMoveOrderedParcelsKeepOccupancy()
 }
 
 
+Foam::dsmcCloud::Phase4Next::Phase4Next(const dictionary& dict)
+:
+    lazyCounts(dict.lookupOrDefault<bool>("replicatedMeshLazyParticleCounts", false)),
+    fluxCache(dict.lookupOrDefault<bool>("openmpInflowFluxCache", false)),
+    faceBlocks(dict.lookupOrDefault<bool>("openmpBoundaryAccumFaceBlocks", false)),
+    parallelScan(dict.lookupOrDefault<bool>("openmpOccupancyParallelScan", false)),
+    batchId(dict.lookupOrDefault<bool>("replicatedMeshMigBatchUnpackId", false)),
+    diag(dict.lookupOrDefault<bool>("profilePhase4NextDiag", false))
+{}
+
+
 void Foam::dsmcCloud::buildCellOccupancy()
 {
     const steadyWallClock::time_point wallStart = steadyWallClock::now();
@@ -1656,63 +1713,132 @@ void Foam::dsmcCloud::buildCellOccupancy()
             }
         }
 
-        label activeCellCount = 0;
-        label collisionCellCount = 0;
-
-        for (label cellI = 0; cellI < nCells; ++cellI)
+        const auto scanStart = phase4Next_.diag
+            ? steadyWallClock::now() : steadyWallClock::time_point();
+        if (phase4Next_.parallelScan)
         {
-            const label count = totalCounts[cellI];
-
-            if (count > 0)
+            ++phase4Next_.n4Hit;
+            const label width = 4096;
+            const label blocks = nCells/width + (nCells%width != 0);
+            const bool replicated = replicatedMeshActive();
+            struct Sizes { label active, collision, owned; };
+            std::vector<Sizes> offsets(blocks);
+            // Block IDs, not thread IDs, determine the output order. The
+            // owner map is constant until all three lists are published.
+            #pragma omp parallel num_threads(ompNumThreads_)
             {
-                ++activeCellCount;
-
-                if (count > 1)
+                #pragma omp for schedule(static)
+                for (label b = 0; b < blocks; ++b)
                 {
-                    ++collisionCellCount;
+                    const label start = b*width;
+                    const label end = start + min(width, nCells - start);
+                    Sizes s = {};
+                    for (label c = start; c < end; ++c)
+                    {
+                        if (totalCounts[c] > 0) ++s.active;
+                        if (totalCounts[c] > 1)
+                        {
+                            ++s.collision;
+                            if (!replicated || replicatedMesh_->isMyCell(c)) ++s.owned;
+                        }
+                    }
+                    offsets[b] = s;
+                }
+                #pragma omp single
+                {
+                    Sizes total = {};
+                    for (label b = 0; b < blocks; ++b)
+                    {
+                        const Sizes s = offsets[b];
+                        offsets[b] = total;
+                        total.active += s.active;
+                        total.collision += s.collision;
+                        total.owned += s.owned;
+                    }
+                    occupancyActiveCells_.setSize(total.active);
+                    occupancyCollisionCells_.setSize(total.collision);
+                    occupancyOwnedCollisionCells_.setSize(total.owned);
+                }
+                #pragma omp for schedule(static)
+                for (label b = 0; b < blocks; ++b)
+                {
+                    const label start = b*width;
+                    const label end = start + min(width, nCells - start);
+                    Sizes pos = offsets[b];
+                    for (label c = start; c < end; ++c)
+                    {
+                        if (totalCounts[c] > 0) occupancyActiveCells_[pos.active++] = c;
+                        if (totalCounts[c] > 1)
+                        {
+                            occupancyCollisionCells_[pos.collision++] = c;
+                            if (!replicated || replicatedMesh_->isMyCell(c))
+                                occupancyOwnedCollisionCells_[pos.owned++] = c;
+                        }
+                    }
                 }
             }
-        }
-
-        occupancyActiveCells_.setSize(activeCellCount);
-        occupancyCollisionCells_.setSize(collisionCellCount);
-
-        activeCellCount = 0;
-        collisionCellCount = 0;
-
-        for (label cellI = 0; cellI < nCells; ++cellI)
-        {
-            const label count = totalCounts[cellI];
-
-            if (count > 0)
-            {
-                occupancyActiveCells_[activeCellCount++] = cellI;
-
-                if (count > 1)
-                {
-                    occupancyCollisionCells_[collisionCellCount++] = cellI;
-                }
-            }
-        }
-
-        // Build owned collision cells for replicated mesh
-        if (replicatedMeshActive())
-        {
-            DynamicList<label> ownedCC(occupancyCollisionCells_.size());
-            forAll(occupancyCollisionCells_, i)
-            {
-                const label cellI = occupancyCollisionCells_[i];
-                if (replicatedMesh_->isMyCell(cellI))
-                {
-                    ownedCC.append(cellI);
-                }
-            }
-            occupancyOwnedCollisionCells_.transfer(ownedCC);
         }
         else
         {
-            occupancyOwnedCollisionCells_ = occupancyCollisionCells_;
+            label activeCellCount = 0;
+            label collisionCellCount = 0;
+
+            for (label cellI = 0; cellI < nCells; ++cellI)
+            {
+                const label count = totalCounts[cellI];
+
+                if (count > 0)
+                {
+                    ++activeCellCount;
+
+                    if (count > 1)
+                    {
+                        ++collisionCellCount;
+                    }
+                }
+            }
+
+            occupancyActiveCells_.setSize(activeCellCount);
+            occupancyCollisionCells_.setSize(collisionCellCount);
+
+            activeCellCount = 0;
+            collisionCellCount = 0;
+
+            for (label cellI = 0; cellI < nCells; ++cellI)
+            {
+                const label count = totalCounts[cellI];
+
+                if (count > 0)
+                {
+                    occupancyActiveCells_[activeCellCount++] = cellI;
+
+                    if (count > 1)
+                    {
+                        occupancyCollisionCells_[collisionCellCount++] = cellI;
+                    }
+                }
+            }
+
+            // Build owned collision cells for replicated mesh
+            if (replicatedMeshActive())
+            {
+                DynamicList<label> ownedCC(occupancyCollisionCells_.size());
+                forAll(occupancyCollisionCells_, i)
+                {
+                    const label cellI = occupancyCollisionCells_[i];
+                    if (replicatedMesh_->isMyCell(cellI))
+                    {
+                        ownedCC.append(cellI);
+                    }
+                }
+                occupancyOwnedCollisionCells_.transfer(ownedCC);
+            }
+            else
+            {
+                occupancyOwnedCollisionCells_ = occupancyCollisionCells_;
+            }
         }
+        if (phase4Next_.diag) phase4Next_.scan += elapsedWallSeconds(scanStart);
 
         buildOccReduceWall += elapsedWallSeconds(tBuildOccReduce0);
 
@@ -1896,6 +2022,7 @@ void Foam::dsmcCloud::buildCellOccupancy()
         return;
     }
 
+    if (phase4Next_.parallelScan) ++phase4Next_.n4Fallback;
     // mem24 S2b: serial path -- the legacy table is built here, so size it now
     if (cellOccupancy_.size() != nCells)
     {
@@ -3977,7 +4104,7 @@ void Foam::dsmcCloud::addNewParcel
     porousMeas().additionInteraction(*pPtr, newParcel);
 
     #ifdef _OPENMP
-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
+    if (openmpEnabled_ && omp_in_parallel())
     {
         #pragma omp critical(dsmcAddParticle)
         {
@@ -4047,7 +4174,7 @@ void Foam::dsmcCloud::addNewStuckParcel
     porousMeas().additionInteraction(p, newParcel);
 
     #ifdef _OPENMP
-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
+    if (openmpEnabled_ && omp_in_parallel())
     {
         #pragma omp critical(dsmcAddParticle)
         {
@@ -4179,6 +4306,7 @@ Foam::dsmcCloud::dsmcCloud
         )
     ),
     controlDict_(t.controlDict()),
+    phase4Next_(controlDict_),
     typeIdList_(particleProperties_.lookup("typeIdList")),
     dsmcCoordinateSystem_(dsmcCoordinateSystem::New(t, mesh, *this)),
     uniformDeltaT_(dsmcCoordinateSystem_->dtModel().uniformDeltaT()),
@@ -4698,6 +4826,7 @@ Foam::dsmcCloud::dsmcCloud
         )
     ),
     controlDict_(t.controlDict()),
+    phase4Next_(controlDict_),
     typeIdList_(particleProperties_.lookup("typeIdList")),
     dsmcCoordinateSystem_(dsmcCoordinateSystem::New(t, mesh, *this)),
     uniformDeltaT_(dsmcCoordinateSystem_->dtModel().uniformDeltaT()),
@@ -4901,6 +5030,7 @@ Foam::dsmcCloud::~dsmcCloud()
         p.batched.fallback, p.batched.slackMaxB, replicatedMeshActive() ? replicatedMesh_->myRank() : 0);
     movePhase3_->report(replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo(),
         replicatedMeshActive() ? replicatedMesh_->nProcs() > 1 : Pstream::parRun());
+    p.phases.report(replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo());
     cloudPhase2.erase(this);
 }
 
@@ -4922,12 +5052,28 @@ void Foam::dsmcCloud::evolve()
     const steadyWallClock::time_point wallStart = steadyWallClock::now();
     const scalar cpu0 = profileSummary_ ? mesh_.time().elapsedCpuTime() : 0.0;
 
+    ParallelPhases& phases = cloudPhase2.at(this).phases;
+    if (phases.enabled || phase4Next_.diag)
+    {
+        phases.active = true;
+        phases.start = phases.last = wallStart;
+    }
     profileTimingActive_ = profileSummary_;
 
     evolve_moveAndCollide();
+    phases.mark(phases.other);
+    const auto postStart = phases.last;
     evolve_fields();
 
     profileTimingActive_ = false;
+    if (phases.active)
+    {
+        phases.mark(phases.cellClean);
+        phases.full += std::chrono::duration<double>(phases.last-phases.start).count();
+        phases.post += std::chrono::duration<double>(phases.last-postStart).count();
+        ++phases.steps;
+        phases.active = false;
+    }
 
     if (profileSummary_)
     {
@@ -4999,8 +5145,11 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         beginMoveAppendCapture();
     }
 
+    ParallelPhases& phases = cloudPhase2.at(this).phases;
+    phases.mark(phases.other);
     controllers_.controlBeforeMove();
     boundaries_.controlBeforeMove();
+    phases.mark(phases.beforeMove);
 
     if (replicatedMeshActive() && replicatedMesh_->migrationCalls() == 0)
     {
@@ -5088,6 +5237,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
     memStage("step: after prepareOpenMPMoveMeshData / before move");
 
     //scalar timer = mesh_.time().elapsedCpuTime();
+    phases.mark(phases.other);
     const bool breakdown = movePhase3_->profile;
     const auto moveWallStart = (profileSummary_ || breakdown)
         ? steadyWallClock::now() : steadyWallClock::time_point();
@@ -5130,9 +5280,12 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         profileMoveWall_ += moveWall;
         profileMoveCpu_ += mesh_.time().elapsedCpuTime() - moveCpuStart;
     }
+    phases.mark(phases.move);
     memStage("step: after move");
     //Info<< "move" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
 
+    phases.mark(phases.other);
+    bool deferCounts = false, regularMigration = false;
     if (replicatedMeshActive())
     {
         if
@@ -5150,6 +5303,8 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
             (
                 dsmcReplicatedMesh::migrationProfileRegular
             );
+            regularMigration = true;
+            if (phases.active) replicatedMesh_->markRegularMigration(true);
             if (replicatedMeshDelayedReceive)
             {
                 replicatedMesh_->migrateBegin();
@@ -5159,7 +5314,12 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
             {
                 replicatedMesh_->migrateParticlesByCellOwner();
             }
-            replicatedMesh_->updateParticleCounts();
+            deferCounts = replicatedMesh_->deferRegularCounts();
+            if (!deferCounts)
+            {
+                replicatedMesh_->updateParticleCounts();
+                if (phases.active) replicatedMesh_->markRegularMigration(false);
+            }
             replicatedMesh_->setMigrationProfileContext(oldMigrationContext);
             if (!hasMoveOrderedParcels())
             {
@@ -5170,11 +5330,25 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         replicatedMesh_->advanceStepCounter();
     }
 
+    phases.mark(regularMigration ? phases.migration : phases.other);
     memStage("step: after migration");
 
     //- Update cell occupancy
     //timer = mesh_.time().elapsedCpuTime();
+    phases.mark(phases.other);
     buildCellOccupancy();
+    phases.mark(phases.build);
+    // Occupancy uses only local parcels and ownership. Neither count buffer
+    // is touched until the wait, before electrons, weighting or any DLB.
+    if (deferCounts)
+    {
+        const label savedContext = replicatedMesh_->migrationProfileContext();
+        replicatedMesh_->setMigrationProfileContext(dsmcReplicatedMesh::migrationProfileRegular);
+        replicatedMesh_->updateParticleCounts();
+        replicatedMesh_->setMigrationProfileContext(savedContext);
+        if (phases.active) replicatedMesh_->markRegularMigration(false);
+        phases.mark(phases.migration);
+    }
     memStage("step: after buildCellOccupancy");
     //Info<< "buildCellOccupancy" << tab << mesh_.time().elapsedCpuTime() - timer << " s " << endl;
 
@@ -5200,6 +5374,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
 
     //- Calculate new velocities via stochastic collisions
     //timer = mesh_.time().elapsedCpuTime();
+    phases.mark(phases.other);
     const steadyWallClock::time_point collisionWallStart =
         steadyWallClock::now();
     const scalar collisionCpuStart =
@@ -5224,6 +5399,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
         profileCollisionCpu_ +=
             mesh_.time().elapsedCpuTime() - collisionCpuStart;
     }
+    phases.mark(phases.collision);
     memStage("step: after collisions");
     //Info<< "collisions" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
 
@@ -5274,6 +5450,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
             buildCellOccupancy();
         }
 
+        phases.mark(phases.other);
         const label prevRebalances = replicatedMesh_->autoRebalanceCount();
         replicatedMesh_->addEvolveTime
         (
@@ -5363,6 +5540,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
                 memProfileDlbVmaTags(replicatedMesh_->stepCounter());
             }
         }
+        phases.mark(phases.dlb);
     }
     memStage("step: after autoRebalance check");
 
@@ -5403,7 +5581,9 @@ void Foam::dsmcCloud::evolve_fields()
         }
     };
 
+    ParallelPhases& phases = cloudPhase2.at(this).phases;
     reactions_.outputData();
+    phases.mark(phases.reactions);
     addDetailTimer(profilePostReactionsWall_, profilePostReactionsCpu_);
 
     if
@@ -5416,9 +5596,11 @@ void Foam::dsmcCloud::evolve_fields()
         if (memProfileVmaTags_ && replicatedMeshActive() &&
             dsmcMemProfile::step() == replicatedMesh_->stepCounter() &&
             dsmcMemProfile::step() == 30) dsmcMemProfile::peak("calculateFields_end");
+        phases.mark(phases.calculate);
         addDetailTimer(profilePostFieldCalcWall_, profilePostFieldCalcCpu_);
 
         fields_.writeFields();
+        phases.mark(phases.write);
         addDetailTimer(profilePostFieldWriteWall_, profilePostFieldWriteCpu_);
     }
     memStage("step: after fields calculate/write");
@@ -5429,13 +5611,16 @@ void Foam::dsmcCloud::evolve_fields()
 
     controllers_.calculateProps();
     controllers_.outputResults();
+    phases.mark(phases.controllers);
     addDetailTimer(profilePostControllersWall_, profilePostControllersCpu_);
 
     boundaries_.calculateProps();
     boundaries_.outputResults();
+    phases.mark(phases.boundaries);
     addDetailTimer(profilePostBoundariesWall_, profilePostBoundariesCpu_);
 
     boundaryMeas_.outputResults();
+    phases.mark(phases.measurements);
     addDetailTimer(profilePostBoundaryMeasWall_, profilePostBoundaryMeasCpu_);
     memStage("step: after controllers/boundaries/boundaryMeas output");
 
@@ -5445,6 +5630,7 @@ void Foam::dsmcCloud::evolve_fields()
     scalar cleanStageCpu0 = cleanCpu0;
 
     trackingInfo_.clean();
+    phases.mark(phases.trackingClean);
     if (detailTiming)
     {
         profilePostTrackingCleanWall_ +=
@@ -5456,6 +5642,7 @@ void Foam::dsmcCloud::evolve_fields()
     }
 
     boundaryMeas_.clean();
+    phases.mark(phases.boundaryClean);
     if (detailTiming)
     {
         profilePostBoundaryMeasCleanWall_ +=
@@ -5644,7 +5831,7 @@ void Foam::dsmcCloud::recordMoveAppendedParcel(dsmcParcel* pPtr)
     }
 
     #ifdef _OPENMP
-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
+    if (openmpEnabled_ && omp_in_parallel())
     {
         #pragma omp critical(moveAppendedParcelsAppend)
         {
@@ -5852,6 +6039,57 @@ double Foam::dsmcCloud::cumulativeCollisionCandidates() const
 
 void Foam::dsmcCloud::printProfileSummary() const
 {
+    if (replicatedMeshActive()) replicatedMesh_->refreshMigrationCounts();
+
+    const Phase4Next& x = phase4Next_;
+    const int rank = replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo();
+    std::fprintf(stdout, "Phase4Next summary: rank=%d mask=N1:%d,N2:%d,N3:%d,N4:%d,N5:%d,D1:%d"
+        " n1Skip=%lld n1Refresh=%lld n2Hit=%lld n2Miss=%lld n2Fallback=%lld"
+        " n3Hit=%lld n3Fallback=%lld n4Hit=%lld n4Fallback=%lld"
+        " n5Hit=%lld n5Parcels=%lld n5Fallback=%lld"
+        " m1DelBeforeUnpack=%d m2RelSendBeforeUnpack=%d f1CellWeight=%.17g f2OwnedCache=%d"
+        " m1DelHits=%lld m1DelParcels=%lld m2RelHits=%lld m2RelBytes=%lld f1Hits=%lld f2Hits=%lld\n",
+        rank, x.lazyCounts, x.fluxCache, x.faceBlocks, x.parallelScan, x.batchId, x.diag,
+        x.n1Skip, x.n1Refresh, x.n2Hit, x.n2Miss, x.n2Fallback,
+        x.n3Hit, x.n3Fallback, x.n4Hit, x.n4Fallback,
+        x.n5Hit, x.n5Parcels, x.n5Fallback,
+        x.m1Delete, x.m2Release, double(x.f1Weight), x.f2Cache,
+        x.m1DelHits, x.m1DelParcels, x.m2RelHits, x.m2RelBytes, x.f1Hits, x.f2Hits);
+    if (x.diag)
+    {
+        const ParallelPhases& p = cloudPhase2.at(this).phases;
+        double peak = 0, sum = 0;
+        long long pMax = 0, cMax = 0, pSum = 0, cSum = 0;
+        const int team = int(x.directThreads.size());
+        for (const auto& t : x.directThreads)
+        {
+            peak = max(peak, t.seconds);
+            sum += t.seconds;
+            if (t.parcels > pMax) pMax = t.parcels;
+            if (t.cells > cMax) cMax = t.cells;
+            pSum += t.parcels;
+            cSum += t.cells;
+        }
+        for (const auto& c : x.checkpoints)
+        {
+            std::fprintf(stdout, "Phase4Next checkpoint: rank=%d step=%d"
+                " preBarrierA=%.17g midMig=%.17g postBarrier=%.17g\n",
+                rank, c.step, c.pre, c.mid, c.post);
+        }
+        std::fprintf(stdout, "Phase4Next diag: rank=%d steps=%lld"
+            " preBarrierA=%.17g midMig=%.17g postBarrier=%.17g"
+            " unpackParcels=%lld unpackChunks=%lld unpackNsPerParcel=%.17g"
+            " n5Hit=%lld n5Fallback=%lld field_directActiveCells=%lld"
+            " field_directThreadMax=%.17g field_directThreadMean=%.17g n4Scan=%.17g"
+            " field_directTeam=%d field_directPMax=%lld field_directPMean=%.17g"
+            " field_directCMax=%lld field_directCMean=%.17g\n",
+            rank, p.steps, p.beforeMove + p.move, x.midMig, p.build + p.collision + p.post,
+            x.inbound, x.chunks, x.inbound ? 1e9*x.unpack/x.inbound : 0,
+            x.n5Hit, x.n5Fallback, x.directCells, peak,
+            team ? sum/team : 0, x.scan, team, pMax, team ? double(pSum)/team : 0,
+            cMax, team ? double(cSum)/team : 0);
+    }
+
     std::int64_t totals[] = {unifyMoveOccInputs_, unifyMoveReleases_, unifyDlbOccInputs_, unifyZeroDelCopies_};
     if (replicatedMeshActive() || Pstream::parRun())
     {
@@ -6549,6 +6787,16 @@ Foam::label Foam::dsmcCloud::nTerminalOutputs()
 
 void Foam::dsmcCloud::info()
 {
+    if (phase4Next_.diag)
+    {
+        const ParallelPhases& p = cloudPhase2.at(this).phases;
+        phase4Next_.checkpoints.push_back
+        ({
+            mesh_.time().timeIndex(), p.beforeMove + p.move,
+            phase4Next_.midMig, p.build + p.collision + p.post
+        });
+    }
+
     // memory_opt.md section 19: 64-bit global parcel count.  The
     // "> VSMALL" guard below must see the true value; a wrapped 32-bit
     // sum silently dropped the stuck/energy lines.

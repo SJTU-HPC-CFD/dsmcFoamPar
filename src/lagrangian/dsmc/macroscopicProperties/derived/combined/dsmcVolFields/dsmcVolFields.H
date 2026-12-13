@@ -222,6 +222,8 @@ protected:
         
         List<labelList> boundaryCells_;
         labelList sampledBoundaryPatches_;
+        struct FaceBlock { label patch, begin, end; };
+        DynamicList<FaceBlock> sampledFaceBlocks_;
         List<List<scalarField>> dsmcSpeciesEvibModCum_;
         List<scalarField> dsmcSpeciesEelecCum_;
         List<scalarField> dsmcNSpeciesCum_;
@@ -301,6 +303,14 @@ protected:
         bool forceMomentReferenceGeometryCached_;
         bool profileSummaryEnabled_;
         bool profileDetailEnabled_;
+        bool profileParallelPhases_ = false;
+        bool balanceDirectSampling_ = false;
+        scalar directCellWeight_ = 0;
+        Switch directOwnedCache_{false};
+        unsigned long long directCalls_ = 0;
+        unsigned long long balancedCalls_ = 0;
+        unsigned long long directParcels_ = 0;
+        double directSeconds_ = 0;
         scalar profileSampleAccumWallTime_;
         scalar profileSharedCacheBuildWallTime_;
         scalar profileSharedCacheAllocateWallTime_;
@@ -563,6 +573,8 @@ protected:
         {
             return dsmcN_.valid();
         }
+
+        void rebuildSampledBoundaryPatches();
 
         void calculateWallUnitVectors();
 

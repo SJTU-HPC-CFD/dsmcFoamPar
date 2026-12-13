@@ -1,0 +1,3753 @@
+diff --git a/applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C b/applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C
+index 2964f35e..88fce85d 100644
+--- a/applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C
++++ b/applications/solvers/discreteMethods/dsmc/dsmcFoam+/dsmcFoam+.C
+@@ -36,9 +36,64 @@ Description
+ #include "dsmcCloud.H"
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++#include <sched.h>
++#include <unistd.h>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ namespace
+ {
++    void captureAffinity(const dsmcCloud& cloud)
++    {
++        const char* dir = std::getenv("DSMC_AFFINITY_OUT_DIR");
++        if (!dir || !*dir) return;
++
++        int initialized = 0, rank = 0;
++        MPI_Initialized(&initialized);
++        if (initialized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
++        char host[256] = {};
++        gethostname(host, sizeof(host) - 1);
++        const int pid = getpid();
++        const int threads = cloud.ompNumThreads();
++        struct Record { int cpu, team; std::string affinity; };
++        std::vector<Record> records(threads);
++        #ifdef _OPENMP
++        #pragma omp parallel num_threads(threads)
++        #endif
++        {
++            #ifdef _OPENMP
++            const int tid = omp_get_thread_num();
++            records[tid].team = omp_get_num_threads();
++            #else
++            const int tid = 0;
++            records[tid].team = 1;
++            #endif
++            records[tid].cpu = sched_getcpu();
++            #if defined(_OPENMP) && (_OPENMP >= 201811 || defined(omp_capture_affinity) || defined(__INTEL_COMPILER))
++            char mask[4096] = {};
++            omp_capture_affinity(mask, sizeof(mask), "%A");
++            records[tid].affinity = mask;
++            #endif
++        }
++
++        const std::string path = std::string(dir) + "/affinity.rank"
++            + std::to_string(rank) + ".log";
++        if (FILE* out = std::fopen(path.c_str(), "w"))
++        {
++            for (int tid = 0; tid < records[0].team; ++tid)
++            {
++                const Record& r = records[tid];
++                std::fprintf(out, "rank=%d host=%s pid=%d tid=%d team=%d cpu=%d affinity=%s\n",
++                    rank, host, pid, tid, r.team, r.cpu, r.affinity.c_str());
++            }
++            std::fclose(out);
++        }
++    }
++
+     typedef std::chrono::steady_clock steadyWallClock;
+ 
+     scalar wallElapsed(const steadyWallClock::time_point& start)
+@@ -147,6 +202,8 @@ bool run
+ 
+     dsmcMemProfile::mark("main: after dsmcCloud construction", dsmc.size());
+ 
++    captureAffinity(dsmc);
++
+     Info<< "\nStarting time loop\n" << endl;
+ 
+     label infoCounter = 0;
+diff --git a/src/lagrangian/basic/particle/particle.H b/src/lagrangian/basic/particle/particle.H
+index a3a4133a..56c75637 100644
+--- a/src/lagrangian/basic/particle/particle.H
++++ b/src/lagrangian/basic/particle/particle.H
+@@ -156,6 +156,30 @@ protected:
+         //- Local particle id on originating processor
+         label origId_;
+ 
++        //- For ordered construction with an identity already reserved by
++        //  the caller. No lookup or counter mutation on a worker thread.
++        particle
++        (
++            const polyMesh& mesh,
++            const vector& position,
++            const label cellI,
++            const label tetFaceI,
++            const label tetPtI,
++            const label origProc,
++            const label origId
++        )
++        :
++            mesh_(mesh),
++            position_(position),
++            cellI_(cellI),
++            faceI_(-1),
++            stepFraction_(0.0),
++            tetFaceI_(tetFaceI),
++            tetPtI_(tetPtI),
++            origProc_(origProc),
++            origId_(origId)
++        {}
++
+ 
+     // Private Member Functions
+ 
+diff --git a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
+index 06485897..a51ad03a 100644
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
+@@ -28,6 +28,20 @@ Description
+ #include "dsmcFreeStreamInflowPatch.H"
+ #include "addToRunTimeSelectionTable.H"
+ #include "fvc.H"
++#include "dsmcConstantTimeStepModel.H"
++#include "dsmcNoPorousMediumMeasurements.H"
++#include "dsmcCartesian.H"
++#include "dsmcAxisymmetric.H"
++#include "dsmcSpherical.H"
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <new>
++#include <typeinfo>
++#include <cstring>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ // * * * * * * * * * * * * * * Static Data Members * * * * * * * * * * * * * //
+ 
+@@ -63,7 +77,11 @@ dsmcFreeStreamInflowPatch::dsmcFreeStreamInflowPatch
+     vibrationalTemperature_(),
+     electronicTemperature_(),
+     numberDensities_(),
+-    accumulatedParcelsToInsert_()
++    accumulatedParcelsToInsert_(),
++    parallelInflow_(t.controlDict().lookupOrDefault<bool>("openmpParallelInflow", false)),
++    batchCommit_(t.controlDict().lookupOrDefault<bool>("openmpInflowBatchCommit", false)),
++    bulkAllocate_(t.controlDict().lookupOrDefault<bool>("openmpInflowBulkAllocate", false)),
++    profileParallelPhases_(t.controlDict().lookupOrDefault<bool>("profileParallelPhases", false))
+ {
+     writeInTimeDir_ = false;
+     writeInCase_ = true;
+@@ -88,16 +106,152 @@ void dsmcFreeStreamInflowPatch::calculateProperties()
+ 
+ }
+ 
++bool dsmcFreeStreamInflowPatch::prepareFluxCache()
++{
++    auto& stats = cloud_.phase4Next();
++    const auto& model = cloud_.coordSystem().dtModel();
++    if
++    (
++        !cloud_.replicatedMeshActive()
++     || typeid(*this) != typeid(dsmcFreeStreamInflowPatch)
++     || mesh_.moving() || mesh_.changing()
++     || typeid(model) != typeid(dsmcConstantTimeStepModel)
++     || model.existingNParticles() != nullptr
++     || mesh_.boundaryMesh()[patchId_].size() != faces_.size()
++    )
++    {
++        fluxValid_ = false;
++        ++stats.n2Fallback;
++        return false;
++    }
++
++    const scalar dt = mesh_.time().deltaTValue();
++    const scalar weight = model.constantNParticles();
++    const auto& patch = mesh_.boundaryMesh()[patchId_];
++    const auto& cells = patch.faceCells();
++    const auto& areas = mesh_.faceAreas();
++    const auto& meshFaces = mesh_.faces();
++    std::uint64_t geometry = 14695981039346656037ULL;
++    const auto mix = [&](std::uint64_t value)
++    {
++        geometry = (geometry ^ value)*1099511628211ULL;
++    };
++    mix(mesh_.nCells());
++    mix(mesh_.nFaces());
++    mix(mesh_.nPoints());
++    mix(patch.start());
++    mix(faces_.size());
++    forAll(faces_, f)
++    {
++        const label faceI = faces_[f];
++        mix(faceI);
++        mix(cells[f]);
++        const face& vertices = meshFaces[faceI];
++        mix(vertices.size());
++        forAll(vertices, v) mix(vertices[v]);
++        for (direction d = 0; d < 3; ++d)
++        {
++            std::uint64_t bits = 0;
++            const scalar value = areas[faceI][d];
++            static_assert(sizeof(value) <= sizeof(bits), "face area precision");
++            std::memcpy(&bits, &value, sizeof(value));
++            mix(bits);
++        }
++    }
++
++    bool same = fluxValid_ && geometry == fluxGeometry_
++        && dt == fluxDt_ && weight == fluxWeight_
++        && translationalTemperature_ == fluxTemperature_
++        && velocity_.x() == fluxVelocity_.x()
++        && velocity_.y() == fluxVelocity_.y()
++        && velocity_.z() == fluxVelocity_.z()
++        && typeIds_.size() == fluxTypes_.size();
++    forAll(typeIds_, i)
++    {
++        same = same && typeIds_[i] == fluxTypes_[i]
++            && cloud_.constProps(typeIds_[i]).mass() == fluxMass_[i]
++            && numberDensities_[i] == fluxDensities_[i]
++            && stepFlux_[i].size() == accumulatedParcelsToInsert_[i].size();
++    }
++    if (same)
++    {
++        ++stats.n2Hit;
++        return true;
++    }
++
++    ++stats.n2Miss;
++    fluxDt_ = dt;
++    fluxWeight_ = weight;
++    fluxTemperature_ = translationalTemperature_;
++    fluxVelocity_ = velocity_;
++    fluxGeometry_ = geometry;
++    fluxTypes_ = typeIds_;
++    fluxDensities_ = numberDensities_;
++    fluxMass_.setSize(typeIds_.size());
++    stepFlux_.setSize(typeIds_.size());
++    forAll(typeIds_, i)
++    {
++        fluxMass_[i] = cloud_.constProps(typeIds_[i]).mass();
++        stepFlux_[i].setSize(accumulatedParcelsToInsert_[i].size());
++    }
++    fluxValid_ = true;
++    return false;
++}
++
++
+ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+ {
++    using Clock = std::chrono::steady_clock;
++    const bool profile = profileParallelPhases_;
++    const auto start = profile ? Clock::now() : Clock::time_point();
++    const label initialSize = profile ? cloud_.size() : 0;
+     Random& rndGen = cloud_.rndGen();
++    bool parallel = false;
++    #ifdef _OPENMP
++    parallel =
++        parallelInflow_ && cloud_.replicatedMeshActive()
++     && cloud_.openmpEnabled() && cloud_.ompNumThreads() > 1
++     && !omp_in_parallel() && !omp_get_dynamic() && omp_get_thread_limit() > 1
++     && typeid(*this) == typeid(dsmcFreeStreamInflowPatch)
++     && typeid(cloud_.porousMeas()) == typeid(dsmcNoPorousMediumMeasurements)
++     && typeid(cloud_.coordSystem().dtModel()) == typeid(dsmcConstantTimeStepModel)
++     && !mesh_.changing();
++
++    // Construct each re-entrant Random on the serial thread. Keep advancing
++    // its stream across chunks and steps; never copy the generator's buffer.
++    if (parallel && workerRandom_.size() != cloud_.ompNumThreads())
++    {
++        workerRandom_.setSize(cloud_.ompNumThreads());
++        std::uint32_t base = rndGen.seed();
++        base ^= std::uint32_t(cloud_.replicatedMesh().myRank())*0x9e3779b9u;
++        base ^= std::uint32_t(patchId_)*0x85ebca6bu;
++        base ^= std::uint32_t(mesh_.time().timeIndex())*0xc2b2ae35u;
++        forAll(workerRandom_, i)
++        {
++            std::uint32_t seed = base + (std::uint32_t(i)+1)*0x27d4eb2du;
++            seed = (seed ^ (seed >> 16))*0x7feb352du;
++            seed = (seed ^ (seed >> 15))*0x846ca68bu;
++            seed ^= seed >> 16;
++            workerRandom_.set(i, new Random(label(seed & 0x7fffffffu)));
++        }
++    }
++    #endif
+ 
+     const scalar sqrtPi = sqrt(pi);
+ 
++    const bool cached = cloud_.phase4Next().fluxCache && prepareFluxCache();
+     // compute parcels to insert
+     forAll(accumulatedParcelsToInsert_, i)
+     {
+         const label typeId = typeIds_[i];
++        if (cached)
++        {
++            forAll(accumulatedParcelsToInsert_[i], f)
++            {
++                accumulatedParcelsToInsert_[i][f] += stepFlux_[i][f];
++            }
++            continue;
++        }
+         scalar mass = cloud_.constProps(typeId).mass();
+ 
+         forAll(accumulatedParcelsToInsert_[i], f)
+@@ -129,7 +283,7 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+             scalar sCosTheta = (velocity_ & -sF/fA )/mostProbableSpeed;
+ 
+             // From Bird eqn 4.22
+-            accumulatedParcelsToInsert_[i][f] +=
++            const scalar increment =
+                 (
+                     fA*numberDensities_[i]*deltaT*mostProbableSpeed
+                     *
+@@ -138,6 +292,8 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+                     )
+                 )
+                 /(2.0*sqrtPi*cloud_.nParticles(patchId_, f));
++            if (fluxValid_) stepFlux_[i][f] = increment;
++            accumulatedParcelsToInsert_[i][f] += increment;
+         }
+     }
+ 
+@@ -152,6 +308,381 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+         false
+     );
+ 
++    struct InflowFace
++    {
++        label cell, face;
++        vector n, t1, t2;
++        List<tetIndices> tets;
++        scalarList fractions;
++    };
++    struct InflowParcel
++    {
++        const InflowFace* face;
++        label typeId, tetPt, ELevel;
++        point p;
++        vector U;
++        scalar ERot;
++        labelList vibLevel;
++    };
++
++    // Mesh geometry and the tet decomposition are prepared serially below.
++    // The workers only read them and the species properties.
++    const auto generate = [&](InflowParcel& parcel, Random& random)
++    {
++        const auto& faceTets = parcel.face->tets;
++        const auto& cTriAFracs = parcel.face->fractions;
++        const vector& n = parcel.face->n;
++        const vector& t1 = parcel.face->t1;
++        const vector& t2 = parcel.face->t2;
++        const label typeId = parcel.typeId;
++        const scalar mass = cloud_.constProps(typeId).mass();
++
++        // Choose a triangle to insert on, based on their relative
++        // area
++
++        scalar triSelection = random.sample01<scalar>();
++
++        // Selected triangle
++        label selectedTriI = -1;
++
++        forAll(cTriAFracs, triI)
++        {
++            selectedTriI = triI;
++
++            if (cTriAFracs[triI] >= triSelection)
++            {
++                break;
++            }
++        }
++
++        // Randomly distribute the points on the triangle.
++
++        const tetIndices& faceTetIs = faceTets[selectedTriI];
++
++        parcel.p = faceTetIs.faceTri(mesh_).randomPoint(random);
++
++        // Velocity generation
++        scalar mostProbableSpeed
++        (
++            cloud_.maxwellianMostProbableSpeed
++            (
++                faceTranslationalTemperature,
++                mass
++            )
++        );
++
++        scalar sCosTheta = (faceVelocity & n)/mostProbableSpeed;
++
++        // Coefficients required for Bird eqn 12.5
++        scalar uNormProbCoeffA = sCosTheta + sqrt(sqr(sCosTheta) + 2.0);
++
++        scalar uNormProbCoeffB =
++            0.5*
++            (
++                1.0
++                + sCosTheta*(sCosTheta - sqrt(sqr(sCosTheta) + 2.0))
++            );
++
++        // Equivalent to the QA value in Bird's DSMC3.FOR
++        scalar randomScaling = 3.0;
++
++        if (sCosTheta < -3)
++        {
++            randomScaling = mag(sCosTheta) + 1;
++        }
++
++        scalar P = -1;
++
++        // Normalised candidates for the normal direction velocity
++        // component
++        scalar uNormal;
++        scalar uNormalThermal;
++
++        if(abs(faceVelocity & n) > VSMALL)
++        {
++            // Select a velocity using Bird eqn 12.5
++            do
++            {
++                uNormalThermal =
++                    randomScaling*(2.0*random.sample01<scalar>() - 1);
++
++                uNormal = uNormalThermal + sCosTheta;
++
++                if (uNormal < 0.0)
++                {
++                    P = -1;
++                }
++                else
++                {
++                    P = 2.0*uNormal/uNormProbCoeffA
++                        *exp(uNormProbCoeffB - sqr(uNormalThermal));
++                }
++
++            } while (P < random.sample01<scalar>());
++        }
++        else
++        {
++            uNormal = sqrt(-log(random.sample01<scalar>()));
++        }
++
++        parcel.U =
++            sqrt(physicoChemical::k.value()*faceTranslationalTemperature/mass)
++            *(
++                random.GaussNormal<scalar>()*t1
++                + random.GaussNormal<scalar>()*t2
++            )
++            + (t1 & faceVelocity)*t1
++            + (t2 & faceVelocity)*t2
++            + mostProbableSpeed*uNormal*n;
++
++        const auto& props = cloud_.constProps(typeId);
++        if (parallel)
++        {
++            parcel.ERot = cloud_.equipartitionRotationalEnergy
++            (
++                faceRotationalTemperature, props.rotationalDegreesOfFreedom(), random
++            );
++            parcel.vibLevel = cloud_.equipartitionVibrationalEnergyLevel
++            (
++                faceVibrationalTemperature, props.nVibrationalModes(), typeId, random
++            );
++            parcel.ELevel = cloud_.equipartitionElectronicLevel
++            (
++                faceElectronicTemperature, props.electronicDegeneracyList(),
++                props.electronicEnergyList(), random
++            );
++        }
++        else
++        {
++            parcel.ERot = cloud_.equipartitionRotationalEnergy
++            (
++                faceRotationalTemperature, props.rotationalDegreesOfFreedom()
++            );
++            parcel.vibLevel = cloud_.equipartitionVibrationalEnergyLevel
++            (
++                faceVibrationalTemperature, props.nVibrationalModes(), typeId
++            );
++            parcel.ELevel = cloud_.equipartitionElectronicLevel
++            (
++                faceElectronicTemperature, props.electronicDegeneracyList(),
++                props.electronicEnergyList()
++            );
++        }
++        parcel.tetPt = faceTetIs.tetPt();
++    };
++
++    // Keep all mutation (owner recheck, tracker, porous measurements, arena
++    // and list insertion) in the original face/species/parcel order.
++    const auto commit = [&](const InflowParcel& parcel)
++    {
++        const label cell = parcel.face->cell;
++        cloud_.addNewParcel
++        (
++            parcel.p, parcel.U, cloud_.coordSystem().RWF(cell),
++            parcel.ERot, parcel.ELevel, cell, parcel.face->face,
++            parcel.tetPt, parcel.typeId, patchId(), 0, parcel.vibLevel
++        );
++    };
++
++    // Bound geometry and parcel storage separately. A single face/species
++    // can span several batches without re-rounding its accumulator.
++    InflowFace serialPlan;
++    List<InflowFace> plans(parallel ? min(label(1024), faces_.size()) : 0);
++    List<InflowParcel> batch(parallel ? 8192 : 0);
++
++    // These RWF implementations return 1 or read a cell field that does
++    // not change during injection. Keep unknown coordinate models serial.
++    const bool ordered = parallel && batchCommit_ &&
++    (
++        typeid(cloud_.coordSystem()) == typeid(dsmcCartesian)
++     || typeid(cloud_.coordSystem()) == typeid(dsmcAxisymmetric)
++     || typeid(cloud_.coordSystem()) == typeid(dsmcSpherical)
++    );
++    const label origProc = ordered ? Pstream::myProcNo() : -1;
++    const label minBatch = max(label(64), workerRandom_.size());
++    struct Slot
++    {
++        const InflowParcel* source;
++        scalar rwf;
++    };
++    List<Slot> slots(ordered ? batch.size() : 0);
++    List<dsmcParcel*> ptrs(slots.size());
++    label nPlans = 0, pending = 0;
++    bool parallelHit = false, batchHit = false;
++
++    #ifdef _OPENMP
++    // Master only. Recheck ownership even if the earlier face gate was
++    // disabled. Unowned draws have advanced their RNG but consume no ID.
++    const auto prepare = [&]() -> label
++    {
++        label count = 0;
++        const InflowFace* last = nullptr;
++        bool owned = false;
++        scalar rwf = 0;
++        for (label i = 0; i < pending; ++i)
++        {
++            if (last != batch[i].face)
++            {
++                last = batch[i].face;
++                owned = cloud_.ownsCellForInjection(last->cell);
++                if (owned) rwf = cloud_.coordSystem().RWF(last->cell);
++            }
++            if (owned)
++            {
++                // Let the serial setter report invalid levels in the
++                // original order, before reserving any IDs or slots.
++                const labelList& levels = batch[i].vibLevel;
++                forAll(levels, mode)
++                {
++                    if (levels[mode] < 0) return 0;
++                }
++                slots[count].source = &batch[i];
++                slots[count++].rwf = rwf;
++            }
++        }
++        return count < minBatch ? 0 : count;
++    };
++    #endif
++
++    const auto flush = [&]()
++    {
++        if (!pending) return;
++        const auto t0 = profile ? Clock::now() : Clock::time_point();
++        Clock::time_point generated, prepared, allocating, allocated;
++        label refills = 0, indexedRefills = 0;
++        bool multi = false;
++        label ready = 0;
++        // Leave counter rollover and its warning to the original constructor.
++        const bool tryBatch =
++            ordered && pending >= minBatch
++         && particle::particleCount_ >= 0
++         && particle::particleCount_ <= labelMax - pending;
++        #ifdef _OPENMP
++        const label firstId = tryBatch ? particle::particleCount_ : 0;
++        #pragma omp parallel num_threads(workerRandom_.size()) if(pending > 1)
++        {
++            const int tid = omp_get_thread_num();
++            if (!tid) multi = omp_get_num_threads() > 1;
++            Random& rng = workerRandom_[tid];
++            #pragma omp for schedule(static)
++            for (label i = 0; i < pending; ++i) generate(batch[i], rng);
++
++            if (tryBatch && omp_get_num_threads() > 1)
++            {
++                // The generate barrier precedes the only writer of the ID
++                // counter. Workers do not touch it or the arena magazines.
++                #pragma omp master
++                {
++                    if (profile) generated = Clock::now();
++                    ready = prepare();
++                    if (ready)
++                    {
++                        if (profile) allocating = Clock::now();
++                        if (bulkAllocate_)
++                        {
++                            dsmcParcel::allocateInflowSlots
++                            (
++                                ptrs.begin(), ready, refills, indexedRefills
++                            );
++                        }
++                        else
++                        {
++                            for (label i = 0; i < ready; ++i)
++                            {
++                                ptrs[i] = static_cast<dsmcParcel*>
++                                (
++                                    dsmcParcel::operator new(sizeof(dsmcParcel))
++                                );
++                            }
++                        }
++                        if (profile) allocated = Clock::now();
++                    }
++                    particle::particleCount_ += ready;
++                    if (profile) prepared = Clock::now();
++                }
++                #pragma omp barrier
++                #pragma omp for schedule(static) nowait
++                for (label i = 0; i < ready; ++i)
++                {
++                    const Slot& slot = slots[i];
++                    const InflowParcel& p = *slot.source;
++                    ptrs[i] = ::new (ptrs[i]) dsmcParcel
++                    (
++                        cloud_.mesh(), p.p, p.U, slot.rwf, p.ERot, p.ELevel,
++                        p.face->cell, p.face->face, p.tetPt, p.typeId,
++                        patchId_, p.vibLevel,
++                        dsmcParcel::InflowOrigin{origProc, firstId + i}
++                    );
++                }
++            }
++        }
++        #endif
++        const auto constructed = profile ? Clock::now() : Clock::time_point();
++        if (!(tryBatch && multi)) generated = constructed;
++        const label oldSize = profile ? cloud_.size() : 0;
++        if (ready)
++        {
++            // The team has joined. Preserve addNewParcel's serial side
++            // effects, including addParticle's ordered views and caches.
++            const bool track = patchId_ != -1 && cloud_.trackerActive();
++            for (label i = 0; i < ready; ++i)
++            {
++                const Slot& slot = slots[i];
++                if (track)
++                {
++                    const InflowParcel& p = *slot.source;
++                    cloud_.tracker().trackFaceTransition
++                    (
++                        p.typeId, p.U, slot.rwf, p.face->face
++                    );
++                }
++                cloud_.porousMeas().additionInteraction(*ptrs[i], patchId_);
++                cloud_.addParticle(ptrs[i]);
++            }
++        }
++        else
++        {
++            for (label i = 0; i < pending; ++i) commit(batch[i]);
++        }
++        if (profile)
++        {
++            const auto published = Clock::now();
++            const double elapsed = std::chrono::duration<double>(published-generated).count();
++            generateSeconds_ += std::chrono::duration<double>(generated-t0).count();
++            commitSeconds_ += elapsed;
++            if (ready)
++            {
++                batchHit = true;
++                ++batches_;
++                batchParcels_ += ready;
++                maxBatch_ = max(maxBatch_, ready);
++                fullBatches_ += ready == batch.size();
++                prepareSeconds_ += std::chrono::duration<double>(prepared-generated).count();
++                allocateSeconds_ += std::chrono::duration<double>(allocated-allocating).count();
++                if (bulkAllocate_)
++                {
++                    ++bulkBatches_;
++                    bulkParcels_ += ready;
++                    bulkRefills_ += refills;
++                    indexedRefills_ += indexedRefills;
++                }
++                constructSeconds_ += std::chrono::duration<double>(constructed-prepared).count();
++                publishSeconds_ += std::chrono::duration<double>(published-constructed).count();
++            }
++            else if (batchCommit_)
++            {
++                ++fallbackBatches_;
++                fallbackSeconds_ += elapsed;
++            }
++            if (multi && cloud_.size() > oldSize)
++            {
++                parallelHit = true;
++                parallelParcels_ += cloud_.size() - oldSize;
++            }
++        }
++        pending = 0;
++    };
++
+     // insert parcels
+     forAll(faces_, f)
+     {
+@@ -178,12 +709,21 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+             continue;
+         }
+ 
++        if (parallel && nPlans == plans.size())
++        {
++            flush();
++            nPlans = 0;
++        }
++        InflowFace& plan = parallel ? plans[nPlans++] : serialPlan;
++        plan.face = faceI;
++        plan.cell = cellI;
+         const vector fC = mesh_.faceCentres()[faceI];
+         const vector sF = mesh_.faceAreas()[faces_[f]];
+ 
+         scalar fA = mag(sF);
+ 
+-        List<tetIndices> faceTets = polyMeshTetDecomposition::faceTetIndices
++        List<tetIndices>& faceTets = plan.tets;
++        faceTets = polyMeshTetDecomposition::faceTetIndices
+         (
+             mesh_,
+             faceI,
+@@ -191,7 +731,8 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+         );
+ 
+         // Cumulative triangle area fractions
+-        List<scalar> cTriAFracs(faceTets.size(), 0.0);
++        scalarList& cTriAFracs = plan.fractions;
++        cTriAFracs.setSize(faceTets.size());
+ 
+         scalar previousCumulativeSum = 0.0;
+ 
+@@ -224,6 +765,9 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+         //  flat and n and t1 aren't perfectly orthogonal
+         vector t2 = n^t1;
+         t2 /= mag(t2);
++        plan.n = n;
++        plan.t1 = t1;
++        plan.t2 = t2;
+ 
+         forAll(typeIds_, m)
+         {
+@@ -243,148 +787,85 @@ void dsmcFreeStreamInflowPatch::controlParcelsBeforeMove()
+ 
+             faceAccumulator -= nI;
+ 
+-            const scalar mass = cloud_.constProps(typeId).mass();
+-
+-            for (label i = 0; i < nI; i++)
++            for (label i = 0; i < nI; ++i)
+             {
+-                // Choose a triangle to insert on, based on their relative
+-                // area
+-
+-                scalar triSelection = rndGen.sample01<scalar>();
+-
+-                // Selected triangle
+-                label selectedTriI = -1;
+-
+-                forAll(cTriAFracs, triI)
+-                {
+-                    selectedTriI = triI;
+-
+-                    if (cTriAFracs[triI] >= triSelection)
+-                    {
+-                        break;
+-                    }
+-                }
+-
+-                // Randomly distribute the points on the triangle.
+-
+-                const tetIndices& faceTetIs = faceTets[selectedTriI];
+-
+-                point p = faceTetIs.faceTri(mesh_).randomPoint(rndGen);
+-
+-                // Velocity generation
+-                scalar mostProbableSpeed
+-                (
+-                    cloud_.maxwellianMostProbableSpeed
+-                    (
+-                        faceTranslationalTemperature,
+-                        mass
+-                    )
+-                );
+-
+-                scalar sCosTheta = (faceVelocity & n)/mostProbableSpeed;
+-
+-                // Coefficients required for Bird eqn 12.5
+-                scalar uNormProbCoeffA = sCosTheta + sqrt(sqr(sCosTheta) + 2.0);
+-
+-                scalar uNormProbCoeffB =
+-                    0.5*
+-                    (
+-                        1.0
+-                        + sCosTheta*(sCosTheta - sqrt(sqr(sCosTheta) + 2.0))
+-                    );
+-
+-                // Equivalent to the QA value in Bird's DSMC3.FOR
+-                scalar randomScaling = 3.0;
+-
+-                if (sCosTheta < -3)
++                if (parallel)
+                 {
+-                    randomScaling = mag(sCosTheta) + 1;
+-                }
+-
+-                scalar P = -1;
+-
+-                // Normalised candidates for the normal direction velocity
+-                // component
+-                scalar uNormal;
+-                scalar uNormalThermal;
+-
+-                if(abs(faceVelocity & n) > VSMALL)
+-                {
+-                    // Select a velocity using Bird eqn 12.5
+-                    do
+-                    {
+-                        uNormalThermal =
+-                            randomScaling*(2.0*rndGen.sample01<scalar>() - 1);
+-
+-                        uNormal = uNormalThermal + sCosTheta;
+-
+-                        if (uNormal < 0.0)
+-                        {
+-                            P = -1;
+-                        }
+-                        else
+-                        {
+-                            P = 2.0*uNormal/uNormProbCoeffA
+-                                *exp(uNormProbCoeffB - sqr(uNormalThermal));
+-                        }
+-
+-                    } while (P < rndGen.sample01<scalar>());
++                    if (pending == batch.size()) flush();
++                    InflowParcel& parcel = batch[pending++];
++                    parcel.face = &plan;
++                    parcel.typeId = typeId;
+                 }
+                 else
+                 {
+-                    uNormal = sqrt(-log(rndGen.sample01<scalar>()));
++                    // Keep the original count, generate, add RNG ordering.
++                    InflowParcel parcel;
++                    parcel.face = &plan;
++                    parcel.typeId = typeId;
++                    const auto t0 = profile ? Clock::now() : Clock::time_point();
++                    generate(parcel, rndGen);
++                    const auto t1 = profile ? Clock::now() : Clock::time_point();
++                    commit(parcel);
++                    if (profile)
++                    {
++                        generateSeconds_ += std::chrono::duration<double>(t1-t0).count();
++                        const double dt = std::chrono::duration<double>(Clock::now()-t1).count();
++                        commitSeconds_ += dt;
++                        if (batchCommit_) fallbackSeconds_ += dt;
++                    }
+                 }
++            }
++        }
++    }
++    if (pending) flush();
+ 
+-                vector U =
+-                    sqrt(physicoChemical::k.value()*faceTranslationalTemperature/mass)
+-                    *(
+-                        rndGen.GaussNormal<scalar>()*t1
+-                        + rndGen.GaussNormal<scalar>()*t2
+-                    )
+-                    + (t1 & faceVelocity)*t1
+-                    + (t2 & faceVelocity)*t2
+-                    + mostProbableSpeed*uNormal*n;
+-
+-                scalar ERot = cloud_.equipartitionRotationalEnergy
+-                (
+-                    faceRotationalTemperature,
+-                    cloud_.constProps(typeId).rotationalDegreesOfFreedom()
+-                );
+-
+-                labelList vibLevel = cloud_.equipartitionVibrationalEnergyLevel
+-                (
+-                    faceVibrationalTemperature,
+-                    cloud_.constProps(typeId).nVibrationalModes(),
+-                    typeId
+-                );
+-
+-                label ELevel = cloud_.equipartitionElectronicLevel
++    if (profile)
++    {
++        ++calls_;
++        hits_ += parallelHit;
++        batchHits_ += batchHit;
++        parcels_ += cloud_.size() - initialSize;
++        totalSeconds_ += std::chrono::duration<double>(Clock::now()-start).count();
++        if (calls_ == 1 || mesh_.time().value() >= mesh_.time().endTime().value() - SMALL)
++        {
++            std::fprintf
++            (
++                stdout,
++                "Phase4 inflow rank=%d patch=%s calls=%llu hits=%llu parcels=%llu"
++                " parallelParcels=%llu plan_s=%.17g generate_s=%.17g commit_s=%.17g total_s=%.17g\n",
++                int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                patchName_.c_str(), calls_, hits_, parcels_, parallelParcels_,
++                totalSeconds_ - generateSeconds_ - commitSeconds_,
++                generateSeconds_, commitSeconds_, totalSeconds_
++            );
++            if (batchCommit_)
++            {
++                std::fprintf
+                 (
+-                    faceElectronicTemperature,
+-                    cloud_.constProps(typeId).electronicDegeneracyList(),
+-                    cloud_.constProps(typeId).electronicEnergyList()
++                    stdout,
++                    "Phase4 inflowBatch rank=%d patch=%s calls=%llu hits=%llu"
++                    " batches=%llu parcels=%llu maxBatch=%d fullBatches=%llu"
++                    " fallbackBatches=%llu prepare_s=%.17g construct_s=%.17g"
++                    " publish_s=%.17g fallback_s=%.17g\n",
++                    int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                    patchName_.c_str(), calls_, batchHits_, batches_, batchParcels_,
++                    int(maxBatch_), fullBatches_, fallbackBatches_,
++                    prepareSeconds_, constructSeconds_, publishSeconds_, fallbackSeconds_
+                 );
+-
+-                label newParcel = patchId();
+-
+-                const scalar RWF = cloud_.coordSystem().RWF(cellI);
+-
+-                cloud_.addNewParcel
++                std::fprintf
+                 (
+-                    p,
+-                    U,
+-                    RWF,
+-                    ERot,
+-                    ELevel,
+-                    cellI,
+-                    faces_[f],
+-                    faceTetIs.tetPt(),
+-                    typeId,
+-                    newParcel,
+-                    0,
+-                    vibLevel
++                    stdout,
++                    "Phase4 inflowBulk rank=%d patch=%s calls=%llu enabled=%d"
++                    " batches=%llu parcels=%llu bulkBatches=%llu bulkParcels=%llu"
++                    " bulkRefills=%llu indexedRefills=%llu"
++                    " allocate_s=%.17g otherPrepare_s=%.17g\n",
++                    int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                    patchName_.c_str(), calls_, int(bulkAllocate_), batches_, batchParcels_,
++                    bulkBatches_, bulkParcels_, bulkRefills_, indexedRefills_,
++                    allocateSeconds_, prepareSeconds_ - allocateSeconds_
+                 );
+             }
++            std::fflush(stdout);
+         }
+     }
+ }
+diff --git a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
+index 45997854..164faafe 100644
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
+@@ -41,12 +41,14 @@ SourceFiles
+ #ifndef dsmcFreeStreamInflowPatch_H
+ #define dsmcFreeStreamInflowPatch_H
+ 
++#include <cstdint>
+ #include "dsmcGeneralBoundary.H"
+ #include "vector.H"
+ #include "polyMesh.H"
+ #include "volFields.H"
+ #include "dsmcCloud.H"
+ #include "distribution.H"
++#include "PtrList.H"
+ 
+ // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+ 
+@@ -82,6 +84,34 @@ private:
+         // list of species
+         List <scalarField> accumulatedParcelsToInsert_;
+ 
++        // Flux is independent of owner and RWF. These are the inputs
++        // common to every evaluation of Bird 4.22 on this patch.
++        bool fluxValid_ = false;
++        scalar fluxDt_ = 0, fluxWeight_ = 0, fluxTemperature_ = 0;
++        vector fluxVelocity_ = vector::zero;
++        labelList fluxTypes_;
++        scalarField fluxMass_, fluxDensities_;
++        std::uint64_t fluxGeometry_ = 0;
++        List<scalarField> stepFlux_;
++        bool prepareFluxCache();
++
++        bool parallelInflow_;
++        bool batchCommit_;
++        bool bulkAllocate_;
++        bool profileParallelPhases_;
++        PtrList<Random> workerRandom_;
++        unsigned long long calls_ = 0, hits_ = 0;
++        unsigned long long parcels_ = 0, parallelParcels_ = 0;
++        double generateSeconds_ = 0, commitSeconds_ = 0, totalSeconds_ = 0;
++        unsigned long long batchHits_ = 0, batches_ = 0, batchParcels_ = 0;
++        unsigned long long fullBatches_ = 0, fallbackBatches_ = 0;
++        label maxBatch_ = 0;
++        double prepareSeconds_ = 0, constructSeconds_ = 0, publishSeconds_ = 0;
++        double fallbackSeconds_ = 0;
++        unsigned long long bulkBatches_ = 0, bulkParcels_ = 0;
++        unsigned long long bulkRefills_ = 0, indexedRefills_ = 0;
++        double allocateSeconds_ = 0;
++
+         void setProperties();
+ 
+ public:
+diff --git a/src/lagrangian/dsmc/clouds/dsmcCloud.C b/src/lagrangian/dsmc/clouds/dsmcCloud.C
+index 4680bb48..9068bd93 100644
+--- a/src/lagrangian/dsmc/clouds/dsmcCloud.C
++++ b/src/lagrangian/dsmc/clouds/dsmcCloud.C
+@@ -571,15 +571,61 @@ namespace
+         long long hits = 0, fallback = 0, slackMaxB = 0;
+     };
+ 
++    // Disjoint intervals on a single rank, measured only inside evolve().
++    // A mark closes the preceding interval. No cross-rank maxima, CPU
++    // queries or new collectives. Each report line is one stdio call.
++    struct ParallelPhases
++    {
++        bool enabled, active = false;
++        long long steps = 0;
++        steadyWallClock::time_point start, last;
++        double full = 0, beforeMove = 0, move = 0, migration = 0, build = 0;
++        double collision = 0, dlb = 0, post = 0, other = 0;
++        double reactions = 0, calculate = 0, write = 0, controllers = 0;
++        double boundaries = 0, measurements = 0, trackingClean = 0;
++        double boundaryClean = 0, cellClean = 0;
++
++        explicit ParallelPhases(const Foam::dictionary& dict)
++        :
++            enabled(dict.lookupOrDefault<bool>("profileParallelPhases", false))
++        {}
++
++        void mark(double& total)
++        {
++            if (!active) return;
++            const auto now = steadyWallClock::now();
++            total += std::chrono::duration<double>(now-last).count();
++            last = now;
++        }
++
++        void report(int rank) const
++        {
++            if (!enabled) return;
++            std::fprintf(stdout, "Phase4 phases: rank=%d steps=%lld full=%.17g"
++                " beforeMove=%.17g move=%.17g migration=%.17g build=%.17g"
++                " collision=%.17g post=%.17g dlb=%.17g other=%.17g\n",
++                rank, steps, full, beforeMove, move, migration, build,
++                collision, post, dlb, other);
++            std::fprintf(stdout, "Phase4 post: rank=%d reactions=%.17g"
++                " calculate=%.17g write=%.17g controllers=%.17g boundaries=%.17g"
++                " measurements=%.17g trackingClean=%.17g boundaryClean=%.17g"
++                " cellClean=%.17g\n", rank, reactions, calculate, write,
++                controllers, boundaries, measurements, trackingClean,
++                boundaryClean, cellClean);
++        }
++    };
++
+     struct CloudPhase2
+     {
+         explicit CloudPhase2(const Foam::dictionary& dict)
+         :
++            phases(dict),
+             noShrink(dict.lookupOrDefault<bool>("replicatedMeshMigTakeNoShrink", false)),
+             skipDerived(dict.lookupOrDefault<bool>("reactionOccupancySkipStableDerived", false)),
+             reuseCursor(dict.lookupOrDefault<bool>("dsmcOccupancyReuseCountCursor", false)),
+             tiledShift(dict.lookupOrDefault<bool>("reactionOccupancyTiledShift", false))
+         {}
++        ParallelPhases phases;
+         bool noShrink, skipDerived, reuseCursor, tiledShift;
+         bool reactionSnapshot = false, batchedTake = false;
+         TakeStats flat, batched;
+@@ -1333,6 +1379,17 @@ void Foam::dsmcCloud::releaseMoveOrderedParcelsKeepOccupancy()
+ }
+ 
+ 
++Foam::dsmcCloud::Phase4Next::Phase4Next(const dictionary& dict)
++:
++    lazyCounts(dict.lookupOrDefault<bool>("replicatedMeshLazyParticleCounts", false)),
++    fluxCache(dict.lookupOrDefault<bool>("openmpInflowFluxCache", false)),
++    faceBlocks(dict.lookupOrDefault<bool>("openmpBoundaryAccumFaceBlocks", false)),
++    parallelScan(dict.lookupOrDefault<bool>("openmpOccupancyParallelScan", false)),
++    batchId(dict.lookupOrDefault<bool>("replicatedMeshMigBatchUnpackId", false)),
++    diag(dict.lookupOrDefault<bool>("profilePhase4NextDiag", false))
++{}
++
++
+ void Foam::dsmcCloud::buildCellOccupancy()
+ {
+     const steadyWallClock::time_point wallStart = steadyWallClock::now();
+@@ -1656,63 +1713,132 @@ void Foam::dsmcCloud::buildCellOccupancy()
+             }
+         }
+ 
+-        label activeCellCount = 0;
+-        label collisionCellCount = 0;
+-
+-        for (label cellI = 0; cellI < nCells; ++cellI)
++        const auto scanStart = phase4Next_.diag
++            ? steadyWallClock::now() : steadyWallClock::time_point();
++        if (phase4Next_.parallelScan)
+         {
+-            const label count = totalCounts[cellI];
+-
+-            if (count > 0)
++            ++phase4Next_.n4Hit;
++            const label width = 4096;
++            const label blocks = nCells/width + (nCells%width != 0);
++            const bool replicated = replicatedMeshActive();
++            struct Sizes { label active, collision, owned; };
++            std::vector<Sizes> offsets(blocks);
++            // Block IDs, not thread IDs, determine the output order. The
++            // owner map is constant until all three lists are published.
++            #pragma omp parallel num_threads(ompNumThreads_)
+             {
+-                ++activeCellCount;
+-
+-                if (count > 1)
++                #pragma omp for schedule(static)
++                for (label b = 0; b < blocks; ++b)
+                 {
+-                    ++collisionCellCount;
++                    const label start = b*width;
++                    const label end = start + min(width, nCells - start);
++                    Sizes s = {};
++                    for (label c = start; c < end; ++c)
++                    {
++                        if (totalCounts[c] > 0) ++s.active;
++                        if (totalCounts[c] > 1)
++                        {
++                            ++s.collision;
++                            if (!replicated || replicatedMesh_->isMyCell(c)) ++s.owned;
++                        }
++                    }
++                    offsets[b] = s;
++                }
++                #pragma omp single
++                {
++                    Sizes total = {};
++                    for (label b = 0; b < blocks; ++b)
++                    {
++                        const Sizes s = offsets[b];
++                        offsets[b] = total;
++                        total.active += s.active;
++                        total.collision += s.collision;
++                        total.owned += s.owned;
++                    }
++                    occupancyActiveCells_.setSize(total.active);
++                    occupancyCollisionCells_.setSize(total.collision);
++                    occupancyOwnedCollisionCells_.setSize(total.owned);
++                }
++                #pragma omp for schedule(static)
++                for (label b = 0; b < blocks; ++b)
++                {
++                    const label start = b*width;
++                    const label end = start + min(width, nCells - start);
++                    Sizes pos = offsets[b];
++                    for (label c = start; c < end; ++c)
++                    {
++                        if (totalCounts[c] > 0) occupancyActiveCells_[pos.active++] = c;
++                        if (totalCounts[c] > 1)
++                        {
++                            occupancyCollisionCells_[pos.collision++] = c;
++                            if (!replicated || replicatedMesh_->isMyCell(c))
++                                occupancyOwnedCollisionCells_[pos.owned++] = c;
++                        }
++                    }
+                 }
+             }
+         }
++        else
++        {
++            label activeCellCount = 0;
++            label collisionCellCount = 0;
+ 
+-        occupancyActiveCells_.setSize(activeCellCount);
+-        occupancyCollisionCells_.setSize(collisionCellCount);
++            for (label cellI = 0; cellI < nCells; ++cellI)
++            {
++                const label count = totalCounts[cellI];
+ 
+-        activeCellCount = 0;
+-        collisionCellCount = 0;
++                if (count > 0)
++                {
++                    ++activeCellCount;
+ 
+-        for (label cellI = 0; cellI < nCells; ++cellI)
+-        {
+-            const label count = totalCounts[cellI];
++                    if (count > 1)
++                    {
++                        ++collisionCellCount;
++                    }
++                }
++            }
+ 
+-            if (count > 0)
++            occupancyActiveCells_.setSize(activeCellCount);
++            occupancyCollisionCells_.setSize(collisionCellCount);
++
++            activeCellCount = 0;
++            collisionCellCount = 0;
++
++            for (label cellI = 0; cellI < nCells; ++cellI)
+             {
+-                occupancyActiveCells_[activeCellCount++] = cellI;
++                const label count = totalCounts[cellI];
+ 
+-                if (count > 1)
++                if (count > 0)
+                 {
+-                    occupancyCollisionCells_[collisionCellCount++] = cellI;
++                    occupancyActiveCells_[activeCellCount++] = cellI;
++
++                    if (count > 1)
++                    {
++                        occupancyCollisionCells_[collisionCellCount++] = cellI;
++                    }
+                 }
+             }
+-        }
+ 
+-        // Build owned collision cells for replicated mesh
+-        if (replicatedMeshActive())
+-        {
+-            DynamicList<label> ownedCC(occupancyCollisionCells_.size());
+-            forAll(occupancyCollisionCells_, i)
++            // Build owned collision cells for replicated mesh
++            if (replicatedMeshActive())
+             {
+-                const label cellI = occupancyCollisionCells_[i];
+-                if (replicatedMesh_->isMyCell(cellI))
++                DynamicList<label> ownedCC(occupancyCollisionCells_.size());
++                forAll(occupancyCollisionCells_, i)
+                 {
+-                    ownedCC.append(cellI);
++                    const label cellI = occupancyCollisionCells_[i];
++                    if (replicatedMesh_->isMyCell(cellI))
++                    {
++                        ownedCC.append(cellI);
++                    }
+                 }
++                occupancyOwnedCollisionCells_.transfer(ownedCC);
++            }
++            else
++            {
++                occupancyOwnedCollisionCells_ = occupancyCollisionCells_;
+             }
+-            occupancyOwnedCollisionCells_.transfer(ownedCC);
+-        }
+-        else
+-        {
+-            occupancyOwnedCollisionCells_ = occupancyCollisionCells_;
+         }
++        if (phase4Next_.diag) phase4Next_.scan += elapsedWallSeconds(scanStart);
+ 
+         buildOccReduceWall += elapsedWallSeconds(tBuildOccReduce0);
+ 
+@@ -1896,6 +2022,7 @@ void Foam::dsmcCloud::buildCellOccupancy()
+         return;
+     }
+ 
++    if (phase4Next_.parallelScan) ++phase4Next_.n4Fallback;
+     // mem24 S2b: serial path -- the legacy table is built here, so size it now
+     if (cellOccupancy_.size() != nCells)
+     {
+@@ -3977,7 +4104,7 @@ void Foam::dsmcCloud::addNewParcel
+     porousMeas().additionInteraction(*pPtr, newParcel);
+ 
+     #ifdef _OPENMP
+-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
++    if (openmpEnabled_ && omp_in_parallel())
+     {
+         #pragma omp critical(dsmcAddParticle)
+         {
+@@ -4047,7 +4174,7 @@ void Foam::dsmcCloud::addNewStuckParcel
+     porousMeas().additionInteraction(p, newParcel);
+ 
+     #ifdef _OPENMP
+-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
++    if (openmpEnabled_ && omp_in_parallel())
+     {
+         #pragma omp critical(dsmcAddParticle)
+         {
+@@ -4179,6 +4306,7 @@ Foam::dsmcCloud::dsmcCloud
+         )
+     ),
+     controlDict_(t.controlDict()),
++    phase4Next_(controlDict_),
+     typeIdList_(particleProperties_.lookup("typeIdList")),
+     dsmcCoordinateSystem_(dsmcCoordinateSystem::New(t, mesh, *this)),
+     uniformDeltaT_(dsmcCoordinateSystem_->dtModel().uniformDeltaT()),
+@@ -4698,6 +4826,7 @@ Foam::dsmcCloud::dsmcCloud
+         )
+     ),
+     controlDict_(t.controlDict()),
++    phase4Next_(controlDict_),
+     typeIdList_(particleProperties_.lookup("typeIdList")),
+     dsmcCoordinateSystem_(dsmcCoordinateSystem::New(t, mesh, *this)),
+     uniformDeltaT_(dsmcCoordinateSystem_->dtModel().uniformDeltaT()),
+@@ -4901,6 +5030,7 @@ Foam::dsmcCloud::~dsmcCloud()
+         p.batched.fallback, p.batched.slackMaxB, replicatedMeshActive() ? replicatedMesh_->myRank() : 0);
+     movePhase3_->report(replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo(),
+         replicatedMeshActive() ? replicatedMesh_->nProcs() > 1 : Pstream::parRun());
++    p.phases.report(replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo());
+     cloudPhase2.erase(this);
+ }
+ 
+@@ -4922,12 +5052,28 @@ void Foam::dsmcCloud::evolve()
+     const steadyWallClock::time_point wallStart = steadyWallClock::now();
+     const scalar cpu0 = profileSummary_ ? mesh_.time().elapsedCpuTime() : 0.0;
+ 
++    ParallelPhases& phases = cloudPhase2.at(this).phases;
++    if (phases.enabled || phase4Next_.diag)
++    {
++        phases.active = true;
++        phases.start = phases.last = wallStart;
++    }
+     profileTimingActive_ = profileSummary_;
+ 
+     evolve_moveAndCollide();
++    phases.mark(phases.other);
++    const auto postStart = phases.last;
+     evolve_fields();
+ 
+     profileTimingActive_ = false;
++    if (phases.active)
++    {
++        phases.mark(phases.cellClean);
++        phases.full += std::chrono::duration<double>(phases.last-phases.start).count();
++        phases.post += std::chrono::duration<double>(phases.last-postStart).count();
++        ++phases.steps;
++        phases.active = false;
++    }
+ 
+     if (profileSummary_)
+     {
+@@ -4999,8 +5145,11 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+         beginMoveAppendCapture();
+     }
+ 
++    ParallelPhases& phases = cloudPhase2.at(this).phases;
++    phases.mark(phases.other);
+     controllers_.controlBeforeMove();
+     boundaries_.controlBeforeMove();
++    phases.mark(phases.beforeMove);
+ 
+     if (replicatedMeshActive() && replicatedMesh_->migrationCalls() == 0)
+     {
+@@ -5088,6 +5237,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+     memStage("step: after prepareOpenMPMoveMeshData / before move");
+ 
+     //scalar timer = mesh_.time().elapsedCpuTime();
++    phases.mark(phases.other);
+     const bool breakdown = movePhase3_->profile;
+     const auto moveWallStart = (profileSummary_ || breakdown)
+         ? steadyWallClock::now() : steadyWallClock::time_point();
+@@ -5130,9 +5280,12 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+         profileMoveWall_ += moveWall;
+         profileMoveCpu_ += mesh_.time().elapsedCpuTime() - moveCpuStart;
+     }
++    phases.mark(phases.move);
+     memStage("step: after move");
+     //Info<< "move" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
+ 
++    phases.mark(phases.other);
++    bool deferCounts = false, regularMigration = false;
+     if (replicatedMeshActive())
+     {
+         if
+@@ -5150,6 +5303,8 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+             (
+                 dsmcReplicatedMesh::migrationProfileRegular
+             );
++            regularMigration = true;
++            if (phases.active) replicatedMesh_->markRegularMigration(true);
+             if (replicatedMeshDelayedReceive)
+             {
+                 replicatedMesh_->migrateBegin();
+@@ -5159,7 +5314,12 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+             {
+                 replicatedMesh_->migrateParticlesByCellOwner();
+             }
+-            replicatedMesh_->updateParticleCounts();
++            deferCounts = replicatedMesh_->deferRegularCounts();
++            if (!deferCounts)
++            {
++                replicatedMesh_->updateParticleCounts();
++                if (phases.active) replicatedMesh_->markRegularMigration(false);
++            }
+             replicatedMesh_->setMigrationProfileContext(oldMigrationContext);
+             if (!hasMoveOrderedParcels())
+             {
+@@ -5170,11 +5330,25 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+         replicatedMesh_->advanceStepCounter();
+     }
+ 
++    phases.mark(regularMigration ? phases.migration : phases.other);
+     memStage("step: after migration");
+ 
+     //- Update cell occupancy
+     //timer = mesh_.time().elapsedCpuTime();
++    phases.mark(phases.other);
+     buildCellOccupancy();
++    phases.mark(phases.build);
++    // Occupancy uses only local parcels and ownership. Neither count buffer
++    // is touched until the wait, before electrons, weighting or any DLB.
++    if (deferCounts)
++    {
++        const label savedContext = replicatedMesh_->migrationProfileContext();
++        replicatedMesh_->setMigrationProfileContext(dsmcReplicatedMesh::migrationProfileRegular);
++        replicatedMesh_->updateParticleCounts();
++        replicatedMesh_->setMigrationProfileContext(savedContext);
++        if (phases.active) replicatedMesh_->markRegularMigration(false);
++        phases.mark(phases.migration);
++    }
+     memStage("step: after buildCellOccupancy");
+     //Info<< "buildCellOccupancy" << tab << mesh_.time().elapsedCpuTime() - timer << " s " << endl;
+ 
+@@ -5200,6 +5374,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+ 
+     //- Calculate new velocities via stochastic collisions
+     //timer = mesh_.time().elapsedCpuTime();
++    phases.mark(phases.other);
+     const steadyWallClock::time_point collisionWallStart =
+         steadyWallClock::now();
+     const scalar collisionCpuStart =
+@@ -5224,6 +5399,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+         profileCollisionCpu_ +=
+             mesh_.time().elapsedCpuTime() - collisionCpuStart;
+     }
++    phases.mark(phases.collision);
+     memStage("step: after collisions");
+     //Info<< "collisions" << tab << mesh_.time().elapsedCpuTime() - timer << " s" << endl;
+ 
+@@ -5274,6 +5450,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+             buildCellOccupancy();
+         }
+ 
++        phases.mark(phases.other);
+         const label prevRebalances = replicatedMesh_->autoRebalanceCount();
+         replicatedMesh_->addEvolveTime
+         (
+@@ -5363,6 +5540,7 @@ void Foam::dsmcCloud::evolve_moveAndCollide()
+                 memProfileDlbVmaTags(replicatedMesh_->stepCounter());
+             }
+         }
++        phases.mark(phases.dlb);
+     }
+     memStage("step: after autoRebalance check");
+ 
+@@ -5403,7 +5581,9 @@ void Foam::dsmcCloud::evolve_fields()
+         }
+     };
+ 
++    ParallelPhases& phases = cloudPhase2.at(this).phases;
+     reactions_.outputData();
++    phases.mark(phases.reactions);
+     addDetailTimer(profilePostReactionsWall_, profilePostReactionsCpu_);
+ 
+     if
+@@ -5416,9 +5596,11 @@ void Foam::dsmcCloud::evolve_fields()
+         if (memProfileVmaTags_ && replicatedMeshActive() &&
+             dsmcMemProfile::step() == replicatedMesh_->stepCounter() &&
+             dsmcMemProfile::step() == 30) dsmcMemProfile::peak("calculateFields_end");
++        phases.mark(phases.calculate);
+         addDetailTimer(profilePostFieldCalcWall_, profilePostFieldCalcCpu_);
+ 
+         fields_.writeFields();
++        phases.mark(phases.write);
+         addDetailTimer(profilePostFieldWriteWall_, profilePostFieldWriteCpu_);
+     }
+     memStage("step: after fields calculate/write");
+@@ -5429,13 +5611,16 @@ void Foam::dsmcCloud::evolve_fields()
+ 
+     controllers_.calculateProps();
+     controllers_.outputResults();
++    phases.mark(phases.controllers);
+     addDetailTimer(profilePostControllersWall_, profilePostControllersCpu_);
+ 
+     boundaries_.calculateProps();
+     boundaries_.outputResults();
++    phases.mark(phases.boundaries);
+     addDetailTimer(profilePostBoundariesWall_, profilePostBoundariesCpu_);
+ 
+     boundaryMeas_.outputResults();
++    phases.mark(phases.measurements);
+     addDetailTimer(profilePostBoundaryMeasWall_, profilePostBoundaryMeasCpu_);
+     memStage("step: after controllers/boundaries/boundaryMeas output");
+ 
+@@ -5445,6 +5630,7 @@ void Foam::dsmcCloud::evolve_fields()
+     scalar cleanStageCpu0 = cleanCpu0;
+ 
+     trackingInfo_.clean();
++    phases.mark(phases.trackingClean);
+     if (detailTiming)
+     {
+         profilePostTrackingCleanWall_ +=
+@@ -5456,6 +5642,7 @@ void Foam::dsmcCloud::evolve_fields()
+     }
+ 
+     boundaryMeas_.clean();
++    phases.mark(phases.boundaryClean);
+     if (detailTiming)
+     {
+         profilePostBoundaryMeasCleanWall_ +=
+@@ -5644,7 +5831,7 @@ void Foam::dsmcCloud::recordMoveAppendedParcel(dsmcParcel* pPtr)
+     }
+ 
+     #ifdef _OPENMP
+-    if (openmpEnabled_ && openmpMoveEnabled_ && omp_in_parallel())
++    if (openmpEnabled_ && omp_in_parallel())
+     {
+         #pragma omp critical(moveAppendedParcelsAppend)
+         {
+@@ -5852,6 +6039,44 @@ double Foam::dsmcCloud::cumulativeCollisionCandidates() const
+ 
+ void Foam::dsmcCloud::printProfileSummary() const
+ {
++    if (replicatedMeshActive()) replicatedMesh_->refreshMigrationCounts();
++
++    const Phase4Next& x = phase4Next_;
++    const int rank = replicatedMeshActive() ? replicatedMesh_->myRank() : Pstream::myProcNo();
++    std::fprintf(stdout, "Phase4Next summary: rank=%d mask=N1:%d,N2:%d,N3:%d,N4:%d,N5:%d,D1:%d"
++        " n1Skip=%lld n1Refresh=%lld n2Hit=%lld n2Miss=%lld n2Fallback=%lld"
++        " n3Hit=%lld n3Fallback=%lld n4Hit=%lld n4Fallback=%lld"
++        " n5Hit=%lld n5Parcels=%lld n5Fallback=%lld\n",
++        rank, x.lazyCounts, x.fluxCache, x.faceBlocks, x.parallelScan, x.batchId, x.diag,
++        x.n1Skip, x.n1Refresh, x.n2Hit, x.n2Miss, x.n2Fallback,
++        x.n3Hit, x.n3Fallback, x.n4Hit, x.n4Fallback,
++        x.n5Hit, x.n5Parcels, x.n5Fallback);
++    if (x.diag)
++    {
++        const ParallelPhases& p = cloudPhase2.at(this).phases;
++        double peak = 0, sum = 0;
++        for (double seconds : x.directThreadSeconds)
++        {
++            peak = max(peak, seconds);
++            sum += seconds;
++        }
++        for (const auto& c : x.checkpoints)
++        {
++            std::fprintf(stdout, "Phase4Next checkpoint: rank=%d step=%d"
++                " preBarrierA=%.17g midMig=%.17g postBarrier=%.17g\n",
++                rank, c.step, c.pre, c.mid, c.post);
++        }
++        std::fprintf(stdout, "Phase4Next diag: rank=%d steps=%lld"
++            " preBarrierA=%.17g midMig=%.17g postBarrier=%.17g"
++            " unpackParcels=%lld unpackChunks=%lld unpackNsPerParcel=%.17g"
++            " n5Hit=%lld n5Fallback=%lld field_directActiveCells=%lld"
++            " field_directThreadMax=%.17g field_directThreadMean=%.17g n4Scan=%.17g\n",
++            rank, p.steps, p.beforeMove + p.move, x.midMig, p.build + p.collision + p.post,
++            x.inbound, x.chunks, x.inbound ? 1e9*x.unpack/x.inbound : 0,
++            x.n5Hit, x.n5Fallback, x.directCells, peak,
++            x.directThreadSeconds.empty() ? 0 : sum/x.directThreadSeconds.size(), x.scan);
++    }
++
+     std::int64_t totals[] = {unifyMoveOccInputs_, unifyMoveReleases_, unifyDlbOccInputs_, unifyZeroDelCopies_};
+     if (replicatedMeshActive() || Pstream::parRun())
+     {
+@@ -6549,6 +6774,16 @@ Foam::label Foam::dsmcCloud::nTerminalOutputs()
+ 
+ void Foam::dsmcCloud::info()
+ {
++    if (phase4Next_.diag)
++    {
++        const ParallelPhases& p = cloudPhase2.at(this).phases;
++        phase4Next_.checkpoints.push_back
++        ({
++            mesh_.time().timeIndex(), p.beforeMove + p.move,
++            phase4Next_.midMig, p.build + p.collision + p.post
++        });
++    }
++
+     // memory_opt.md section 19: 64-bit global parcel count.  The
+     // "> VSMALL" guard below must see the true value; a wrapped 32-bit
+     // sum silently dropped the stuck/energy lines.
+diff --git a/src/lagrangian/dsmc/clouds/dsmcCloud.H b/src/lagrangian/dsmc/clouds/dsmcCloud.H
+index 40e5119e..b21948ce 100644
+--- a/src/lagrangian/dsmc/clouds/dsmcCloud.H
++++ b/src/lagrangian/dsmc/clouds/dsmcCloud.H
+@@ -130,6 +130,29 @@ class dsmcCloud
+ :
+     public Cloud<dsmcParcel>
+ {
++public:
++    // One set of rank-local counters shared by all patches and fields.
++    struct Phase4Next
++    {
++        explicit Phase4Next(const dictionary& dict);
++        const bool lazyCounts, fluxCache, faceBlocks, parallelScan, batchId, diag;
++        long long n1Skip = 0, n1Refresh = 0;
++        long long n2Hit = 0, n2Miss = 0, n2Fallback = 0;
++        long long n3Hit = 0, n3Fallback = 0, n4Hit = 0, n4Fallback = 0;
++        long long n5Hit = 0, n5Parcels = 0, n5Fallback = 0;
++        long long inbound = 0, chunks = 0, directCells = 0;
++        double midMig = 0, unpack = 0, scan = 0;
++        std::vector<double> directThreadSeconds;
++        struct Checkpoint
++        {
++            label step;
++            double pre, mid, post;
++        };
++        std::vector<Checkpoint> checkpoints;
++    };
++
++    Phase4Next& phase4Next() const { return phase4Next_; }
++
+ 
+ private:
+ 
+@@ -147,6 +170,7 @@ private:
+ 
+         //- Dictionary of simulation properties
+         dictionary controlDict_;
++        mutable Phase4Next phase4Next_;
+ 
+         //- A list of unique instances of molecule types in the
+         //  simulation.  The position of an entry in the list maps to
+diff --git a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C
+index e19fb0f6..d42d21b9 100644
+--- a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C
++++ b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.C
+@@ -1005,6 +1005,66 @@ namespace
+     typedef std::function<void(const Foam::label, dsmcVolCellColumn&)>
+         dsmcVolDirectSink;
+ 
++    #ifdef _OPENMP
++    // occupancyActiveCells is ascending. Its starting offsets are already a
++    // prefix sum of parcel counts, even when there are gaps of empty cells.
++    // Cut at the nearest cell boundary, never within a cell. Repeated cuts
++    // (e.g. one very large cell) give an empty range to the intervening thread.
++    template<class SampleCell>
++    inline void sampleCellRange
++    (
++        const label count,
++        const UList<label>* active,
++        const labelList* offsets,
++        const bool balance,
++        bool* balanced,
++        const SampleCell& sample,
++        double* threadSeconds, int& actualThreads
++    )
++    {
++        const int team = omp_get_num_threads();
++        const int tid = omp_get_thread_num();
++        using Clock = std::chrono::steady_clock;
++        const auto start = threadSeconds ? Clock::now() : Clock::time_point();
++        const auto record = [&]()
++        {
++            if (!tid) actualThreads = team;
++            threadSeconds[tid] += std::chrono::duration<double>(Clock::now() - start).count();
++        };
++        if (!balance || team < 2 || count < 2)
++        {
++            #pragma omp for schedule(static) nowait
++            for (label i = 0; i < count; ++i) sample(i);
++            if (threadSeconds) record();
++            #pragma omp barrier
++            return;
++        }
++
++        if (!tid && balanced) *balanced = true;
++        const auto cut = [&](const int part) -> label
++        {
++            if (!part) return 0;
++            if (part == team) return count;
++            const std::int64_t total = offsets->last();
++            const label target = (total/team)*part + (total%team)*part/team;
++            label lo = 0, hi = count;
++            while (lo < hi)
++            {
++                const label mid = lo + (hi - lo)/2;
++                const label c = (*active)[mid];
++                if ((*offsets)[c+1] - target <= target - (*offsets)[c])
++                    lo = mid + 1;
++                else
++                    hi = mid;
++            }
++            return lo;
++        };
++        const label begin = cut(tid), end = cut(tid + 1);
++        for (label i = begin; i < end; ++i) sample(i);
++        if (threadSeconds) record();
++    }
++    #endif
++
+     struct dsmcVolSharedSampleCache
+     {
+         struct BuildProfile
+@@ -1608,7 +1668,9 @@ namespace
+             // array is allocated, cleared, written or read; every finished
+             // cell is handed to the sink (OpenMP cell loops only: the
+             // caller guarantees cloud.openmpEnabled())
+-            const dsmcVolDirectSink* directSink = nullptr
++            const dsmcVolDirectSink* directSink = nullptr,
++            const bool balanceDirect = false,
++            bool* balanced = nullptr
+         )
+         {
+             const bool direct = (directSink != nullptr);
+@@ -2240,6 +2302,19 @@ namespace
+             #ifdef _OPENMP
+             if (cloud.openmpEnabled())
+             {
++                auto& stats = cloud.phase4Next();
++                std::vector<double> seconds;
++                int actualThreads = 0;
++                if (direct && stats.diag)
++                {
++                    stats.directCells += cloud.occupancyActiveCells().size();
++                    seconds.resize(omp_get_max_threads(), 0.0);
++                }
++                double* const timings = seconds.empty() ? nullptr : seconds.data();
++                const bool balance =
++                    balanceDirect && direct && useFlatOccupancy
++                 && occupancyCellOffsetsPtr->first() == 0
++                 && occupancyCellOffsetsPtr->last() > 0;
+                 const bool baseVibFastPath =
+                     needVibrational
+                  && !needElectronic
+@@ -2286,8 +2361,7 @@ namespace
+                         const label loopSize =
+                             activeCellsPtr ? activeCellsPtr->size() : nCells;
+ 
+-                        #pragma omp for schedule(static)
+-                        for (label activeI = 0; activeI < loopSize; ++activeI)
++                        const auto sampleCell = [&](const label activeI)
+                         {
+                             const label celli =
+                                 activeCellsPtr ? (*activeCellsPtr)[activeI] : activeI;
+@@ -2477,7 +2551,12 @@ namespace
+ 	                            }
+ 
+ 	                            nActiveTypes = 0;
+-	                        }
++	                        };
++                        sampleCellRange
++                        (
++                            loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
++                            balance, balanced, sampleCell, timings, actualThreads
++                        );
+ 
+ 	                        if (doDetailedProfile)
+ 	                        {
+@@ -2589,8 +2668,7 @@ namespace
+                     const label loopSize =
+                         activeCellsPtr ? activeCellsPtr->size() : nCells;
+ 
+-                    #pragma omp for schedule(static)
+-                    for (label activeI = 0; activeI < loopSize; ++activeI)
++                    const auto sampleCell = [&](const label activeI)
+                     {
+                         const label celli =
+                             activeCellsPtr ? (*activeCellsPtr)[activeI] : activeI;
+@@ -2698,7 +2776,12 @@ namespace
+                             activeTypes,
+                             direct ? &column : nullptr
+                         );
+-                    }
++                    };
++                    sampleCellRange
++                    (
++                        loopSize, activeCellsPtr, occupancyCellOffsetsPtr,
++                        balance, balanced, sampleCell, timings, actualThreads
++                    );
+ 
+                     if (doDetailedProfile)
+                     {
+@@ -2709,6 +2792,12 @@ namespace
+                     }
+                 }
+                 }
++                if (timings)
++                {
++                    auto& totals = stats.directThreadSeconds;
++                    if (int(totals.size()) < actualThreads) totals.resize(actualThreads, 0.0);
++                    for (int tid = 0; tid < actualThreads; ++tid) totals[tid] += seconds[tid];
++                }
+             }
+             else
+             #endif
+@@ -3164,6 +3253,10 @@ dsmcVolFields::dsmcVolFields
+         controlDict.lookupOrDefault<bool>("profileSummary", true);
+     profileDetailEnabled_ =
+         controlDict.lookupOrDefault<bool>("profileDetail", false);
++    profileParallelPhases_ =
++        controlDict.lookupOrDefault<bool>("profileParallelPhases", false);
++    balanceDirectSampling_ =
++        controlDict.lookupOrDefault<bool>("openmpDirectSamplingBalance", false);
+ }
+ 
+ 
+@@ -6594,6 +6687,48 @@ void dsmcVolFields::releaseOutputFields()
+ }
+ 
+ 
++void dsmcVolFields::rebuildSampledBoundaryPatches()
++{
++    sampledFaceBlocks_.clear();
++    DynamicList<label> sampledPatchIds(mesh_.boundaryMesh().size());
++    forAll(mesh_.boundaryMesh(), patchi)
++    {
++        const polyPatch& patch = mesh_.boundaryMesh()[patchi];
++        const word& patchType = patch.type();
++
++        if
++        (
++            patch.size()
++         && patchType != "processor"
++         && patchType != "empty"
++         && patchType != "symmetry"
++         && patchType != "wedge"
++        )
++        {
++            sampledPatchIds.append(patchi);
++        }
++    }
++
++    sampledPatchIds.shrink();
++    sampledBoundaryPatches_.setSize(sampledPatchIds.size());
++    forAll(sampledPatchIds, i)
++    {
++        sampledBoundaryPatches_[i] = sampledPatchIds[i];
++        if (cloud_.phase4Next().faceBlocks)
++        {
++            const label patch = sampledPatchIds[i];
++            const label n = mesh_.boundaryMesh()[patch].size();
++            for (label first = 0; first < n; )
++            {
++                const label end = first + min(label(1024), n - first);
++                sampledFaceBlocks_.append(FaceBlock{patch, first, end});
++                first = end;
++            }
++        }
++    }
++}
++
++
+ void dsmcVolFields::createField()
+ {
+     dsmcMemProfile::mark("dsmcVolFields createField: entry (after ctor incl. constructOutputFields)");
+@@ -6776,31 +6911,7 @@ void dsmcVolFields::createField()
+         }
+     }
+ 
+-    DynamicList<label> sampledPatchIds(nPatches);
+-    forAll(mesh_.boundaryMesh(), patchi)
+-    {
+-        const polyPatch& patch = mesh_.boundaryMesh()[patchi];
+-        const word& patchType = patch.type();
+-
+-        if
+-        (
+-            patch.size()
+-         && patchType != "processor"
+-         && patchType != "empty"
+-         && patchType != "symmetry"
+-         && patchType != "wedge"
+-        )
+-        {
+-            sampledPatchIds.append(patchi);
+-        }
+-    }
+-
+-    sampledPatchIds.shrink();
+-    sampledBoundaryPatches_.setSize(sampledPatchIds.size());
+-    forAll(sampledPatchIds, i)
+-    {
+-        sampledBoundaryPatches_[i] = sampledPatchIds[i];
+-    }
++    rebuildSampledBoundaryPatches();
+ 
+     calculateWallUnitVectors();
+ 
+@@ -7126,6 +7237,7 @@ void dsmcVolFields::calculateField()
+     const scalar kB = physicoChemical::k.value();
+     const scalar NAvo = physicoChemical::NA.value();
+     const bool doProfile = profileDetailEnabled_;
++    const bool phaseTiming = doProfile || profileParallelPhases_;
+ 
+     auto wallClockNow = []()
+     {
+@@ -7140,6 +7252,28 @@ void dsmcVolFields::calculateField()
+         };
+ 
+     ++profileCalls_;
++    const auto reportPhases = [&]()
++    {
++        if
++        (
++            profileParallelPhases_
++         && (profileCalls_ == 1 || time_.time().value() >= time_.time().endTime().value() - SMALL)
++        )
++        {
++            std::fprintf
++            (
++                stdout,
++                "Phase4 field rank=%d field=%s calls=%lld directCalls=%llu hits=%llu"
++                " parcels=%llu direct_s=%.17g cells_s=%.17g boundary_s=%.17g output_s=%.17g\n",
++                int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                fieldName_.c_str(), static_cast<long long>(profileCalls_),
++                directCalls_, balancedCalls_, directParcels_, directSeconds_,
++                double(profileCellReduceWallTime_), double(profileBoundaryAccumWallTime_),
++                double(profileOutputTimeWallTime_)
++            );
++            std::fflush(stdout);
++        }
++    };
+     
+     // outfields (memory_opt.md 27.4): an output step builds the output
+     // fields now (they are written after this call by the solver and then
+@@ -7315,8 +7449,9 @@ void dsmcVolFields::calculateField()
+             if (directSample)
+             {
+                 const auto directStart =
+-                    doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
++                    phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
+                 dsmcVolSharedSampleCache::BuildProfile directProfile;
++                bool balanced = false;
+ 
+                 const bool singleSpeciesField = (speciesIds_.size() == 1);
+                 const label onlyTypeId =
+@@ -7590,9 +7725,19 @@ void dsmcVolFields::calculateField()
+                     needHeatFluxShearStress,
+                     doProfile ? &directProfile : nullptr,
+                     profileDetailEnabled_,
+-                    &directSink
++                    &directSink,
++                    balanceDirectSampling_ && useOpenMPSampling,
++                    profileParallelPhases_ ? &balanced : nullptr
+                 );
+ 
++                if (profileParallelPhases_)
++                {
++                    directSeconds_ += wallSeconds(directStart, wallClockNow());
++                    ++directCalls_;
++                    balancedCalls_ += balanced;
++                    directParcels_ += cloud_.hasOccupancyOrderedParcels()
++                        ? cloud_.occupancyOrderedParcels().size() : cloud_.size();
++                }
+                 dsmcMemProfile::stageMark("dsmcVolFields calculateField: after direct sampling (no shared sample cache)");
+ 
+                 if (doProfile)
+@@ -7961,7 +8106,7 @@ void dsmcVolFields::calculateField()
+ 
+             //- Loop over all cells
+             const auto cellReduceStart =
+-                doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
++                phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
+             const UList<label>* reduceCellsPtr =
+                 cloud_.replicatedMeshActive()
+               ? static_cast<const UList<label>*>(&cloud_.replicatedMesh().myCells())
+@@ -8051,7 +8196,7 @@ void dsmcVolFields::calculateField()
+             }
+             #endif
+ 
+-            if (doProfile)
++            if (phaseTiming)
+             {
+                 profileCellReduceWallTime_ +=
+                     wallSeconds(cellReduceStart, wallClockNow());
+@@ -8059,83 +8204,114 @@ void dsmcVolFields::calculateField()
+ 
+             //- Obtain boundary measurements
+             const auto boundaryAccumStart =
+-                doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
++                phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
+             const boundaryMeasurements& boundaryFlux =
+                 cloud_.boundaryFluxMeasurements();
+             // Wall hits are recorded on the rank where the move occurs;
+             // migration to the cell owner happens only after the move.
+             // Accumulate every local face here and apply ownership only when
+             // processor output is selected below.
+-            forAll(speciesIds_, i)
++            const auto accumulate = [&](label i, label j, label first, label end)
+             {
+                 const label spId = speciesIds_[i];
++                for (label k = first; k < end; ++k)
++                {
++                    rhoNBF_[j][k] +=
++                        boundaryFlux.speciesRhoNBF(spId, j, k);
++                    rhoMBF_[j][k] +=
++                        boundaryFlux.speciesRhoMBF(spId, j, k);
++                    linearKEBF_[j][k] +=
++                        boundaryFlux.speciesLinearKEBF(spId, j, k);
++                    momentumBF_[j][k] +=
++                        boundaryFlux.speciesMomentumBF(spId, j, k);
++                    ErotBF_[j][k] +=
++                        boundaryFlux.speciesErotBF(spId, j, k);
++                    zetaRotBF_[j][k] +=
++                        boundaryFlux.speciesZetaRotBF(spId, j, k);
++                    rhoNIntBF_[j][k] +=
++                        boundaryFlux.speciesRhoNIntBF(spId, j, k);
++                    rhoNElecBF_[j][k] +=
++                        boundaryFlux.speciesRhoNElecBF(spId, j, k);
++                    qBF_[j][k] +=
++                        boundaryFlux.speciesqBF(spId, j, k);
++                    fDBF_[j][k] +=
++                        boundaryFlux.speciesfDBF(spId, j, k);
++
++                    speciesRhoNBF_[i][j][k] +=
++                        boundaryFlux.speciesRhoNBF(spId, j, k);
++                    speciesEvibBF_[i][j][k] +=
++                        boundaryFlux.speciesEvibBF(spId, j, k);
++                    speciesEelecBF_[i][j][k] +=
++                        boundaryFlux.speciesEelecBF(spId, j, k);
++                    speciesMccBF_[i][j][k] +=
++                        boundaryFlux.speciesMccBF(spId, j, k);
++                }
++            };
++            const auto accumulateMode =
++                [&](label i, label mod, label j, label first, label end)
++            {
++                const label spId = speciesIds_[i];
++                for (label k = first; k < end; ++k)
++                {
++                    speciesEvibModBF_[i][mod][j][k] +=
++                        boundaryFlux.speciesEvibModBF(spId, mod, j, k);
++                }
++            };
+ 
+-                // Boundary accumulation is per-face disjoint (each face's
+-                // slots are written only here) and the boundaryFlux
+-                // accessors are const reads — OMP over the sampled patches
+-                // (§8.6).
+-                const label nSampledPatches = sampledBoundaryPatches_.size();
+-                #ifdef _OPENMP
+-                #pragma omp parallel for schedule(dynamic)
+-                #endif
+-                for (label patchi = 0; patchi < nSampledPatches; ++patchi)
++            auto& next = cloud_.phase4Next();
++            #ifdef _OPENMP
++            if (next.faceBlocks && cloud_.openmpEnabled()
++                && cloud_.ompNumThreads() > 1 && sampledFaceBlocks_.size())
++            {
++                ++next.n3Hit;
++                const label nBlocks = sampledFaceBlocks_.size();
++                #pragma omp parallel num_threads(cloud_.ompNumThreads())
+                 {
+-                    const label j = sampledBoundaryPatches_[patchi];
+-                    const label nFaces = mesh_.boundaryMesh()[j].size();
+-                    for (label facei = 0; facei < nFaces; ++facei)
++                    #pragma omp for schedule(static)
++                    for (label b = 0; b < nBlocks; ++b)
+                     {
+-                        const label k = facei;
+-                        rhoNBF_[j][k] +=
+-                            boundaryFlux.speciesRhoNBF(spId, j, k);
+-                        rhoMBF_[j][k] +=
+-                            boundaryFlux.speciesRhoMBF(spId, j, k);
+-                        linearKEBF_[j][k] +=
+-                            boundaryFlux.speciesLinearKEBF(spId, j, k);
+-                        momentumBF_[j][k] +=
+-                            boundaryFlux.speciesMomentumBF(spId, j, k);
+-                        ErotBF_[j][k] +=
+-                            boundaryFlux.speciesErotBF(spId, j, k);
+-                        zetaRotBF_[j][k] +=
+-                            boundaryFlux.speciesZetaRotBF(spId, j, k);
+-                        rhoNIntBF_[j][k] +=
+-                            boundaryFlux.speciesRhoNIntBF(spId, j, k);
+-                        rhoNElecBF_[j][k] +=
+-                            boundaryFlux.speciesRhoNElecBF(spId, j, k);
+-                        qBF_[j][k] +=
+-                            boundaryFlux.speciesqBF(spId, j, k);
+-                        fDBF_[j][k] +=
+-                            boundaryFlux.speciesfDBF(spId, j, k);
+-                        
+-                        speciesRhoNBF_[i][j][k] +=
+-                            boundaryFlux.speciesRhoNBF(spId, j, k);
+-                        speciesEvibBF_[i][j][k] +=
+-                            boundaryFlux.speciesEvibBF(spId, j, k);
+-                        speciesEelecBF_[i][j][k] +=
+-                            boundaryFlux.speciesEelecBF(spId, j, k);
+-                        speciesMccBF_[i][j][k] +=
+-                            boundaryFlux.speciesMccBF(spId, j, k);
++                        const FaceBlock block = sampledFaceBlocks_[b];
++                        forAll(speciesIds_, i)
++                        {
++                            accumulate(i, block.patch, block.begin, block.end);
++                            forAll(speciesEvibModBF_[i], mod)
++                            {
++                                accumulateMode(i, mod, block.patch, block.begin, block.end);
++                            }
++                        }
+                     }
+                 }
+-
+-                forAll(speciesEvibModBF_[i], mod)
++            }
++            else
++            #endif
++            {
++                if (next.faceBlocks) ++next.n3Fallback;
++                const label nPatches = sampledBoundaryPatches_.size();
++                forAll(speciesIds_, i)
+                 {
+                     #ifdef _OPENMP
+                     #pragma omp parallel for schedule(dynamic)
+                     #endif
+-                    for (label patchi = 0; patchi < nSampledPatches; ++patchi)
++                    for (label p = 0; p < nPatches; ++p)
+                     {
+-                        const label j = sampledBoundaryPatches_[patchi];
+-                        const label nFaces = mesh_.boundaryMesh()[j].size();
+-                        for (label facei = 0; facei < nFaces; ++facei)
++                        const label j = sampledBoundaryPatches_[p];
++                        accumulate(i, j, 0, mesh_.boundaryMesh()[j].size());
++                    }
++                    forAll(speciesEvibModBF_[i], mod)
++                    {
++                        #ifdef _OPENMP
++                        #pragma omp parallel for schedule(dynamic)
++                        #endif
++                        for (label p = 0; p < nPatches; ++p)
+                         {
+-                            speciesEvibModBF_[i][mod][j][facei] +=
+-                                boundaryFlux.speciesEvibModBF(spId, mod, j, facei);
++                            const label j = sampledBoundaryPatches_[p];
++                            accumulateMode(i, mod, j, 0, mesh_.boundaryMesh()[j].size());
+                         }
+                     }
+                 }
+             }
+ 
+-            if (doProfile)
++            if (phaseTiming)
+             {
+                 profileBoundaryAccumWallTime_ +=
+                     wallSeconds(boundaryAccumStart, wallClockNow());
+@@ -8150,7 +8326,7 @@ void dsmcVolFields::calculateField()
+     if (time_.time().outputTime())
+     {
+         const auto outputTimeStart =
+-            doProfile ? wallClockNow() : std::chrono::steady_clock::time_point();
++            phaseTiming ? wallClockNow() : std::chrono::steady_clock::time_point();
+         const scalar nAvTimeSteps = nTimeSteps_;
+ 
+         if (nAvTimeSteps <= SMALL)
+@@ -8164,6 +8340,11 @@ void dsmcVolFields::calculateField()
+                     << fieldName_ << '.' << endl;
+             }
+ 
++            if (profileParallelPhases_)
++            {
++                profileOutputTimeWallTime_ += wallSeconds(outputTimeStart, wallClockNow());
++                reportPhases();
++            }
+             return;
+         }
+ 
+@@ -10245,13 +10426,15 @@ void dsmcVolFields::calculateField()
+             }
+         }
+ 
+-        if (doProfile)
++        if (phaseTiming)
+         {
+             profileOutputTimeWallTime_ +=
+                 wallSeconds(outputTimeStart, wallClockNow());
+         }
+     }
+ 
++    reportPhases();
++
+     if
+     (
+         profileDetailEnabled_
+@@ -10610,6 +10793,8 @@ void dsmcVolFields::resetField()
+             boundaryCells_[j][k] = patch.faceCells()[k];
+         }
+     }
++
++    rebuildSampledBoundaryPatches();
+ }
+ 
+ 
+diff --git a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H
+index 028c5423..13f6acb5 100644
+--- a/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H
++++ b/src/lagrangian/dsmc/macroscopicProperties/derived/combined/dsmcVolFields/dsmcVolFields.H
+@@ -222,6 +222,8 @@ protected:
+         
+         List<labelList> boundaryCells_;
+         labelList sampledBoundaryPatches_;
++        struct FaceBlock { label patch, begin, end; };
++        DynamicList<FaceBlock> sampledFaceBlocks_;
+         List<List<scalarField>> dsmcSpeciesEvibModCum_;
+         List<scalarField> dsmcSpeciesEelecCum_;
+         List<scalarField> dsmcNSpeciesCum_;
+@@ -301,6 +303,12 @@ protected:
+         bool forceMomentReferenceGeometryCached_;
+         bool profileSummaryEnabled_;
+         bool profileDetailEnabled_;
++        bool profileParallelPhases_ = false;
++        bool balanceDirectSampling_ = false;
++        unsigned long long directCalls_ = 0;
++        unsigned long long balancedCalls_ = 0;
++        unsigned long long directParcels_ = 0;
++        double directSeconds_ = 0;
+         scalar profileSampleAccumWallTime_;
+         scalar profileSharedCacheBuildWallTime_;
+         scalar profileSharedCacheAllocateWallTime_;
+@@ -564,6 +572,8 @@ protected:
+             return dsmcN_.valid();
+         }
+ 
++        void rebuildSampledBoundaryPatches();
++
+         void calculateWallUnitVectors();
+ 
+         void updateOwnedBoundaryFaces();
+diff --git a/src/lagrangian/dsmc/parcels/dsmcParcel.C b/src/lagrangian/dsmc/parcels/dsmcParcel.C
+index 7e07f399..454b440d 100644
+--- a/src/lagrangian/dsmc/parcels/dsmcParcel.C
++++ b/src/lagrangian/dsmc/parcels/dsmcParcel.C
+@@ -32,6 +32,7 @@ License
+ #include <cstring>
+ #include <atomic>
+ #include <mutex>
++#include <memory>
+ #include <new>
+ #include <algorithm>
+ #include <cmath>
+@@ -208,8 +209,8 @@ void Foam::dsmcParcel::setVibLevel(label mode, label value)
+ // parcels are carved from ::malloc'd chunks; freed slots are recycled
+ // through an intrusive free list stored in the slot itself (the first
+ // pointer-sized word, always overwritten by the next construction).
+-// Thread safety: a per-thread arena avoids locking on the hot path; the
+-// OMP thread number keys the arena.  MPI ranks never share memory.
++// The global arena is locked on magazine transfers. Rebuilds run at
++// serial points with no concurrent allocation or deletion.
+ namespace Foam
+ {
+ 
+@@ -242,6 +243,17 @@ private:
+     };
+ 
+     FreeSlot* freeList_;
++
++    // Optional mirror of a prefix of the intrusive list. The newest
++    // returned pointer is at (next - 1) mod capacity. Overwriting the
++    // oldest entries only shortens the indexed prefix. No slots are held
++    // back from ordinary allocation, trim or compaction.
++    static constexpr size_t indexCapacity_ = 1u << 17;
++    static constexpr size_t indexMask_ = indexCapacity_ - 1;
++    std::unique_ptr<void*[]> inflowIndex_;
++    size_t indexNext_ = 0, indexed_ = 0;
++    bool indexRequested_ = false;
++
+     DynamicList<void*> blocks_;
+     // memory_opt.md 22b.C: 1 = block obtained with mmap (can be returned
+     // with munmap), 0 = std::malloc (default: unchanged production path)
+@@ -260,6 +272,7 @@ private:
+ 
+     void allocateBlock()
+     {
++        discardInflowIndex();
+         const size_t blockBytes = slotSize_*blockParcels_;
+         void* mem = nullptr;
+         char mapped = 0;
+@@ -480,6 +493,7 @@ public:
+     // trimmedBlocks/freeSlotsAfter.
+     void trim(const double retainFraction, dsmcArenaStats& st)
+     {
++        discardInflowIndex();
+         const auto t0 = std::chrono::steady_clock::now();
+         std::vector<BlockRef> sorted;
+         std::vector<label> freeCount;
+@@ -662,6 +676,7 @@ public:
+         void** targets
+     )
+     {
++        discardInflowIndex();
+         std::vector<BlockRef> sorted;
+         std::vector<label> freeCount;
+         std::vector<unsigned char> freeMap;
+@@ -723,6 +738,7 @@ public:
+     // blocks on the free list again.  Their blocks are then completely free.
+     void compactRelease(void* const* oldSlots, const long long n)
+     {
++        discardInflowIndex();
+         for (long long i = 0; i < n; ++i)
+         {
+             deallocate(oldSlots[i]);
+@@ -1090,6 +1106,7 @@ public:
+         void** targets
+     )
+     {
++        discardInflowIndex();
+         (void)plan;
+         const label nB = cSorted_.size();
+         if (nB == 0 || cIsE_.size() != size_t(nB))
+@@ -1142,6 +1159,7 @@ public:
+         const bool verify
+     )
+     {
++        discardInflowIndex();
+         (void)nMoved;
+         const auto t0 = std::chrono::steady_clock::now();
+         const label nB = cSorted_.size();
+@@ -1254,6 +1272,87 @@ public:
+         return ok;
+     }
+ 
++    // Under the arena lock or at a serial point. All non-magazine
++    // mutations discard the prefix before touching the list.
++    void discardInflowIndex()
++    {
++        indexed_ = indexNext_ = 0;
++    }
++
++    // Called immediately after the usual full delete magazine and its
++    // triggering extra slot have been linked, under the same lock.
++    void indexReturns(const dsmcParcelMagazine& magazine, void* extra)
++    {
++        if (!inflowIndex_) return;
++        size_t next = indexNext_;
++        for (int i = 0; i < magazine.n; ++i)
++        {
++            inflowIndex_[next] = magazine.slots[i];
++            next = (next + 1) & indexMask_;
++        }
++        inflowIndex_[next] = extra;
++        indexNext_ = (next + 1) & indexMask_;
++        indexed_ += magazine.n + 1;
++        if (indexed_ > indexCapacity_) indexed_ = indexCapacity_;
++    }
++
++    // Same 64 hand-outs as allocate() in a loop, including the order
++    // in which operator new will subsequently pop the magazine.
++    bool refill(dsmcParcelMagazine& magazine, const bool bulk)
++    {
++        constexpr size_t n = dsmcParcelMagazine::capacity;
++        if (bulk && !indexRequested_)
++        {
++            // At most 1 MiB on 64-bit ranks, only after an eligible
++            // inflow batch. Allocation failure keeps the list path.
++            indexRequested_ = true;
++            inflowIndex_.reset(new (std::nothrow) void*[indexCapacity_]);
++        }
++
++        // Require the successor too, so no cold link has to be loaded.
++        const bool indexed = bulk && indexed_ > n;
++        if (indexed)
++        {
++            for (size_t i = 0; i < n; ++i)
++            {
++                magazine.slots[i] = inflowIndex_[(indexNext_ - 1 - i) & indexMask_];
++            }
++            FreeSlot* next = static_cast<FreeSlot*>
++            (
++                inflowIndex_[(indexNext_ - 1 - n) & indexMask_]
++            );
++            #ifdef FULLDEBUG
++            FreeSlot* check = freeList_;
++            for (size_t i = 0; i < n; ++i)
++            {
++                if (!check || check != magazine.slots[i])
++                {
++                    FatalErrorInFunction << "Inflow slot order mismatch" << exit(FatalError);
++                }
++                check = check->next_;
++            }
++            if (next != check)
++            {
++                FatalErrorInFunction << "Inflow list head mismatch" << exit(FatalError);
++            }
++            #endif
++            freeList_ = next;
++            inUse_ += n;
++        }
++        else
++        {
++            for (size_t i = 0; i < n; ++i) magazine.slots[i] = allocate();
++        }
++        // Ordinary refills also remove exactly this prefix. A block
++        // allocation in the loop may already have invalidated it.
++        if (indexed_)
++        {
++            indexNext_ = (indexNext_ - n) & indexMask_;
++            indexed_ = indexed_ > n ? indexed_ - n : 0;
++        }
++        return indexed;
++    }
++
+     void* allocate()
+     {
+         if (!freeList_)
+@@ -2116,11 +2215,11 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
+ }
+ 
+ 
+-Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
+-(
+-    const polyMesh& mesh,
+-    const TransferData& td
+-){
++namespace Foam
++{
++static void validateTransferModes(const dsmcParcel::TransferData& td)
++{
++    const label maxVibModes = dsmcParcel::maxVibModes;
+     // A2: the vibrational levels live inside the parcel, so the record's
+     // levels are handed to the constructor as a view of the POD (no scratch
+     // list, no allocation; §34.3/§36.3 history: the former thread-local
+@@ -2137,6 +2236,41 @@ Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
+     label seen = dsmcVibMaxModes_.load();
+     while (seen < td.nVibModes && !dsmcVibMaxModes_.compare_exchange_weak(seen, td.nVibModes)) {}
+ 
++}
++
++
++dsmcParcel::dsmcParcel
++(
++    const polyMesh& mesh, const TransferData& td,
++    label origProc, label origId
++)
++:
++    particle
++    (
++        mesh, vector(td.position[0], td.position[1], td.position[2]),
++        td.celli, td.tetFacei, td.tetPti, origProc, origId
++    ),
++    U_(td.U[0], td.U[1], td.U[2]),
++    ERot_(td.ERot),
++    ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
++{
++    validateTransferModes(td);
++    setRWF(td.RWF);
++    setELevel(td.ELevel);
++    setTypeId(td.typeId);
++    setNewParcel(td.newParcel);
++    setClassification(td.classification);
++    setVibLevel(UList<label>(const_cast<label*>(td.vibLevel), td.nVibModes));
++}
++}
++
++
++Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
++(
++    const polyMesh& mesh,
++    const TransferData& td
++){
++    validateTransferModes(td);
+     return new dsmcParcel
+     (
+         mesh,
+@@ -2253,6 +2387,7 @@ void dsmcFlushMyMagazines()
+ {
+     Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
+     Foam::dsmcParcelArena::lockArena();
++    arena.discardInflowIndex();
+     dsmcParcelMagazine* mags[2] = {&dsmcMagazineNew_, &dsmcMagazineDel_};
+     for (int m = 0; m < 2; ++m)
+     {
+@@ -2547,6 +2682,63 @@ long long Foam::dsmcParcel::arenaBlockBytes()
+ }
+ 
+ 
++namespace
++{
++inline bool refillParcelMagazine(dsmcParcelMagazine& magazine, const bool bulk)
++{
++    #ifdef _OPENMP
++    const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
++    #else
++    const int ompTid = 0;
++    #endif
++    magazine.tid =
++    (
++        ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
++    );
++
++    Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
++    Foam::dsmcParcelArena::lockArena();
++    const bool indexed = arena.refill(magazine, bulk);
++    Foam::dsmcParcelArena::unlockArena();
++    magazine.n = magazine.capacity;
++
++    // §36.4: count the batch here — per-thread, outside the lock.
++    dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
++    ++dsmcAllocRefills_[magazine.tid].v;
++    return indexed;
++}
++}
++
++
++void Foam::dsmcParcel::allocateInflowSlots
++(
++    dsmcParcel** slots,
++    const label count,
++    label& refills,
++    label& indexedRefills
++)
++{
++    refills = indexedRefills = 0;
++    dsmcParcelMagazine& magazine = dsmcMagazineNew_;
++    label pos = 0;
++    while (pos < count)
++    {
++        if (!magazine.n)
++        {
++            indexedRefills += refillParcelMagazine(magazine, true);
++            ++refills;
++        }
++        const label take = min(count - pos, label(magazine.n));
++        for (label i = 0; i < take; ++i)
++        {
++            slots[pos + i] = static_cast<dsmcParcel*>(magazine.slots[magazine.n - 1 - i]);
++        }
++        magazine.n -= take;
++        pos += take;
++    }
++}
++
++
+ void* Foam::dsmcParcel::operator new(size_t sz)
+ {
+     if (sz != dsmcParcelArena::slotSize_)
+@@ -2575,28 +2767,7 @@ void* Foam::dsmcParcel::operator new(size_t sz)
+     dsmcParcelMagazine& magazine = dsmcMagazineNew_;
+     if (magazine.n == 0)
+     {
+-        #ifdef _OPENMP
+-        const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
+-        #else
+-        const int ompTid = 0;
+-        #endif
+-        magazine.tid =
+-        (
+-            ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
+-        );
+-
+-        dsmcParcelArena& arena = dsmcParcelArena::globalArena();
+-        dsmcParcelArena::lockArena();
+-        for (label i = 0; i < magazine.capacity; ++i)
+-        {
+-            magazine.slots[i] = arena.allocate();
+-        }
+-        dsmcParcelArena::unlockArena();
+-        magazine.n = magazine.capacity;
+-
+-        // §36.4: count the batch here — per-thread, outside the lock.
+-        dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
+-        ++dsmcAllocRefills_[magazine.tid].v;
++        refillParcelMagazine(magazine, false);
+     }
+     return magazine.slots[--magazine.n];
+ }
+@@ -2633,6 +2804,7 @@ void Foam::dsmcParcel::operator delete(void* ptr) noexcept
+         arena.deallocate(magazine.slots[i]);
+     }
+     arena.deallocate(ptr);
++    arena.indexReturns(magazine, ptr);
+     dsmcParcelArena::unlockArena();
+     magazine.n = 0;
+ }
+diff --git a/src/lagrangian/dsmc/parcels/dsmcParcel.H b/src/lagrangian/dsmc/parcels/dsmcParcel.H
+index 88d1b79a..4a275e9f 100644
+--- a/src/lagrangian/dsmc/parcels/dsmcParcel.H
++++ b/src/lagrangian/dsmc/parcels/dsmcParcel.H
+@@ -1305,6 +1305,42 @@ public:
+             const UList<label>& vibLevel
+         );
+ 
++        //- Ordered inflow only. Each origin must be reserved exactly once
++        //  from particleCount_ before any worker constructs its parcel.
++        struct InflowOrigin
++        {
++            label proc, id;
++        };
++
++        inline dsmcParcel
++        (
++            const polyMesh& mesh,
++            const vector& position,
++            const vector& U,
++            const scalar RWF,
++            const scalar ERot,
++            const label ELevel,
++            const label cellI,
++            const label tetFaceI,
++            const label tetPtI,
++            const label typeId,
++            const label newParcel,
++            const UList<label>& vibLevel,
++            const InflowOrigin origin
++        )
++        :
++            particle(mesh, position, cellI, tetFaceI, tetPtI, origin.proc, origin.id),
++            U_(U),
++            ERot_(ERot),
++            ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
++        {
++            setRWF(RWF);
++            setELevel(ELevel);
++            setTypeId(typeId);
++            setNewParcel(newParcel);
++            setVibLevel(vibLevel);
++        }
++
+         //- Skeleton parcel from position and cell for filtered initial
+         //  reads; tet data located on demand, field data assigned later
+         //  (readFieldsFiltered)
+@@ -1397,6 +1433,16 @@ public:
+     static void operator delete(void* ptr) noexcept;
+     static void operator delete(void* ptr, size_t) noexcept;
+ 
++    //- Master thread only. Reserve unconstructed base-size parcels in
++    //  operator new order. The caller must placement-construct them all.
++    static void allocateInflowSlots
++    (
++        dsmcParcel** slots,
++        const label count,
++        label& refills,
++        label& indexedRefills
++    );
++
+     // Member Functions
+ 
+         // Access
+@@ -1674,6 +1720,13 @@ public:
+                 label vibLevel[maxVibModes];
+             };
+ 
++            // Only for a validated flat chunk with a pre-reserved origin.
++            dsmcParcel
++            (
++                const polyMesh& mesh, const TransferData& td,
++                label origProc, label origId
++            );
++
+             void packTransfer(TransferData& td) const;
+ 
+             static dsmcParcel* unpackTransfer
+diff --git a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+index ae88d4e4..411f0f61 100644
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+@@ -75,14 +75,96 @@ void takeBatchedMoveOrderedParcels(dsmcCloud&, DynamicList<dsmcParcel*>&);
+ 
+ namespace
+ {
++    struct RegularSync
++    {
++        double size = 0, ext = 0, wait = 0, counts = 0, post = 0;
++        double countWait = 0, unpack = 0, append = 0, scan = 0;
++        long long asyncCalls = 0;
++    };
++
++    struct ExtOverlap
++    {
++        long long calls = 0, classified = 0, localExtended = 0, globalExtended = 0;
++        double post = 0, work = 0, wait = 0, exposed = 0;
++    };
++
+     struct MeshPhase2
+     {
+         explicit MeshPhase2(const dictionary& dict)
+         :
+             localClassify(dict.lookupOrDefault<bool>("replicatedMeshMigLocalClassifyCounts", false)),
+-            indexedReceive(dict.lookupOrDefault<bool>("replicatedMeshMigIndexedReceive", false))
+-        {}
+-        bool localClassify, indexedReceive;
++            indexedReceive(dict.lookupOrDefault<bool>("replicatedMeshMigIndexedReceive", false)),
++            adaptive(dict.lookupOrDefault<bool>("replicatedMeshMigAdaptiveUnpack", false)),
++            overlap(dict.lookupOrDefault<bool>("replicatedMeshMigOverlapCounts", false)),
++            overlapExt(dict.lookupOrDefault<bool>("replicatedMeshMigOverlapExtCheck", false)),
++            grain(adaptive ? dict.lookupOrDefault<label>("replicatedMeshMigUnpackGrain", 256) : 256),
++            initialCost(dict.lookupOrDefault<bool>("replicatedMeshInitialBoundaryCost", false)),
++            dlbCost(dict.lookupOrDefault<bool>("replicatedMeshDLBBoundaryCost", false))
++        {
++            if (grain <= 0)
++                FatalErrorInFunction << "replicatedMeshMigUnpackGrain must be positive"
++                    << exit(FatalError);
++        }
++        RegularSync sync;
++        ExtOverlap ext;
++        bool localClassify, indexedReceive, adaptive, overlap, overlapExt;
++        label grain;
++        bool initialCost, dlbCost;
++        scalar inletExtra = 0, wallExtra = 0;
++        std::vector<unsigned char> tags;
++        long long unpackHits = 0, unpackFallback = 0, serialChunks = 0;
++        long long overlapHits = 0, overlapFallback = 0;
++        long long initialHits = 0, initialFallback = 0, dlbHits = 0, dlbFallback = 0;
++        label inletCells = 0, wallCells = 0;
++
++        // Global cell ids, independent of current ownership and ParMETIS
++        // slice. One byte per cell, allocated only for the opt-in model.
++        // Use the actual model bindings set in the boundary constructors.
++        void markBoundaries(const fvMesh& mesh, dsmcCloud& cloud)
++        {
++            if (!initialCost && !dlbCost) return;
++            const dictionary& dict = mesh.time().controlDict();
++            inletExtra = dict.lookupOrDefault<scalar>("replicatedMeshInletCostExtra", 1);
++            wallExtra = dict.lookupOrDefault<scalar>("replicatedMeshWallCostExtra", 1);
++            if (!std::isfinite(inletExtra) || !std::isfinite(wallExtra)
++                || inletExtra < 0 || wallExtra < 0
++                || inletExtra > std::numeric_limits<scalar>::max() - wallExtra)
++                FatalErrorInFunction << "Boundary cost extras must be finite and nonnegative"
++                    << exit(FatalError);
++            if (!isA<staticFvMesh>(mesh)) return;
++            tags.assign(mesh.nCells(), 0);
++            auto mark = [&](label patch, unsigned char mask, label& count)
++            {
++                if (patch < 0 || patch >= mesh.boundaryMesh().size()) return;
++                const auto& faces = mesh.boundaryMesh()[patch];
++                const auto& owner = mesh.faceOwner();
++                forAll(faces, i)
++                {
++                    unsigned char& tag = tags[owner[faces.start()+i]];
++                    if (!(tag & mask)) ++count;
++                    tag |= mask;
++                }
++            };
++            const auto& general = cloud.boundaries().generalBoundaryModels();
++            forAll(general, i)
++                if (general[i].valid() && general[i]().type() == "dsmcFreeStreamInflowPatch")
++                    mark(general[i]().patchId(), 1, inletCells);
++            const auto& patches = cloud.boundaries().patchBoundaryModels();
++            forAll(patches, i)
++                if (patches[i].valid() && patches[i]().type() == "dsmcDiffuseWallPatch")
++                    mark(patches[i]().patchId(), 2, wallCells);
++        }
++
++        bool hasBoundaryCost() const
++        {
++            return (inletCells && inletExtra > 0) || (wallCells && wallExtra > 0);
++        }
++
++        scalar factor(label cell) const
++        {
++            const unsigned char tag = tags[cell];
++            return 1 + ((tag & 1) ? inletExtra : 0) + ((tag & 2) ? wallExtra : 0);
++        }
+         long long classifyHits = 0, recvChunks = 0, deleteBatches = 0;
+     };
+     std::map<const dsmcReplicatedMesh*, MeshPhase2> meshPhase2;
+@@ -154,11 +236,6 @@ static inline void dsmcForceMeshCells(const fvMesh& mesh)
+     if (&mesh != cloudCellFaces::boundMesh) (void)mesh.cells();
+ }
+ 
+-// §34.5: pending particle-count gather posted at the migration tail and
+-// completed by updateParticleCounts().  File-static: zero header change.
+-MPI_Request dsmcCountsReq_ = MPI_REQUEST_NULL;
+-bool dsmcCountsPosted_ = false;
+-
+ // §35 P0: same-rank regular-migration stage accumulators.  Each is
+ // accumulated PER RANK and gathered into the report's per-rank table so
+ // the stages are addable on one rank (no cross-rank phase-max mixing).
+@@ -342,6 +419,40 @@ static label checkedMpiByteCount
+ }
+ 
+ 
++static void checkUnpackIdCapacity(const label base, const std::int64_t n)
++{
++    if (base < 0 || n < 0 || n > std::int64_t(labelMax) - base)
++    {
++        FatalErrorInFunction
++            << "Invalid flat unpack ID capacity, base=" << base
++            << " count=" << n << " limit=" << labelMax
++            << abort(FatalError);
++    }
++}
++
++
++#ifdef _OPENMP
++// Called on the receiving thread after byte validation and before the
++// worker fork. Check and commit the same counter value even on CAS retry.
++static label reserveUnpackIds(const std::int64_t n)
++{
++    label base = __atomic_load_n(&particle::particleCount_, __ATOMIC_RELAXED);
++    for (;;)
++    {
++        checkUnpackIdCapacity(base, n);
++        if (__atomic_compare_exchange_n
++            (
++                &particle::particleCount_, &base, label(base + n), false,
++                __ATOMIC_RELAXED, __ATOMIC_RELAXED
++            ))
++        {
++            return base;
++        }
++    }
++}
++#endif
++
++
+ static void checkMpiCall(int rc, const char* route, label peer)
+ {
+     if (rc != MPI_SUCCESS)
+@@ -682,12 +793,47 @@ dsmcReplicatedMesh::dsmcReplicatedMesh(dsmcCloud& cloud, const fvMesh& mesh)
+     processorWriteDecompVersion_(-1),
+     processorWriteMeshInstance_(word::null)
+ {
++    profileParallelPhases_ = mesh.time().controlDict().lookupOrDefault<bool>
++        ("profileParallelPhases", false);
+     meshPhase2.emplace(this, MeshPhase2(mesh.time().controlDict()));
+ }
+ 
+ 
+ dsmcReplicatedMesh::~dsmcReplicatedMesh()
+ {
++    if (profileParallelPhases_)
++    {
++        const RegularSync& s = meshPhase2.at(this).sync;
++        std::fprintf(stdout, "Phase4 sync: rank=%d sizeExchange=%.17g"
++            " extCheck=%.17g extScan=%.17g wait=%.17g countUpdate=%.17g"
++            " countPost=%.17g countWait=%.17g unpack=%.17g append=%.17g"
++            " asyncCalls=%lld\n", int(myRank_), s.size, s.ext, s.scan, s.wait,
++            s.counts, s.post, s.countWait, s.unpack, s.append, s.asyncCalls);
++        // Step scope is the solver's setLastStepWallTime interval, including
++        // work outside evolve(). Keep the existing trigger's wait definition.
++        std::fprintf(stdout, "Phase4 work: rank=%d steps=%lld stepWall=%.17g"
++            " stepWait=%.17g effectiveWork=%.17g\n", int(myRank_), phaseSteps_,
++            phaseWall_, phaseWait_, phaseWork_);
++        if (meshPhase2.at(this).overlapExt)
++        {
++            const ExtOverlap& e = meshPhase2.at(this).ext;
++            std::fprintf(stdout, "Phase4 extOverlap: rank=%d calls=%lld classified=%lld"
++                " fallback=%lld localExtended=%lld globalExtended=%lld post=%.17g"
++                " work=%.17g wait=%.17g exposed=%.17g\n", int(myRank_), e.calls,
++                e.classified, e.calls - e.classified, e.localExtended, e.globalExtended,
++                e.post, e.work, e.wait, e.exposed);
++        }
++    }
++    const MeshPhase2& p = meshPhase2.at(this);
++    if (profileParallelPhases_ || p.adaptive || p.overlap || p.initialCost || p.dlbCost)
++    {
++        std::fprintf(stdout, "Phase4 opt summary: rank=%d inletCells=%d wallCells=%d"
++            " initialHits=%lld initialFallback=%lld dlbHits=%lld dlbFallback=%lld"
++            " unpackHits=%lld unpackFallback=%lld overlapHits=%lld overlapFallback=%lld"
++            " serialChunks=%lld\n", int(myRank_), int(p.inletCells), int(p.wallCells),
++            p.initialHits, p.initialFallback, p.dlbHits, p.dlbFallback,
++            p.unpackHits, p.unpackFallback, p.overlapHits, p.overlapFallback, p.serialChunks);
++    }
+     meshPhase2.erase(this);
+     if (cloudCellFaces::offsets == &cellFaceOffsets_)
+     {
+@@ -1160,6 +1306,14 @@ void dsmcReplicatedMesh::computeCellOwnerScotch()
+     (
+         "replicatedMeshInitialNodeMemoryBalance", false
+     );
++    MeshPhase2& phase4 = meshPhase2.at(this);
++    const bool initialBoundary = phase4.initialCost && volumeWeights
++        && !nodeMemBalance && phase4.hasBoundaryCost();
++    if (phase4.initialCost)
++    {
++        if (initialBoundary) ++phase4.initialHits;
++        else ++phase4.initialFallback;
++    }
+     if (nodeMemBalance && !volumeWeights)
+     {
+         FatalErrorInFunction
+@@ -1306,7 +1460,7 @@ void dsmcReplicatedMesh::computeCellOwnerScotch()
+             const auto start = std::chrono::steady_clock::now();
+             const bool volumeDiagnostics = volumeWeights;
+             const scalarField* volumes = nullptr;
+-            long double totalVolume = 0;
++            long double totalVolume = 0, weightedVolume = 0;
+             if (status == METIS_OK && volumeDiagnostics)
+             {
+                 volumes = &mesh_.cellVolumes();
+@@ -1321,8 +1475,11 @@ void dsmcReplicatedMesh::computeCellOwnerScotch()
+                         break;
+                     }
+                     totalVolume += volume;
++                    if (initialBoundary)
++                        weightedVolume += static_cast<long double>(volume)*phase4.factor(cellI);
+                 }
+-                if (!std::isfinite(totalVolume) || totalVolume <= 0)
++                if (!std::isfinite(totalVolume) || totalVolume <= 0
++                    || (initialBoundary && (!std::isfinite(weightedVolume) || weightedVolume <= 0)))
+                 {
+                     status = METIS_ERROR_INPUT;
+                 }
+@@ -1338,8 +1495,10 @@ void dsmcReplicatedMesh::computeCellOwnerScotch()
+                 {
+                     // Reserve one unit per vertex. Floor each fractional
+                     // share to keep the aggregate within METIS's idx_t.
+-                    const long double increment =
+-                        ((*volumes)[cellI]/totalVolume)*budget;
++                    const long double increment = initialBoundary
++                        ? (static_cast<long double>((*volumes)[cellI])
++                           *phase4.factor(cellI)/weightedVolume)*budget
++                        : ((*volumes)[cellI]/totalVolume)*budget;
+                     const std::int64_t weight = 1 + std::int64_t(increment);
+                     weightSum += weight;
+                     if (weightSum > idxMax)
+@@ -1958,6 +2117,8 @@ void dsmcReplicatedMesh::initialize()
+ 
+     if (nProcs_ < 2)
+     {
++        MeshPhase2& p = meshPhase2.at(this);
++        if (p.initialCost) ++p.initialFallback;
+         cellOwner_ = 0;
+         myCells_.setSize(mesh_.nCells());
+         for (label cellI=0; cellI<mesh_.nCells(); ++cellI) myCells_.append(cellI);
+@@ -2002,7 +2163,11 @@ void dsmcReplicatedMesh::initialize()
+         dsmcMeshPageShare::shareCsr(mesh_,dict);
+         cloudCellFaces::audit(mesh_,"before shadow validation");
+     }
++    MeshPhase2& phase4 = meshPhase2.at(this);
++    phase4.markBoundaries(mesh_, cloud_);
+     computeCellOwnerScotch();
++    if (!phase4.dlbCost || !phase4.hasBoundaryCost())
++        std::vector<unsigned char>().swap(phase4.tags);
+     cloudCellFaces::audit(mesh_,"computeCellOwnerScotch");
+     dsmcMemProfile::mark("RM initialize: after computeCellOwnerScotch (decomposition)", cloud_.size());
+     rebuildMyCells();
+@@ -2221,6 +2386,35 @@ void dsmcReplicatedMesh::initialize()
+     useFlatTransfer_ =
+         mesh_.time().controlDict().lookupOrDefault<bool>
+         ("replicatedMeshFlatTransfer", true);
++    // Even a rank with no outbound particles must agree on the collective.
++    // Validate all protocol switches in the same startup collective.
++    int flags[] =
++    {
++        int(useFlatTransfer_), int(phase4.overlapExt),
++        int(cloud_.phase4Next().lazyCounts), int(phase4.overlap)
++    };
++    checkMpiCall
++    (
++        MPI_Allreduce(MPI_IN_PLACE, flags, 4, MPI_INT, MPI_SUM, MPI_COMM_WORLD),
++        "migration-protocol", -1
++    );
++    if ((flags[0] && flags[0] != nProcs_) || (flags[1] && flags[1] != nProcs_))
++    {
++        FatalErrorInFunction << "All ranks must agree on replicatedMeshFlatTransfer"
++            << " and replicatedMeshMigOverlapExtCheck" << abort(FatalError);
++    }
++    if
++    (
++        (flags[2] && flags[2] != nProcs_)
++     || (flags[3] && flags[3] != nProcs_)
++     || (flags[2] && flags[3])
++    )
++    {
++        FatalErrorInFunction
++            << "replicatedMeshLazyParticleCounts and replicatedMeshMigOverlapCounts"
++            << " must agree across ranks and cannot both be enabled"
++            << abort(FatalError);
++    }
+     Info<< "Replicated mesh: flatTransfer=" << useFlatTransfer_
+         << " found=" << mesh_.time().controlDict().found("replicatedMeshFlatTransfer")
+         << endl;
+@@ -2972,6 +3166,7 @@ bool dsmcReplicatedMesh::restoreProcessorCheckpoint()
+ 
+     cloud_.reBuildCellOccupancy();
+     localParticleCount_ = cloud_.size();
++    if (cloud_.phase4Next().lazyCounts) saveMigrationCount();
+     MPI_Allgather
+     (
+         &localParticleCount_,
+@@ -3358,6 +3553,15 @@ dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart
+     );
+ 
+     const bool integral = workFeedbackK_ && workFeedbackMode_ == "integralScale";
++    MeshPhase2& phase4 = meshPhase2.at(this);
++    const bool dlbBoundary = phase4.dlbCost && integral
++        && cellCostMode_ != "weighted" && phase4.hasBoundaryCost()
++        && phase4.tags.size() == std::size_t(nCells);
++    if (phase4.dlbCost)
++    {
++        if (dlbBoundary) ++phase4.dlbHits;
++        else ++phase4.dlbFallback;
++    }
+     scalarList xTrial(workFeedbackLogScale_);
+     scalarList multipliers(nProcs_, scalar(1));
+     List<scalar> workFeedbackKR(nProcs_, scalar(cellWeightK_));
+@@ -3390,6 +3594,13 @@ dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart
+             wSum += wR[r];
+         }
+         const scalar wMean = wSum / nProcs_;
++        if (profileParallelPhases_)
++        {
++            std::fprintf(stdout, "Phase4 feedback: rank=%d step=%d work=%.17g"
++                " mean=%.17g delta=%.17g spread=%.17g\n", int(myRank_),
++                int(stepCounter_), double(wR[myRank_]), double(wMean),
++                double(wR[myRank_] - wMean), double(max(wR) - min(wR)));
++        }
+         if (integral)
+         {
+             if (wMean > SMALL)
+@@ -3607,7 +3818,16 @@ dsmcReplicatedMesh::reassignByParMetisAdaptiveRepart
+         const label owner = cellOwner_[cell];
+         const bool haveOwner = owner >= 0 && owner < nProcs_;
+         if (integral)
+-            return positiveWeight((haveOwner ? multipliers[owner] : 1)*(scalar(dlbCellWeightK) + w));
++        {
++            const scalar base = (haveOwner ? multipliers[owner] : 1)*(scalar(dlbCellWeightK) + w);
++            // Same formula for the local vertex slice and reconstructed
++            // full vector. The global int64 sum/scale guards below still apply.
++            if (!dlbBoundary) return positiveWeight(base);
++            const scalar factor = phase4.factor(cell);
++            // Saturate before the multiply, including with FOAM_SIGFPE.
++            if (base >= scalar(maxParMetisWeight)/factor) return maxParMetisWeight;
++            return positiveWeight(base*factor);
++        }
+         const scalar kR = workFeedbackK_ && haveOwner ? workFeedbackKR[owner] : scalar(dlbCellWeightK);
+         return idx_t(kR) + positiveWeight(w);
+     };
+@@ -5325,9 +5545,17 @@ void dsmcReplicatedMesh::autoRebalance()
+         }
+     }
+ 
++    // These are the same collective windows as the trigger below. Even a
++    // skipped/futile decision must see the pre-collision migration snapshot.
++    const bool checkCounts = forcedDLBSteps_.size()
++        ? forcedTriggered || sarEvalSteps_ >= sarSteps_
++        : (autoDLBTriggerMode_ == "legacyWindow"
++            ? ndecps_ % sarSteps_ == 0 : sarEvalSteps_ >= sarSteps_);
++    if (checkCounts) refreshMigrationCounts();
++
+     // Reuse the gathered counts for the particleMaxMin diagnostic.
+     scalar particleMaxMinMeas = -1.0;    // -1 = counts not available yet
+-    if (allParticleCounts_.size() == nProcs_)
++    if (checkCounts && allParticleCounts_.size() == nProcs_)
+     {
+         label maxParticles = 0;
+         label minParticles = labelMax;
+@@ -6957,14 +7185,15 @@ void dsmcReplicatedMesh::distributeInitialParticles()
+ static const List<dsmcParcel*>* migrationOccupancyInput
+ (
+     dsmcCloud& cloud,
+-    const bool maintainMoveOrdered
++    const bool maintainMoveOrdered,
++    const bool noteInput = true
+ )
+ {
+     if (maintainMoveOrdered && !cloud.hasMoveOrderedParcels()
+      && cloud.unifyMoveOccupancyView() && cloud.hasOccupancyOrderedParcels()
+      && cloud.occupancyOrderedParcels().size() == cloud.size())
+     {
+-        cloud.noteUnifyDlbOccInput();
++        if (noteInput) cloud.noteUnifyDlbOccInput();
+         return &cloud.occupancyOrderedParcels();
+     }
+     return nullptr;
+@@ -7598,25 +7827,39 @@ void dsmcReplicatedMesh::migrateParticlesBatched()
+     }
+ }
+ 
+-bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
++static int localExtendedTransfer
++(
++    const dsmcCloud& cloud,
++    const labelList& owners,
++    const label rank,
++    const bool gathering
++)
+ {
+-    dsmcLastExtAllreduceWall_ = 0.0;
+-    int local = 0;
+     if (dsmcParcel::extendedColdCount() != 0)
+     {
+-        forAllConstIter(Cloud<dsmcParcel>, cloud_, iter)
++        forAllConstIter(Cloud<dsmcParcel>, cloud, iter)
+         {
+-            if ((gathering ? myRank_ != 0 : cellOwner_[iter().cell()] != myRank_)
++            if ((gathering ? rank != 0 : owners[iter().cell()] != rank)
+                 && !iter().canPackFlat())
+             {
+-                local = 1;
+-                break;
++                return 1;
+             }
+         }
+     }
++    return 0;
++}
++
++bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
++{
++    dsmcLastExtAllreduceWall_ = 0.0;
++    int local = localExtendedTransfer(cloud_, cellOwner_, myRank_, gathering);
+     int global = 0;
+     const auto start = std::chrono::steady_clock::now();
+-    MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
++    checkMpiCall
++    (
++        MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD),
++        "extended-transfer", -1
++    );
+     dsmcLastExtAllreduceWall_ = std::chrono::duration<double>
+         (std::chrono::steady_clock::now() - start).count();
+     return global != 0;
+@@ -7749,12 +7992,172 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+     }
+     const auto tStart = std::chrono::steady_clock::now();
+ 
+-    const bool flat = useFlatTransfer_ && !needsExtendedTransfer();
+-    const auto tExtEnd = std::chrono::steady_clock::now();
+-    const scalar extAllreduceWall = useFlatTransfer_ ? scalar(dsmcLastExtAllreduceWall_) : 0;
++    using extClock = std::chrono::steady_clock;
++    using extSeconds = std::chrono::duration<double>;
++    MeshPhase2& phase2 = meshPhase2.at(this);
++    const bool regular = migrationProfileContext_ == migrationProfileRegular;
++    const bool overlapExt = useFlatTransfer_ && regular && phase2.overlapExt;
++    bool flat = false;
++    int local = 0, global = 0;
++    MPI_Request extRequest = MPI_REQUEST_NULL;
++    double extAllreduceWall = 0;
++    auto tExtEnd = tStart;
++    if (overlapExt)
++    {
++        // The request and both flags live through Wait. No rank may skip the
++        // collective on the basis of its local cold count, ordering or size.
++        local = localExtendedTransfer(cloud_, cellOwner_, myRank_, false);
++        const auto postStart = extClock::now();
++        checkMpiCall
++        (
++            MPI_Iallreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD, &extRequest),
++            "extended-transfer-post", -1
++        );
++        tExtEnd = extClock::now();
++        extAllreduceWall = extSeconds(tExtEnd - postStart).count();
++    }
++    else
++    {
++        flat = useFlatTransfer_ && !needsExtendedTransfer();
++        tExtEnd = extClock::now();
++        if (useFlatTransfer_) extAllreduceWall = dsmcLastExtAllreduceWall_;
++    }
++    if (profileParallelPhases_ && regular && useFlatTransfer_)
++    {
++        phase2.sync.scan += extSeconds(tExtEnd - tStart).count() - extAllreduceWall;
++    }
++
++    const bool maintainMoveOrdered =
++        cloud_.openmpEnabled()
++     && cloud_.openmpMoveEnabled()
++     && cloud_.ompNumThreads() > 1;
++    // Defer even the input diagnostic until the protocol is known.
++    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered, !overlapExt);
++    const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
++    const bool useOrderedTraversal = occ ||
++    (
++        maintainMoveOrdered && cloud_.hasMoveOrderedParcels()
++     && ordered.size() == cloud_.size()
++    );
++
++    bool preclassified = false;
++#ifdef _OPENMP
++    // Read-only classification. Keep the same logical slices for the pack
++    // pass even if OpenMP grants the two regions different team sizes.
++    const label moveThreads = max(cloud_.ompNumThreads(), label(1));
++    const labelList& orderedOffsets = cloud_.moveOrderedThreadOffsets();
++    const bool useOffsets = useOrderedTraversal && !occ && orderedOffsets.size() == moveThreads + 1
++        && orderedOffsets.first() == 0 && orderedOffsets.last() == ordered.size()
++        && std::is_sorted(orderedOffsets.begin(), orderedOffsets.end());
++    auto boundary = [&](label slice) -> label
++    {
++        return useOffsets ? orderedOffsets[slice]
++            : label(std::int64_t(slice)*ordered.size()/moveThreads);
++    };
++    List<labelList> threadDestinationCounts;
++    labelList threadKeptCounts, threadDeleteCounts;
++    auto releaseCounts = [&]()
++    {
++        threadDestinationCounts.clear();
++        threadKeptCounts.clear();
++        threadDeleteCounts.clear();
++    };
++    auto countOrdered = [&]()
++    {
++        threadDestinationCounts.setSize(moveThreads);
++        threadKeptCounts.setSize(moveThreads, 0);
++        threadDeleteCounts.setSize(moveThreads, 0);
++        for (label threadI = 0; threadI < moveThreads; ++threadI)
++        {
++            threadDestinationCounts[threadI].setSize(nProcs_, 0);
++        }
++
++        #pragma omp parallel num_threads(moveThreads)
++        {
++            const label team = omp_get_num_threads();
++            for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
++            {
++                const label begin = boundary(threadI);
++                const label end = boundary(threadI + 1);
++                labelList& destinationCounts =
++                    threadDestinationCounts[threadI];
++
++                if (phase2.localClassify)
++                {
++                    for (label i = begin; i < end; ++i)
++                    {
++                        ++destinationCounts[cellOwner_[ordered[i]->cell()]];
++                    }
++                    const label kept = destinationCounts[myRank_];
++                    threadKeptCounts[threadI] = kept;
++                    threadDeleteCounts[threadI] = (end-begin)-kept;
++                }
++                else
++                {
++                    for (label i = begin; i < end; ++i)
++                    {
++                        const label dstRank =
++                            cellOwner_[ordered[i]->cell()];
++                        ++destinationCounts[dstRank];
++                        if (dstRank == myRank_)
++                        {
++                            ++threadKeptCounts[threadI];
++                        }
++                        else
++                        {
++                            ++threadDeleteCounts[threadI];
++                        }
++                    }
++                }
++            }
++        }
++    };
++
++    if (overlapExt && useOrderedTraversal && moveThreads > 1 && ordered.size())
++    {
++        countOrdered();
++        preclassified = true;
++    }
++#endif
++    if (overlapExt)
++    {
++        // Finish on the calling thread before allocating flat payloads,
++        // packing, transferring ownership or selecting the stream protocol.
++        const auto waitStart = extClock::now();
++        checkMpiCall
++        (
++            MPI_Wait(&extRequest, MPI_STATUS_IGNORE),
++            "extended-transfer-wait", -1
++        );
++        const auto waitEnd = extClock::now();
++        flat = !global;
++        const double post = extAllreduceWall;
++        const double wait = extSeconds(waitEnd - waitStart).count();
++        extAllreduceWall += wait;
++        dsmcLastExtAllreduceWall_ = extAllreduceWall;
++        if (profileParallelPhases_)
++        {
++            ExtOverlap& e = phase2.ext;
++            ++e.calls;
++            e.classified += preclassified;
++            e.localExtended += local;
++            e.globalExtended += global;
++            e.post += post;
++            // Diagnostic subset of local classification, not MPI progress.
++            e.work += extSeconds(waitStart - tExtEnd).count();
++            e.wait += wait;
++            e.exposed += extAllreduceWall;
++        }
++        tExtEnd = waitEnd;
++        if (occ) cloud_.noteUnifyDlbOccInput();
++#ifdef _OPENMP
++        // Framed streams retain their original per-destination count pass.
++        if (!flat && preclassified) releaseCounts();
++#endif
++    }
++
+     if (flat)
+     {
+-        MeshPhase2& phase2 = meshPhase2.at(this);
+         const bool indexed = phase2.indexedReceive;
+         // ---- Flat POD transfer path ----
+         // §36.2: bounded, persistent migration buffers.  DynamicList
+@@ -7816,90 +8219,21 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         DynamicList<dsmcParcel*> kept(cloud_.size());
+         label nMigratedOut = 0;
+         label nRecv = 0;
+-        const bool maintainMoveOrdered =
+-            cloud_.openmpEnabled()
+-         && cloud_.openmpMoveEnabled()
+-         && cloud_.ompNumThreads() > 1;
+-        const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+-        const bool useOrderedTraversal = occ ||
+-        (
+-            maintainMoveOrdered
+-         && cloud_.hasMoveOrderedParcels()
+-         && cloud_.moveOrderedParcels().size() == cloud_.size()
+-        );
+-
+         // §35 P0: classify/count vs pack split (set in each branch).
+         std::chrono::steady_clock::time_point tClassifyEnd = tExtEnd;
+ 
+         if (useOrderedTraversal)
+         {
+ #ifdef _OPENMP
+-            const label moveThreads = max(cloud_.ompNumThreads(), label(1));
+-
+             if (moveThreads > 1)
+             {
+-                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+-                const labelList& orderedOffsets =
+-                    cloud_.moveOrderedThreadOffsets();
+-                const bool useOffsets = !occ && orderedOffsets.size() == moveThreads + 1
+-                    && orderedOffsets.first() == 0 && orderedOffsets.last() == ordered.size()
+-                    && std::is_sorted(orderedOffsets.begin(), orderedOffsets.end());
+-                auto boundary = [&](label slice) -> label
+-                {
+-                    return useOffsets ? orderedOffsets[slice]
+-                        : label(std::int64_t(slice)*ordered.size()/moveThreads);
+-                };
+-                List<labelList> threadDestinationCounts(moveThreads);
++                if (!preclassified) countOrdered();
+                 List<labelList> threadDestinationOffsets(moveThreads);
+-                labelList threadKeptCounts(moveThreads, 0);
+-                labelList threadDeleteCounts(moveThreads, 0);
+-
+                 for (label threadI = 0; threadI < moveThreads; ++threadI)
+                 {
+-                    threadDestinationCounts[threadI].setSize(nProcs_, 0);
+                     threadDestinationOffsets[threadI].setSize(nProcs_, 0);
+                 }
+ 
+-                #pragma omp parallel num_threads(moveThreads)
+-                {
+-                    const label team = omp_get_num_threads();
+-                    for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
+-                    {
+-                        const label begin = boundary(threadI);
+-                        const label end = boundary(threadI + 1);
+-                        labelList& destinationCounts =
+-                            threadDestinationCounts[threadI];
+-
+-                        if (phase2.localClassify)
+-                        {
+-                            for (label i = begin; i < end; ++i)
+-                            {
+-                                ++destinationCounts[cellOwner_[ordered[i]->cell()]];
+-                            }
+-                            const label kept = destinationCounts[myRank_];
+-                            threadKeptCounts[threadI] = kept;
+-                            threadDeleteCounts[threadI] = (end-begin)-kept;
+-                        }
+-                        else
+-                        {
+-                            for (label i = begin; i < end; ++i)
+-                            {
+-                                const label dstRank =
+-                                    cellOwner_[ordered[i]->cell()];
+-                                ++destinationCounts[dstRank];
+-                                if (dstRank == myRank_)
+-                                {
+-                                    ++threadKeptCounts[threadI];
+-                                }
+-                                else
+-                                {
+-                                    ++threadDeleteCounts[threadI];
+-                                }
+-                            }
+-                        }
+-                    }
+-                }
+-
+                 if (phase2.localClassify) ++phase2.classifyHits;
+                 labelList destinationCounts(nProcs_, 0);
+                 for (label threadI = 0; threadI < moveThreads; ++threadI)
+@@ -8005,12 +8339,11 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                         }
+                     }
+                 }
+-
++                releaseCounts();
+             }
+             else
+ #endif
+             {
+-                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+                 for (label i = 0; i < ordered.size(); ++i)
+                 {
+                     dsmcParcel& p = *ordered[i];
+@@ -8294,6 +8627,16 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 ).count();
+ 
+                 const label nChunk = label(postedRecords[completedSlot]);
++                // Recheck each completed chunk, including serial and short tails.
++                const bool batchIds = regular && indexed && cloud_.phase4Next().batchId;
++                if (batchIds)
++                {
++                    checkUnpackIdCapacity
++                    (
++                        __atomic_load_n(&particle::particleCount_, __ATOMIC_RELAXED),
++                        nChunk
++                    );
++                }
+                 ++stepChunks;
+                 ++dsmcMigChunkCount_;   // §35 P0
+                 const auto tChunkDeserializeStart =
+@@ -8305,10 +8648,40 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                     ++phase2.recvChunks;
+                 }
+                 dsmcParcel** const chunk = indexed ? kept.data()+base : received.data();
++                // Only change the worker count, never the source, slot,
++                // index or serial append order. Avoid ceil division overflow.
++                label workers = maintainMoveOrdered ? cloud_.ompNumThreads() : 1;
++                if (phase2.adaptive && migrationProfileContext_ == migrationProfileRegular)
++                {
++                    if (indexed && workers > 1 && nProcs_ > 1)
++                    {
++                        workers = min(workers, 1 + (nChunk - 1)/phase2.grain);
++                        ++phase2.unpackHits;
++                        if (workers == 1) ++phase2.serialChunks;
++                    }
++                    else ++phase2.unpackFallback;
++                }
+ #ifdef _OPENMP
+-                if (maintainMoveOrdered && cloud_.ompNumThreads() > 1)
++                if (batchIds && workers > 1 && nChunk >= 64)
+                 {
+-                    #pragma omp parallel for num_threads(cloud_.ompNumThreads()) schedule(static)
++                    const label first = reserveUnpackIds(nChunk);
++                    const label proc = Pstream::myProcNo();
++                    ++cloud_.phase4Next().n5Hit;
++                    cloud_.phase4Next().n5Parcels += nChunk;
++                    #pragma omp parallel for num_threads(workers) schedule(static)
++                    for (label j = 0; j < nChunk; ++j)
++                    {
++                        chunk[j] = new dsmcParcel
++                        (
++                            mesh_, recvChunks[completedSlot][j], proc, first + j
++                        );
++                    }
++                }
++                else if (workers > 1)
++                {
++                    if (regular && cloud_.phase4Next().batchId)
++                        ++cloud_.phase4Next().n5Fallback;
++                    #pragma omp parallel for num_threads(workers) schedule(static)
+                     for (label j = 0; j < nChunk; ++j)
+                     {
+                         chunk[j] = dsmcParcel::unpackTransfer
+@@ -8321,6 +8694,8 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+                 else
+ #endif
+                 {
++                    if (regular && cloud_.phase4Next().batchId)
++                        ++cloud_.phase4Next().n5Fallback;
+                     for (label j = 0; j < nChunk; ++j)
+                     {
+                         chunk[j] = dsmcParcel::unpackTransfer
+@@ -8411,6 +8786,13 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         const auto tTransferEnd = std::chrono::steady_clock::now();
+ 
+         // §35 P0: per-step sub-items (unpack/append ⊂ deser) and parcels.
++        if (regular && cloud_.phase4Next().diag)
++        {
++            auto& x = cloud_.phase4Next();
++            x.inbound += nRecv;
++            x.chunks += stepChunks;
++            x.unpack += chunkUnpackWall;
++        }
+         dsmcMigUnpackWall_ += double(chunkUnpackWall);
+         dsmcMigAppendWall_ += double(chunkAppendWall);
+         dsmcMigParcelsIn_ += double(nRecv);
+@@ -8421,7 +8803,17 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+         // updateParticleCounts() completes it.  (The async-finish path
+         // leaves the flag unset and updateParticleCounts falls back to
+         // the blocking gather — no overlap, no hazard.)
+-        postParticleCountsGather();
++        if (regular && cloud_.phase4Next().lazyCounts)
++        {
++            localParticleCount_ = cloud_.size();
++            saveMigrationCount();
++            skippedRegularPost_ = true;
++            ++cloud_.phase4Next().n1Skip;
++        }
++        else
++        {
++            postParticleCountsGather();
++        }
+ 
+         // §35 P0: moveOrdered rebuild / clear stage.
+         const auto tRebuild0 = std::chrono::steady_clock::now();
+@@ -8585,24 +8977,12 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+     DynamicList<dsmcParcel*> toDelete(cloud_.size() / 4);
+     DynamicList<dsmcParcel*> kept(cloud_.size());
+     label nMigratedOut = 0;
+-    const bool maintainMoveOrdered =
+-        cloud_.openmpEnabled()
+-     && cloud_.openmpMoveEnabled()
+-     && cloud_.ompNumThreads() > 1;
+-    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+-    const bool useOrderedTraversal = occ ||
+-    (
+-        maintainMoveOrdered
+-     && cloud_.hasMoveOrderedParcels()
+-     && cloud_.moveOrderedParcels().size() == cloud_.size()
+-    );
+ 
+     // clean N1: count records per destination first, then write the count
+     // header ahead of the framed records.
+     labelList nSendParcels(nProcs_, 0), ordinal(nProcs_, 0);
+     if (useOrderedTraversal)
+     {
+-        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+         forAll(ordered, i)
+         {
+             const label dstRank = cellOwner_[ordered[i]->cell()];
+@@ -8628,7 +9008,6 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+ 
+     if (useOrderedTraversal)
+     {
+-        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+         for (label i = 0; i < ordered.size(); ++i)
+         {
+             dsmcParcel& p = *ordered[i];
+@@ -8696,6 +9075,7 @@ void dsmcReplicatedMesh::migrateByOwner(bool /*outputFallback*/)
+     sendStreams.clear();
+ 
+     // ---- Phase 3: point-to-point exchange (no global sync) -------------------
++    if (regular && cloud_.phase4Next().batchId) ++cloud_.phase4Next().n5Fallback;
+     // For 2 ranks: single MPI_Sendrecv for sizes, then for data.
+     // For N ranks: Alltoall sizes then Isend/Irecv data.
+     label nRecv = 0;
+@@ -9035,6 +9415,16 @@ void dsmcReplicatedMesh::migrateBegin()
+ 
+     // Phase 3: non-blocking MPI exchange
+     asyncReqs_.clear();
++    RegularSync* sync = profileParallelPhases_
++        && migrationProfileContext_ == migrationProfileRegular
++        ? &meshPhase2.at(this).sync : nullptr;
++    if (sync) ++sync->asyncCalls;
++    std::chrono::steady_clock::time_point exchange;
++    auto sizeDone = [&]()
++    {
++        if (sync) sync->size += std::chrono::duration<double>
++            (std::chrono::steady_clock::now() - exchange).count();
++    };
+ 
+     if (nProcs_ == 2)
+     {
+@@ -9044,9 +9434,11 @@ void dsmcReplicatedMesh::migrateBegin()
+ 
+         // Exchange sizes (blocking — cheap)
+         label recvSize = 0;
++        if (sync) exchange = std::chrono::steady_clock::now();
+         MPI_Sendrecv(&sendSize, 1, MPI_INT, peer, 1,
+                      &recvSize, 1, MPI_INT, peer, 1,
+                      MPI_COMM_WORLD, MPI_STATUS_IGNORE);
++        sizeDone();
+ 
+         asyncRecvSize_ = recvSize;
+         asyncRecvBuf_.setSize(recvSize);
+@@ -9075,8 +9467,10 @@ void dsmcReplicatedMesh::migrateBegin()
+     {
+         // Multi-rank: exchange sizes via Alltoall, then Isend/Irecv
+         labelList recvSizes(nProcs_, 0);
++        if (sync) exchange = std::chrono::steady_clock::now();
+         MPI_Alltoall(sendSizes.data(), 1, MPI_INT,
+                      recvSizes.data(), 1, MPI_INT, MPI_COMM_WORLD);
++        sizeDone();
+ 
+         label totalRecvSize = 0;
+         for (label i = 0; i < nProcs_; ++i)
+@@ -9188,7 +9582,13 @@ void dsmcReplicatedMesh::migrateFinish()
+     if (asyncReqs_.size() > 0)
+     {
+         List<MPI_Status> statuses(asyncReqs_.size());
++        const bool measure = profileParallelPhases_
++            && migrationProfileContext_ == migrationProfileRegular;
++        std::chrono::steady_clock::time_point waited;
++        if (measure) waited = std::chrono::steady_clock::now();
+         const int rc = MPI_Waitall(asyncReqs_.size(), asyncReqs_.data(), statuses.data());
++        if (measure) meshPhase2.at(this).sync.wait += std::chrono::duration<double>
++            (std::chrono::steady_clock::now() - waited).count();
+         checkMpiWaitall(rc, statuses.data(), asyncReqs_.size(), "async");
+ 
+         if (asyncRecvSize_ > 0)
+@@ -9285,8 +9685,86 @@ void dsmcReplicatedMesh::migrateFinish()
+ // updateParticleCounts — Phase A
+ // ============================================================================
+ 
++// Snapshot deltas isolate regular migration from startup, DLB and output.
++// extCheck is within sizeExchange, countWait within countUpdate. countPost
++// is in the migration tail, outside countUpdate. Async sizes/waits are
++// measured separately because the legacy trigger does not charge them.
++void dsmcReplicatedMesh::markRegularMigration(bool begin)
++{
++    RegularSync& s = meshPhase2.at(this).sync;
++    const double sign = begin ? -1 : 1;
++    s.size += sign*migrationSizeExchangeWallTime_;
++    s.ext += sign*dsmcMigExtCheckWall_;
++    s.wait += sign*migrationWaitWallTime_;
++    s.counts += sign*updateParticleCountsWallTime_;
++    s.post += sign*dsmcMigUpcPostWall_;
++    s.countWait += sign*dsmcMigUpcWaitWall_;
++    if (cloud_.phase4Next().diag)
++    {
++        cloud_.phase4Next().midMig += sign*
++            (dsmcMigPackWall_ + dsmcMigUnpackWall_ + dsmcMigAppendWall_);
++    }
++    s.unpack += sign*dsmcMigUnpackWall_;
++    s.append += sign*dsmcMigAppendWall_;
++}
++
++
++bool dsmcReplicatedMesh::deferRegularCounts()
++{
++    MeshPhase2& p = meshPhase2.at(this);
++    // Only the synchronous flat path posts this request in regular
++    // migration. No count consumers or memory profiling in the overlap.
++    const bool eligible = active_ && nProcs_ > 1 && useFlatTransfer_
++        && migrationProfileContext_ == migrationProfileRegular
++        // migrateBegin() delegates to synchronous migration for flat data,
++        // including runs configured with replicatedMeshDelayedReceive.
++        && dsmcCountsPosted_ && !asyncMigrationPending_;
++    if (p.adaptive && !dsmcCountsPosted_ && !skippedRegularPost_) ++p.unpackFallback;
++    if (!p.overlap) return false;
++    if (!eligible || !p.indexedReceive || dsmcMemProfile::enabled())
++    {
++        ++p.overlapFallback;
++        return false;
++    }
++    ++p.overlapHits;
++    return true;
++}
++
++
++void dsmcReplicatedMesh::saveMigrationCount()
++{
++    lastPostMigrationLocalCount_ = localParticleCount_;
++    lastPostMigrationStep_ = mesh_.time().timeIndex();
++    lastPostMigrationPhase_ = migrationProfileContext_;
++    allParticleCounts_[myRank_] = localParticleCount_;
++}
++
++
++void dsmcReplicatedMesh::refreshMigrationCounts() const
++{
++    // Only the globally validated option gates this collective. Never
++    // sample cloud_.size() here: chemistry may already have run.
++    if (!cloud_.phase4Next().lazyCounts) return;
++    checkMpiCall
++    (
++        MPI_Allgather
++        (
++            &lastPostMigrationLocalCount_, 1, MPI_INT,
++            allParticleCounts_.data(), 1, MPI_INT, MPI_COMM_WORLD
++        ),
++        "migration-count-snapshot", -1
++    );
++    ++cloud_.phase4Next().n1Refresh;
++}
++
++
+ void dsmcReplicatedMesh::updateParticleCounts()
+ {
++    if (skippedRegularPost_)
++    {
++        skippedRegularPost_ = false;
++        return;
++    }
+     const auto tStart = std::chrono::steady_clock::now();
+     if (dsmcCountsPosted_)
+     {
+@@ -9308,6 +9786,9 @@ void dsmcReplicatedMesh::updateParticleCounts()
+         MPI_Allgather(&localParticleCount_, 1, MPI_INT,
+                       allParticleCounts_.data(), 1, MPI_INT, MPI_COMM_WORLD);
+     }
++    // Keep the exact eager snapshot for restart, output, owner changes
++    // and extended transfers, even if no regular migration follows.
++    if (cloud_.phase4Next().lazyCounts) saveMigrationCount();
+     updateParticleCountsWallTime_ += std::chrono::duration<scalar>
+     (
+         std::chrono::steady_clock::now() - tStart
+@@ -9328,15 +9809,17 @@ void dsmcReplicatedMesh::postParticleCountsGather()
+     // §34.5: nonblocking gather posted after all received parcels have
+     // been appended (cloud_.size() is final for this step) and before the
+     // ordered-view rebuild.
++    if (dsmcCountsPosted_)
++        FatalErrorInFunction << "Particle count gather already pending" << abort(FatalError);
+     const auto tUpcPost0 = std::chrono::steady_clock::now();
+     localParticleCount_ = cloud_.size();
+     allParticleCounts_.setSize(nProcs_);
+-    MPI_Iallgather
++    checkMpiCall(MPI_Iallgather
+     (
+         &localParticleCount_, 1, MPI_INT,
+         allParticleCounts_.data(), 1, MPI_INT,
+         MPI_COMM_WORLD, &dsmcCountsReq_
+-    );
++    ), "particle-counts", -1);
+     dsmcCountsPosted_ = true;
+     dsmcMigUpcPostWall_ +=
+         std::chrono::duration<scalar>
+diff --git a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H
+index 8950a53b..905178e2 100644
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.H
+@@ -49,6 +49,9 @@ public:
+     enum CostTerm { repart, collState, particleMig, rebuildCells, postOcc, postCompact, accMig, nCostTerms };
+ 
+ private:
++    bool profileParallelPhases_ = false;
++    long long phaseSteps_ = 0;
++    double phaseWall_ = 0, phaseWait_ = 0, phaseWork_ = 0;
+     bool stepTrace_ = false;
+     bool includeFullCost_ = true;
+     bool diagCosts_ = false;
+@@ -74,8 +77,15 @@ private:
+     labelList cellFaceOffsets_, cellFaceIndices_;
+     labelList cellOwner_;
+     DynamicList<label> myCells_;
++    MPI_Request dsmcCountsReq_ = MPI_REQUEST_NULL;
++    bool dsmcCountsPosted_ = false;
+     label localParticleCount_;
+-    labelList allParticleCounts_;
++    mutable labelList allParticleCounts_;
++    label lastPostMigrationLocalCount_ = 0;
++    label lastPostMigrationStep_ = -1;
++    label lastPostMigrationPhase_ = migrationProfileOther;
++    bool skippedRegularPost_ = false;
++    void saveMigrationCount();
+ 
+     scalar migrationWallTime_;
+     scalar migrationPackWallTime_;
+@@ -305,6 +315,9 @@ public:
+     void migrateFinish();
+     // Phase A: particle count sync
+     void updateParticleCounts();
++    void refreshMigrationCounts() const;
++    void markRegularMigration(bool begin);
++    bool deferRegularCounts();
+ 
+     inline bool asyncMigrationPending() const { return asyncMigrationPending_; }
+     // memory_opt.md 27.3: owner-only collision state (sigmaTcRMax_ and
+@@ -415,6 +428,13 @@ public:
+         lastSizeExchangeWall_ = migrationSizeExchangeWallTime_;
+         lastWaitWall_ = migrationWaitWallTime_;
+         lastUpcWall_ = updateParticleCountsWallTime_;
++        if (profileParallelPhases_)
++        {
++            ++phaseSteps_;
++            phaseWall_ += t;
++            phaseWait_ += lastStepWait_;
++            phaseWork_ += max(t - lastStepWait_, scalar(0));
++        }
+         if (stepTrace_ || eventType_) finishDLBStep(t - lastStepWait_);
+     }
+     inline void addOutputGatherCommTime(const scalar dt)

@@ -36,9 +36,64 @@ Description
 #include "dsmcCloud.H"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <sched.h>
+#include <unistd.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace
 {
+    void captureAffinity(const dsmcCloud& cloud)
+    {
+        const char* dir = std::getenv("DSMC_AFFINITY_OUT_DIR");
+        if (!dir || !*dir) return;
+
+        int initialized = 0, rank = 0;
+        MPI_Initialized(&initialized);
+        if (initialized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        char host[256] = {};
+        gethostname(host, sizeof(host) - 1);
+        const int pid = getpid();
+        const int threads = cloud.ompNumThreads();
+        struct Record { int cpu, team; std::string affinity; };
+        std::vector<Record> records(threads);
+        #ifdef _OPENMP
+        #pragma omp parallel num_threads(threads)
+        #endif
+        {
+            #ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+            records[tid].team = omp_get_num_threads();
+            #else
+            const int tid = 0;
+            records[tid].team = 1;
+            #endif
+            records[tid].cpu = sched_getcpu();
+            #if defined(_OPENMP) && (_OPENMP >= 201811 || defined(omp_capture_affinity) || defined(__INTEL_COMPILER))
+            char mask[4096] = {};
+            omp_capture_affinity(mask, sizeof(mask), "%A");
+            records[tid].affinity = mask;
+            #endif
+        }
+
+        const std::string path = std::string(dir) + "/affinity.rank"
+            + std::to_string(rank) + ".log";
+        if (FILE* out = std::fopen(path.c_str(), "w"))
+        {
+            for (int tid = 0; tid < records[0].team; ++tid)
+            {
+                const Record& r = records[tid];
+                std::fprintf(out, "rank=%d host=%s pid=%d tid=%d team=%d cpu=%d affinity=%s\n",
+                    rank, host, pid, tid, r.team, r.cpu, r.affinity.c_str());
+            }
+            std::fclose(out);
+        }
+    }
+
     typedef std::chrono::steady_clock steadyWallClock;
 
     scalar wallElapsed(const steadyWallClock::time_point& start)
@@ -146,6 +201,8 @@ bool run
     }
 
     dsmcMemProfile::mark("main: after dsmcCloud construction", dsmc.size());
+
+    captureAffinity(dsmc);
 
     Info<< "\nStarting time loop\n" << endl;
 

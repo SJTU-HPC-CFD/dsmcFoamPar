@@ -1,0 +1,163 @@
+{
+  "job": "6504778",
+  "results": {
+    "source": "16x32/collected",
+    "job": "6504778",
+    "slurm_original": "FAILED",
+    "job_rc_original": 1,
+    "exits": {
+      "16x32-GW": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      },
+      "16x32-PD": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      },
+      "16x32-BD": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 1,
+        "verify_exit_replay": 0
+      },
+      "16x32-SM": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      },
+      "16x32-M": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      },
+      "16x32-S": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      },
+      "16x32-IFB": {
+        "solver_exit_original": 0,
+        "verify_exit_original": 0,
+        "verify_exit_replay": 0
+      }
+    },
+    "replica_files_changed": {
+      "16x32-BD/p0-evidence.json": {
+        "original_sha256": "8bfd7d124e00b10eb28b7db6685b0bfd1148de6d2fee5ac50ad3111a2e8c0efe",
+        "replay_sha256": "3e3cc7ce6388e4abbb0cd766680865c8baf11b098c9a40fa10680ed11f39b1af"
+      },
+      "16x32-BD/solver.stdout": {
+        "original_sha256": "252079300bea0406682c95882631a75d974925ba4ce0f77b38a9dcfce7d3b80c",
+        "replay_sha256": "165e0e97f1ad45b1c819da27a1c9f176c2925ac41b19b6d79795c682319f77f1"
+      },
+      "16x32-BD/verify.exit": {
+        "original_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "replay_sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      }
+    },
+    "original_failures": {
+      "16x32-BD": {
+        "physics": "iteration/time mismatch at step 50",
+        "remote_verify": "remote verify.exit 1",
+        "reference": [
+          "missing comparable published physical samples"
+        ]
+      },
+      "16x32-IFB": {
+        "diagnostic_gate": {
+          "physics": "iteration/time mismatch at step 50",
+          "remote_verify": "remote verify.exit 1",
+          "reference": [
+            "missing comparable published physical samples"
+          ]
+        }
+      },
+      "16x32-S": {
+        "ifb_arm_failed": {
+          "diagnostic_gate": {
+            "physics": "iteration/time mismatch at step 50",
+            "remote_verify": "remote verify.exit 1",
+            "reference": [
+              "missing comparable published physical samples"
+            ]
+          }
+        }
+      },
+      "16x32-M": {
+        "vs_ifb": {
+          "memory": [
+            "m3cq0404 exceeds 105% of IFB"
+          ]
+        },
+        "ifb_arm_failed": {
+          "diagnostic_gate": {
+            "physics": "iteration/time mismatch at step 50",
+            "remote_verify": "remote verify.exit 1",
+            "reference": [
+              "missing comparable published physical samples"
+            ]
+          }
+        }
+      },
+      "16x32-SM": {
+        "ifb_arm_failed": {
+          "diagnostic_gate": {
+            "physics": "iteration/time mismatch at step 50",
+            "remote_verify": "remote verify.exit 1",
+            "reference": [
+              "missing comparable published physical samples"
+            ]
+          }
+        }
+      }
+    },
+    "replay_failures": {
+      "16x32-M": {
+        "vs_ifb": {
+          "memory": [
+            "m3cq0404 exceeds 105% of IFB"
+          ]
+        }
+      }
+    }
+  },
+  "splice": {
+    "file": "16x32-BD/solver.stdout",
+    "first_line": 2316,
+    "last_line": 2317,
+    "original_line_2316": "Time = V1135_AFF host=m3cq0405.para.bscc pid=38645 tid=0 team=1 cpus=96\n",
+    "original_line_2317": "0.00025\n",
+    "removed_record_with_lf": "V1135_AFF host=m3cq0405.para.bscc pid=38645 tid=0 team=1 cpus=96\n",
+    "offset_0_based": 192644,
+    "end_offset_exclusive": 192709,
+    "before_sha256": "252079300bea0406682c95882631a75d974925ba4ce0f77b38a9dcfce7d3b80c",
+    "after_sha256": "165e0e97f1ad45b1c819da27a1c9f176c2925ac41b19b6d79795c682319f77f1",
+    "standalone_identical_records_preserved": 37
+  },
+  "tests": [
+    "test_illegal_insertions_are_rejected (__main__.ReplayTests) ... ok",
+    "test_real_memory_failure_vetoes_both_timing_comparisons (__main__.ReplayTests) ... ok",
+    "test_second_interleave_is_rejected (__main__.ReplayTests) ... ok",
+    "test_splice_is_reversible_and_keeps_other_bytes (__main__.ReplayTests) ... ok",
+    "test_wrong_time_is_not_repaired_and_fails_frozen_verifier (__main__.ReplayTests) ... ok",
+    "",
+    "----------------------------------------------------------------------",
+    "Ran 5 tests in 0.348s",
+    "",
+    "OK"
+  ],
+  "test_v1": "Test fixture errors: wrong first timestamp and missing arm-specs.json. See selftest.v1.log. The immutable replay was unchanged.",
+  "sha256": {
+    "replay/selftest.v1.log": "4c051b8f7978f578ea0ac3299c299f4c6b45b5c05628d36b926a75692e9fa836",
+    "replay/test_replay_bd.v1.py": "b440b9dd6f1f8a5ae7248babda2c6aea38d693b48fc68bef477986f20fbbb8ad",
+    "replay/selftest.log": "f708b4304389574a25d3b0ef7735528443e8ebd975e8ea87a958b7235ea1e4e0",
+    "replay/test_replay_bd.py": "62e0fbe703a1fbd648b3ad1a5b06a2dfa5988936c7996fa3498e9b1b8e1e03fa",
+    "replay/replay_bd.py": "0eec588936d3c0a1a0c4f589f072406d414d429385938cdd03375a7953c03e9f",
+    "replay/16x32/matrix.original.json": "fc460972aff44f8446d908c7db0fe88919ac36c1a48e47d3351b6a90b0b4e7c6",
+    "replay/16x32/matrix.replay.json": "5ab03552c87e858103f55b9ee7beefeea7d4fc68495dd4b1e9207dbef68cefc3",
+    "replay/16x32/source-files.sha256.json": "3d8a9acc53ad4cb4df3eb80c853db45a223d8796c46431bbcef62c3574c51774",
+    "replay/16x32/results.json": "3d5784031d7b13ec4f5c1294cf26d47eb79d95aea3938ee12bff99915c60e4f9",
+    "replay/16x32/splice.json": "8d50795ee753a5c2a158c8a1ff2ef7c88ab264bb9c6268a8881adaa05f8310b7"
+  }
+}

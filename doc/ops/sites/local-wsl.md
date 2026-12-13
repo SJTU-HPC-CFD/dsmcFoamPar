@@ -40,3 +40,4 @@ bash doc/scripts/build-worktree.sh -j 8 && source doc/scripts/env-worktree.sh
 - **WSL 并发上限**：16 核 / 15 GiB WSL 超过 `-j 8` 易 OOM → 保持默认 `-j 8`（`build-dsmcFoam.sh` 与 `build-worktree.sh` 均已限并发）。
 - **Codex 无 `--ssh` 沙箱阻断 Hydra 回环**：无网络沙箱下本地 `mpirun` 报 `Operation not permitted` → 在宿主机终端或 `Sol --ssh --test`（零 SSH 约束、审计 `SSH=0`）执行。
 - **本地 DLB 短步数门槛**：源码 `currentStep < 30` 保护 → 构造本地 `batched` DLB 测试至少跑到步 30。
+- **本地回归默认步数**：常规优化的本地统计回归（`zb-cylinder-react-validate`）默认 **100 步**（硬门槛：全帧 `stuck=0`、`ΔN < 0.05%`、`ΔE < 0.05%`、打印帧累计碰撞 `< 0.20%`，末帧单步碰撞 `< 2.0%`）；含本地 DLB 换主测试须 ≥30 步；仅核心物理/随机流大改或用户明确要求时扩至 300 步。

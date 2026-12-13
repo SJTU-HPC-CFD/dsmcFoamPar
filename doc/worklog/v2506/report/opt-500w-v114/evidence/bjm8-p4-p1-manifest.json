@@ -1,0 +1,84 @@
+{
+  "jobs": {
+    "16x32": {
+      "archive_rc": 1,
+      "budget_at_submit": {
+        "jobs_after": 3,
+        "max_jobids": 3,
+        "max_node_seconds": 11400,
+        "new_seconds": 4800,
+        "reserved_seconds": 5400,
+        "settled_seconds": 160
+      },
+      "job": "6508604",
+      "phase": "collected",
+      "reserved_node_seconds": 4800,
+      "scheduler": {
+        "allocated_cpus": "512",
+        "elapsed_node_seconds": 2700,
+        "elapsed_seconds": "1350",
+        "exit_code": "1:0",
+        "job": "6508604",
+        "nodelist": "m3cq[1305,1403]",
+        "nodes": "2",
+        "partition": "amd_9755-m83",
+        "state": "FAILED"
+      },
+      "workdir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4r-20261212/16x32"
+    },
+    "8x64": {
+      "archive_rc": 1,
+      "budget_at_submit": {
+        "jobs_after": 2,
+        "max_jobids": 3,
+        "max_node_seconds": 11400,
+        "new_seconds": 5400,
+        "reserved_seconds": 0,
+        "settled_seconds": 160
+      },
+      "job": "6508603",
+      "phase": "collected",
+      "reserved_node_seconds": 5400,
+      "scheduler": {
+        "allocated_cpus": "512",
+        "elapsed_node_seconds": 3096,
+        "elapsed_seconds": "1548",
+        "exit_code": "1:0",
+        "job": "6508603",
+        "nodelist": "m3cq[1303-1304]",
+        "nodes": "2",
+        "partition": "amd_9755-m83",
+        "state": "FAILED"
+      },
+      "workdir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4r-20261212/8x64"
+    },
+    "build": {
+      "archive_rc": 0,
+      "budget_at_submit": {
+        "jobs_after": 1,
+        "max_jobids": 3,
+        "max_node_seconds": 11400,
+        "new_seconds": 1200,
+        "reserved_seconds": 0,
+        "settled_seconds": 0
+      },
+      "job": "6508575",
+      "phase": "collected",
+      "reserved_node_seconds": 1200,
+      "scheduler": {
+        "allocated_cpus": "16",
+        "elapsed_node_seconds": 160,
+        "elapsed_seconds": "160",
+        "exit_code": "0:0",
+        "job": "6508575",
+        "nodelist": "m3cq0105",
+        "nodes": "1",
+        "partition": "amd_9755-m83",
+        "state": "COMPLETED"
+      },
+      "workdir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/cand-v114p4r-20261212"
+    }
+  },
+  "source_patch_sha256": "336374836f9891581101d6bcb7411acf991421bbf18f75a179be21ec0718c2c8",
+  "tag": "v114p4r-20261212"
+}

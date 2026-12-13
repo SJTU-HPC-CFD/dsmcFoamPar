@@ -1,0 +1,253 @@
+{
+  "plan": {
+    "partition": "amd_9755-m83",
+    "candidate": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/cand-v114p4-20261212",
+    "candidate_build_job": "6502201",
+    "p0_run_job": "6502253",
+    "source_base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+    "source_patch_sha256": "4a5622606f1ea5c80dda9bdeaa3d3f01e9b9c24f09e58d3fb51e124ebce129ec",
+    "local_gate_sha256": "8cd367a0e34f4b68b06a3f235befd2da312f37c0dde10c4808b8d3b5a07ae194",
+    "candidate_manifest_sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7",
+    "baseline_manifest_sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7",
+    "historical_p3b_manifest_sha256": "d0c03c43117fe0aed187bd569e5bb14a4f7ec8db9ddd92c67934e66b23f7ccf1",
+    "ceiling_node_minutes": 706,
+    "groups": {
+      "64x8-A": {
+        "group": "64x8-A",
+        "ranks": 64,
+        "threads": 8,
+        "variants": [
+          "GW",
+          "I",
+          "F",
+          "ALL",
+          "HIT"
+        ],
+        "seed": 412153,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-64x8-A",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-64x8-A",
+        "limit": "00:40:00"
+      },
+      "64x8-B": {
+        "group": "64x8-B",
+        "ranks": 64,
+        "threads": 8,
+        "variants": [
+          "GW",
+          "A",
+          "L",
+          "U",
+          "C"
+        ],
+        "seed": 732431,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-64x8-B",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-64x8-B",
+        "limit": "00:40:00"
+      },
+      "32x16-A": {
+        "group": "32x16-A",
+        "ranks": 32,
+        "threads": 16,
+        "variants": [
+          "GW",
+          "HIT",
+          "ALL",
+          "F",
+          "I"
+        ],
+        "seed": 412153,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-32x16-A",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-32x16-A",
+        "limit": "00:40:00"
+      },
+      "32x16-B": {
+        "group": "32x16-B",
+        "ranks": 32,
+        "threads": 16,
+        "variants": [
+          "GW",
+          "C",
+          "U",
+          "L",
+          "A"
+        ],
+        "seed": 732431,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-32x16-B",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-32x16-B",
+        "limit": "00:40:00"
+      },
+      "16x32-A": {
+        "group": "16x32-A",
+        "ranks": 16,
+        "threads": 32,
+        "variants": [
+          "GW",
+          "I",
+          "F",
+          "ALL",
+          "HIT"
+        ],
+        "seed": 412153,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-16x32-A",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-16x32-A",
+        "limit": "00:40:00"
+      },
+      "16x32-B": {
+        "group": "16x32-B",
+        "ranks": 16,
+        "threads": 32,
+        "variants": [
+          "GW",
+          "A",
+          "L",
+          "U",
+          "C"
+        ],
+        "seed": 732431,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-16x32-B",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-16x32-B",
+        "limit": "00:40:00"
+      },
+      "8x64-A": {
+        "group": "8x64-A",
+        "ranks": 8,
+        "threads": 64,
+        "variants": [
+          "GW",
+          "HIT",
+          "ALL",
+          "F",
+          "I"
+        ],
+        "seed": 412153,
+        "steps": 500,
+        "minutes": 40,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-8x64-A",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-8x64-A",
+        "limit": "00:40:00"
+      },
+      "8x64-B": {
+        "group": "8x64-B",
+        "ranks": 8,
+        "threads": 64,
+        "variants": [
+          "GW",
+          "C",
+          "U",
+          "I",
+          "L",
+          "A"
+        ],
+        "seed": 732431,
+        "steps": 500,
+        "minutes": 48,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-8x64-B",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-8x64-B",
+        "limit": "00:48:00"
+      },
+      "8x64-S": {
+        "group": "8x64-S",
+        "ranks": 8,
+        "threads": 64,
+        "variants": [
+          "GW",
+          "ALL",
+          "I"
+        ],
+        "seed": 919391,
+        "steps": 500,
+        "minutes": 25,
+        "nodes": 2,
+        "tasks": 512,
+        "name": "v114p4-matrix-m83-20261212-8x64-S",
+        "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114p4-matrix-m83-20261212-8x64-S",
+        "limit": "00:25:00"
+      }
+    },
+    "station_ready": true
+  },
+  "jobs": {
+    "64x8-A": {
+      "job": "6502617",
+      "identity": "afbc6524a971a0ea97fb7d2bfefbb893463155065cc6ac33d3f5b55889948e68",
+      "prepared_manifest_sha256": "a219c816141bdb8574caab4c7266010dc9fc5eb7c44fea7a499d92034d2f41c0"
+    },
+    "64x8-B": {
+      "job": "6502618",
+      "identity": "1bec0a54a60bb4f66256edfb51afd9b4e974f350cc08691c36f6c6b9d2afc6a4",
+      "prepared_manifest_sha256": "7070ee460d25add267974538f7d150647e2c5471a581e77ee12f15493f57a63a"
+    },
+    "32x16-A": {
+      "job": "6502619",
+      "identity": "216b3209d5180d1d89a7c5db8963a9c20b1a087c24500db715b9029e2e119384",
+      "prepared_manifest_sha256": "fbfcd7cfc9a935ae5a5930010cbce74777ab344c1abc3f60fff68d6874e024ba"
+    },
+    "32x16-B": {
+      "job": "6502620",
+      "identity": "663a14b8c0c54beffe6453174a45432d991d9dc2ae1664dda9b056edf9c284e5",
+      "prepared_manifest_sha256": "20f822b122e28d9b857351723e84613b398f72637bcf6ce2783d5315e969d4e3"
+    },
+    "16x32-A": {
+      "job": "6502621",
+      "identity": "4c08260fab9161a4cd7e2d35e9ed29f7cb0aeff0d972dea584f1ba4b540b216f",
+      "prepared_manifest_sha256": "57b7445b6a32bb1b78cee29d047da49dde9d053e5acb5707a116ef429c487d36"
+    },
+    "16x32-B": {
+      "job": "6502622",
+      "identity": "c6cb4cc6eeb288dbd692c5dc6d50cc73f57a9b98cb1a0150978f1a1632ecbc5a",
+      "prepared_manifest_sha256": "32e1b022f85e384b2fb61ec2fefb356c1a47342ed8002d0d1fb3ecd369278af8"
+    },
+    "8x64-A": {
+      "job": "6502623",
+      "identity": "3a0ae30ad149ee47692528932d33260d508407aecd351704f3df752e0d2acd06",
+      "prepared_manifest_sha256": "23397290e5d72087e3faa261b482c9f05f30ebca734cecbad73c6217119f3bd0"
+    },
+    "8x64-B": {
+      "job": "6502624",
+      "identity": "829a723947f84b3f8a8034f94b62770e9ce95aab4b123469febe1a1a9d8e576a",
+      "prepared_manifest_sha256": "3fd0be209dc50e292549786ab09dfe2afc8ca83472fa9f1400592c41384fe76c"
+    },
+    "8x64-S": {
+      "job": "6502625",
+      "identity": "16d4d26730e067eccce159a64e7594c6a8d3b029e50a0a5992df7583e7adbf7d",
+      "prepared_manifest_sha256": "d28f635597c9310bccaebf55ea99f90ed06643c104ce0e044f486b89700e27c9"
+    }
+  },
+  "tested_files": {
+    "matrix_ctl.py": "6421592f575a1b82532309f3bea1617bd300f4862d622304a8f473454616bb37",
+    "matrix_check.py": "ecd02c98ddee75b45c9f172218189610329ff3052d82c03515dd25e6ebf44aa6",
+    "test_matrix_check.py": "31058f7849cc04497cbfbd1e87f8099ce75faf3c07a799b662c7841a414e808c",
+    "test_batch_controller.py": "5a37c0b625a54be7c47fab065f6f27132c80cb975d02467ed6e2b1693bb9cf5b",
+    "selftest-01.log": "fe8327b33d6ac631d2f94b144c3997c8587a233704b262e353ec722ef98432ed",
+    "controller-fixture.log": "e69189ef2342ca8d30fad4f8283908d7fa5e4b4784a6186127a51cea38eaf460",
+    "candidate-readonly.sha256": "ba41f2cd2ff78e149218b4d877fd999ec2efb695b775bf2d12d486084d1d01b7"
+  }
+}

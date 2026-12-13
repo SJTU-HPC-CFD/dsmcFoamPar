@@ -1,0 +1,493 @@
+{
+  "status": "PASS",
+  "base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+  "patchSha256": "4a5622606f1ea5c80dda9bdeaa3d3f01e9b9c24f09e58d3fb51e124ebce129ec",
+  "summary": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/summary-1797070280309133156.json",
+  "summarySha256": "218351bf4ef0d95b71311f46009462239940009c73d0283936566c958fdc2aa9",
+  "artifacts": {
+    "candidate": {
+      "dsmcFoam+": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+      "dsmcInitialise+": "3b9db6cf2b606b2f05bff0bbd2a496abb30f9ba8bb27f88d770af8244a80f78b",
+      "reconstructPar": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+      "libdsmcFoam+.so": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+      "liblagrangian+.so": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+      "libreconstruct.so": "af115cb30a13f5317b3e4d115ab6c5b352ef3fa26768836ac6b73ed863ea90d4"
+    },
+    "main": {
+      "dsmcFoam+": "dcab0a7bd4ef4795d29004ec9af7266dd23e98a84fd6933b247a7d3373ca9ad3",
+      "dsmcInitialise+": "3b9db6cf2b606b2f05bff0bbd2a496abb30f9ba8bb27f88d770af8244a80f78b",
+      "reconstructPar": "6a096e197b836135eb6f1fdd003c8a59e0075670146df12dfa300eafe3b4d23f",
+      "libdsmcFoam+.so": "0257e0c8a8345352762db822941cd4fd6efd66c351eb0ae2b36053d61bededc3",
+      "liblagrangian+.so": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+      "libreconstruct.so": "a040ae27809e87a81a93133dc20515ad1b708ac9e87a5618f84591eff01dcf3b"
+    }
+  },
+  "arms": {
+    "baseline-300": {
+      "physics": {
+        "particles": "1958058",
+        "energy": "0.001962054155",
+        "cumulative_collisions": "42845323",
+        "final_collisions": "240308"
+      },
+      "rebalances": 2,
+      "compute": {},
+      "optimization": null,
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-02/baseline-300/solver.stdout",
+      "logSha256": "92942dbf1489e9112d38a4fe0af4669a45cd1c7d409d8dcf945462dc137162c3",
+      "runSha256": "5881993821418232b938256952095a16087be6486fd75fdaaa8da5dfbe8f45a4",
+      "controlSha256": "1d9be08b60e9903b2029260bf66dafeba9c940616a69edd703cfa67b7e36a152"
+    },
+    "default-300": {
+      "physics": {
+        "particles": "1958015",
+        "energy": "0.001962000413",
+        "cumulative_collisions": "42862953",
+        "final_collisions": "240493"
+      },
+      "rebalances": 2,
+      "compute": {},
+      "optimization": null,
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/default-300/solver.stdout",
+      "logSha256": "4a5d25defebd43ac3f3bddb0a5511e02b34e788cc8632bfac4122865747999fe",
+      "runSha256": "8656e5840f25934d194059a26d0cc41f5c99a03d061ee3d54cec9ebbb4a263bc",
+      "controlSha256": "1d9be08b60e9903b2029260bf66dafeba9c940616a69edd703cfa67b7e36a152"
+    },
+    "profile-300": {
+      "physics": {
+        "particles": "1958120",
+        "energy": "0.001962050994",
+        "cumulative_collisions": "42812495",
+        "final_collisions": "239996"
+      },
+      "rebalances": 2,
+      "compute": {
+        "inflow": {
+          "calls": 600,
+          "hits": 0,
+          "parcels": 2034637,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 600,
+          "directCalls": 600,
+          "hits": 0,
+          "parcels": 494207344
+        }
+      },
+      "optimization": {
+        "inletCells": 0,
+        "wallCells": 0,
+        "serialChunks": 0,
+        "initialHits": 0,
+        "initialFallback": 0,
+        "dlbHits": 0,
+        "dlbFallback": 0,
+        "unpackHits": 0,
+        "unpackFallback": 0,
+        "overlapHits": 0,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/profile-300/solver.stdout",
+      "logSha256": "7a65adbf6b24defce46e56ad2284369f1c89f60c8eacd29f91341a1b7b98d4b5",
+      "runSha256": "768cfea6d085d063f3892269d4e0a6322ba3691f054b982405bf37cac8d094b4",
+      "controlSha256": "13fef1b60e49e5db777ab076003868c66105e9502b2d165d3a4446f3d1e37cc0"
+    },
+    "combined-300": {
+      "physics": {
+        "particles": "1957687",
+        "energy": "0.001962025223",
+        "cumulative_collisions": "42853121",
+        "final_collisions": "239957"
+      },
+      "rebalances": 2,
+      "compute": {
+        "inflow": {
+          "calls": 600,
+          "hits": 300,
+          "parcels": 2034638,
+          "parallelParcels": 2034638
+        },
+        "field": {
+          "calls": 600,
+          "directCalls": 600,
+          "hits": 600,
+          "parcels": 494180887
+        }
+      },
+      "optimization": {
+        "inletCells": 800,
+        "wallCells": 800,
+        "serialChunks": 0,
+        "initialHits": 2,
+        "initialFallback": 0,
+        "dlbHits": 4,
+        "dlbFallback": 0,
+        "unpackHits": 600,
+        "unpackFallback": 0,
+        "overlapHits": 600,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/combined-300/solver.stdout",
+      "logSha256": "59b9c930ac4e64b65eb0f8a7a49230f1235743f5dff4b6241f4a83f7317cae58",
+      "runSha256": "3c85a74b49e6d879d97720735086fcc4f73a38412c9633f7c4f682ded73bfd0d",
+      "controlSha256": "883c2039ddeb29888ab81852cc1e2daf4c5c30025479585fe6fffb784d69e2cb"
+    },
+    "combined-4x2": {
+      "physics": {
+        "particles": "1419779",
+        "energy": "0.001558029764",
+        "cumulative_collisions": "1940595",
+        "final_collisions": "65099"
+      },
+      "rebalances": 1,
+      "compute": {
+        "inflow": {
+          "calls": 192,
+          "hits": 96,
+          "parcels": 325555,
+          "parallelParcels": 325555
+        },
+        "field": {
+          "calls": 192,
+          "directCalls": 192,
+          "hits": 192,
+          "parcels": 65495058
+        }
+      },
+      "optimization": {
+        "inletCells": 1600,
+        "wallCells": 1600,
+        "serialChunks": 0,
+        "initialHits": 4,
+        "initialFallback": 0,
+        "dlbHits": 4,
+        "dlbFallback": 0,
+        "unpackHits": 432,
+        "unpackFallback": 0,
+        "overlapHits": 192,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/combined-4x2/solver.stdout",
+      "logSha256": "b32551bf1e92a5c002d47d27dd5619e40e01109f9fe4bb9b9a1658df16051d43",
+      "runSha256": "6fc8cc6b992f47a517402e0195183b4e4c47ce0947cdd9632c225fb1ff4e136d",
+      "controlSha256": "1bede38373c514cfb600094b9ef97e9d2146fb8365650ca863c8d6f50ca6a540"
+    },
+    "combined-delayed": {
+      "physics": {
+        "particles": "1419704",
+        "energy": "0.001558075903",
+        "cumulative_collisions": "1937988",
+        "final_collisions": "64868"
+      },
+      "rebalances": 1,
+      "compute": {
+        "inflow": {
+          "calls": 96,
+          "hits": 48,
+          "parcels": 325540,
+          "parallelParcels": 325540
+        },
+        "field": {
+          "calls": 96,
+          "directCalls": 96,
+          "hits": 96,
+          "parcels": 65494799
+        }
+      },
+      "optimization": {
+        "inletCells": 800,
+        "wallCells": 800,
+        "serialChunks": 0,
+        "initialHits": 2,
+        "initialFallback": 0,
+        "dlbHits": 2,
+        "dlbFallback": 0,
+        "unpackHits": 96,
+        "unpackFallback": 0,
+        "overlapHits": 96,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/combined-delayed/solver.stdout",
+      "logSha256": "3a4a5c101ac5f043410b94346dbb3b3506021b432c574c186c12c998871cdae7",
+      "runSha256": "256bd679be200bced83ce4a5ad149e9bef838c8a5c662bec2c8702b1fd27aa8a",
+      "controlSha256": "d02557bda30f197e5c06af6ec9d38f9e9549291a56e9d798c29b0d73a79087c9"
+    },
+    "grain-serial": {
+      "physics": {
+        "particles": "1325502",
+        "energy": "0.001520877463",
+        "cumulative_collisions": "142469",
+        "final_collisions": "23952"
+      },
+      "rebalances": 0,
+      "compute": {
+        "inflow": {
+          "calls": 16,
+          "hits": 0,
+          "parcels": 54257,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 16,
+          "directCalls": 16,
+          "hits": 0,
+          "parcels": 10538672
+        }
+      },
+      "optimization": {
+        "inletCells": 0,
+        "wallCells": 0,
+        "serialChunks": 16,
+        "initialHits": 0,
+        "initialFallback": 0,
+        "dlbHits": 0,
+        "dlbFallback": 0,
+        "unpackHits": 16,
+        "unpackFallback": 0,
+        "overlapHits": 0,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/grain-serial/solver.stdout",
+      "logSha256": "4ad72f84f88e1c53d6336b4e7b25d774ff756aa4776480ac89018a97cfa2109f",
+      "runSha256": "ad87cd75e76f4b3308f6a58a7c372fcfb1e5f53cb20da18e8f4450748ce31844",
+      "controlSha256": "13feb09c731f5d997d7760f44aa8c3b5c6744a4352f5e413f0798b88b88c2ee0"
+    },
+    "invalid-grain": {
+      "diagnostic": "replicatedMeshMigUnpackGrain must be positive",
+      "exit": 1,
+      "logSha256": "9746bc6cdcfcefc99eed1729418fafa506f61d3c6d481b5c80bc86fd8b277dbc"
+    },
+    "invalid-weight": {
+      "diagnostic": "Boundary cost extras must be finite and nonnegative",
+      "exit": 1,
+      "logSha256": "19cab7c37c3c6768cee65b5b8fc2868bc7cefe666fb0fb552dbd38ba6e443cc9"
+    },
+    "fallback": {
+      "physics": {
+        "particles": "1419699",
+        "energy": "0.001558191441",
+        "cumulative_collisions": "1940469",
+        "final_collisions": "64792"
+      },
+      "rebalances": 1,
+      "compute": {
+        "inflow": {
+          "calls": 96,
+          "hits": 0,
+          "parcels": 325531,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 96,
+          "directCalls": 0,
+          "hits": 0,
+          "parcels": 0
+        }
+      },
+      "optimization": {
+        "inletCells": 800,
+        "wallCells": 800,
+        "serialChunks": 0,
+        "initialHits": 0,
+        "initialFallback": 2,
+        "dlbHits": 0,
+        "dlbFallback": 2,
+        "unpackHits": 0,
+        "unpackFallback": 96,
+        "overlapHits": 0,
+        "overlapFallback": 96
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/fallback/solver.stdout",
+      "logSha256": "7e1443a14cfa70ea4f0e17958b0f89e1369d2a0fdbe6b02e8d90d807b671d7ee",
+      "runSha256": "3889b9b4c82c9c4e7aec9b377b503c2a588bcbb9b1dd249dd727f270b9ff9d0b",
+      "controlSha256": "48d1ade09d569d1ba2a5864864c902c5ea3f7d11fc9d2b53af7a20dfcd338d10"
+    },
+    "field-off": {
+      "physics": {
+        "particles": "1363274",
+        "energy": "0.00152292631209414",
+        "cumulative_collisions": "0",
+        "final_collisions": "0"
+      },
+      "rebalances": 0,
+      "compute": {
+        "inflow": {
+          "calls": 48,
+          "hits": 0,
+          "parcels": 162780,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 48,
+          "directCalls": 48,
+          "hits": 0,
+          "parcels": 32068881
+        }
+      },
+      "optimization": {
+        "inletCells": 0,
+        "wallCells": 0,
+        "serialChunks": 0,
+        "initialHits": 0,
+        "initialFallback": 0,
+        "dlbHits": 0,
+        "dlbFallback": 0,
+        "unpackHits": 0,
+        "unpackFallback": 0,
+        "overlapHits": 0,
+        "overlapFallback": 0
+      },
+      "fields": {
+        "rhoNmixture": "26d9f43596e52743586081b687f6acb6c77962d2abacfc9d459e1f69273ca47f",
+        "UMean_mixture": "bd28beab53d13b6f1b71c62d42536e1859a2bf1c5389313e65d7db30aacdd28b",
+        "Ttramixture": "39628827bb9255f9f2a69ea9e6986b61d4da468ea55d5dcd76376701657606d5",
+        "Trotmixture": "30e8939eb44aeb1d50317cd1bc4af2b9680a290a3290789ada3e3ba2ced1543f",
+        "Tvibmixture": "3b087448948501f4d33442d78f2e442bd0b9e63aadc97fd3538d411552673db9"
+      },
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/field-off/solver.stdout",
+      "logSha256": "06d9ee854ec9765e0fde4f47a3d478df0a395a93e586cf80d586fb63012aa441",
+      "runSha256": "91ed40492cb2e1448b947ffb9abb08daa61db103d487b2c653ffa493e657d523",
+      "controlSha256": "0d7bc93a1ece1b9ec43b17fbb1192b7bd0ef7d9fd1589aa629f597a7f045f3fd"
+    },
+    "field-on": {
+      "physics": {
+        "particles": "1363274",
+        "energy": "0.00152292631209414",
+        "cumulative_collisions": "0",
+        "final_collisions": "0"
+      },
+      "rebalances": 0,
+      "compute": {
+        "inflow": {
+          "calls": 48,
+          "hits": 0,
+          "parcels": 162780,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 48,
+          "directCalls": 48,
+          "hits": 48,
+          "parcels": 32068881
+        }
+      },
+      "optimization": {
+        "inletCells": 0,
+        "wallCells": 0,
+        "serialChunks": 0,
+        "initialHits": 0,
+        "initialFallback": 0,
+        "dlbHits": 0,
+        "dlbFallback": 0,
+        "unpackHits": 0,
+        "unpackFallback": 0,
+        "overlapHits": 0,
+        "overlapFallback": 0
+      },
+      "fields": {
+        "rhoNmixture": "26d9f43596e52743586081b687f6acb6c77962d2abacfc9d459e1f69273ca47f",
+        "UMean_mixture": "bd28beab53d13b6f1b71c62d42536e1859a2bf1c5389313e65d7db30aacdd28b",
+        "Ttramixture": "39628827bb9255f9f2a69ea9e6986b61d4da468ea55d5dcd76376701657606d5",
+        "Trotmixture": "30e8939eb44aeb1d50317cd1bc4af2b9680a290a3290789ada3e3ba2ced1543f",
+        "Tvibmixture": "3b087448948501f4d33442d78f2e442bd0b9e63aadc97fd3538d411552673db9"
+      },
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/field-on/solver.stdout",
+      "logSha256": "4ad79655f3c5afa0a3601dcfb1ad7b0449ac29d97a068452e112b7d15df792d2",
+      "runSha256": "16b01e74ddb533e51d5057661da24f35e2dd70dca2913e319d5b1b1176c9763f",
+      "controlSha256": "f2d8c81b880108adc648f9770ec546de20a170fe369282f5543f06755c69b730"
+    },
+    "field-multi": {
+      "physics": {
+        "particles": "1335048",
+        "energy": "0.001523080253",
+        "cumulative_collisions": "249005",
+        "final_collisions": "28303"
+      },
+      "rebalances": 0,
+      "compute": {
+        "inflow": {
+          "calls": 24,
+          "hits": 0,
+          "parcels": 81395,
+          "parallelParcels": 0
+        },
+        "field": {
+          "calls": 24,
+          "directCalls": 0,
+          "hits": 0,
+          "parcels": 0
+        }
+      },
+      "optimization": {
+        "inletCells": 0,
+        "wallCells": 0,
+        "serialChunks": 0,
+        "initialHits": 0,
+        "initialFallback": 0,
+        "dlbHits": 0,
+        "dlbFallback": 0,
+        "unpackHits": 0,
+        "unpackFallback": 0,
+        "overlapHits": 0,
+        "overlapFallback": 0
+      },
+      "fields": null,
+      "log": "worklog/log/opt-500w-v114/phase4-verify-01/run-phase4-03/field-multi/solver.stdout",
+      "logSha256": "2cb7cc5507a15338037593165a0d1c843a582763f39f32a87c6959b5519b6f0b",
+      "runSha256": "6a9e1ae147446c4dbf14aec4b7c56d609538737c3bc04c74d1ba6d05131f7d7a",
+      "controlSha256": "dfcd1cf87cd5a2fed4fcc66379204afb2c4df864d8c496b14fa7cb2674d23654"
+    }
+  },
+  "comparisons": {
+    "default-300": {
+      "particles": "0.00219605",
+      "energy": "0.00273907",
+      "cumulative_collisions": "0.04114802",
+      "final_collisions": "0.07698454"
+    },
+    "profile-300": {
+      "particles": "0.00536257",
+      "energy": "0.00257803",
+      "cumulative_collisions": "0.11771937",
+      "final_collisions": "0.20665882"
+    },
+    "combined-300": {
+      "particles": "0.01675166",
+      "energy": "0.00126453",
+      "cumulative_collisions": "0.02293822",
+      "final_collisions": "0.22287551"
+    },
+    "field write": {
+      "equal_fields": [
+        "rhoNmixture",
+        "UMean_mixture",
+        "Ttramixture",
+        "Trotmixture",
+        "Tvibmixture"
+      ]
+    }
+  },
+  "byteIdenticalFields": {
+    "rhoNmixture": "23cd642fbed6e0b1ce6b9ff807404e5e190bad73677befb620bcb25b546e0f1f",
+    "UMean_mixture": "81ec0f3c643d28258ba740db3d7a43e76d837debd018746906de19ed6fc4e746",
+    "Ttramixture": "e63d19b143cb2dad005e62a622351ded0b870c9cc2016b5a79ef3abb5aeea383",
+    "Trotmixture": "1c2cc6750027340558a1e79ccdff136670ee41c0700ab66e5ed52ef4508da977",
+    "Tvibmixture": "3dd97c4522ffef62d1cef27849124249a8267c45e93a8d3d92ced36f0f52ba25"
+  },
+  "validatorSha256": {
+    "run.py": "d8433e1f9dae0022de22674b1bf0cdfd765f482c63b48e1cad25d5ae1209b7ca",
+    "check.py": "f98964eb9739a9f237c2b3b1940871eae1362bc1db67e4c08aaa02d153c6ffa8",
+    "selftest.py": "b7aa2bd2244de15ec25f0d2948a362f5d4742b48659d41581fa32b858ee739b2"
+  },
+  "verificationNote": "No timing comparison. Static local baseline shared CPUs with an interrupted smoke run in early steps. The subsequent candidate runs were serialized.",
+  "rankTableSha256": "e52f69eb00da14212953fc63fbe9c36b1df65e7bf3fb8d69717b1b6ac483fe8e"
+}

@@ -32,6 +32,7 @@ License
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <memory>
 #include <new>
 #include <algorithm>
 #include <cmath>
@@ -208,8 +209,8 @@ void Foam::dsmcParcel::setVibLevel(label mode, label value)
 // parcels are carved from ::malloc'd chunks; freed slots are recycled
 // through an intrusive free list stored in the slot itself (the first
 // pointer-sized word, always overwritten by the next construction).
-// Thread safety: a per-thread arena avoids locking on the hot path; the
-// OMP thread number keys the arena.  MPI ranks never share memory.
+// The global arena is locked on magazine transfers. Rebuilds run at
+// serial points with no concurrent allocation or deletion.
 namespace Foam
 {
 
@@ -242,6 +243,17 @@ private:
     };
 
     FreeSlot* freeList_;
+
+    // Optional mirror of a prefix of the intrusive list. The newest
+    // returned pointer is at (next - 1) mod capacity. Overwriting the
+    // oldest entries only shortens the indexed prefix. No slots are held
+    // back from ordinary allocation, trim or compaction.
+    static constexpr size_t indexCapacity_ = 1u << 17;
+    static constexpr size_t indexMask_ = indexCapacity_ - 1;
+    std::unique_ptr<void*[]> inflowIndex_;
+    size_t indexNext_ = 0, indexed_ = 0;
+    bool indexRequested_ = false;
+
     DynamicList<void*> blocks_;
     // memory_opt.md 22b.C: 1 = block obtained with mmap (can be returned
     // with munmap), 0 = std::malloc (default: unchanged production path)
@@ -260,6 +272,7 @@ private:
 
     void allocateBlock()
     {
+        discardInflowIndex();
         const size_t blockBytes = slotSize_*blockParcels_;
         void* mem = nullptr;
         char mapped = 0;
@@ -480,6 +493,7 @@ public:
     // trimmedBlocks/freeSlotsAfter.
     void trim(const double retainFraction, dsmcArenaStats& st)
     {
+        discardInflowIndex();
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<BlockRef> sorted;
         std::vector<label> freeCount;
@@ -662,6 +676,7 @@ public:
         void** targets
     )
     {
+        discardInflowIndex();
         std::vector<BlockRef> sorted;
         std::vector<label> freeCount;
         std::vector<unsigned char> freeMap;
@@ -723,6 +738,7 @@ public:
     // blocks on the free list again.  Their blocks are then completely free.
     void compactRelease(void* const* oldSlots, const long long n)
     {
+        discardInflowIndex();
         for (long long i = 0; i < n; ++i)
         {
             deallocate(oldSlots[i]);
@@ -1090,6 +1106,7 @@ public:
         void** targets
     )
     {
+        discardInflowIndex();
         (void)plan;
         const label nB = cSorted_.size();
         if (nB == 0 || cIsE_.size() != size_t(nB))
@@ -1142,6 +1159,7 @@ public:
         const bool verify
     )
     {
+        discardInflowIndex();
         (void)nMoved;
         const auto t0 = std::chrono::steady_clock::now();
         const label nB = cSorted_.size();
@@ -1252,6 +1270,87 @@ public:
             ).count();
         compactClear();
         return ok;
+    }
+
+    // Under the arena lock or at a serial point. All non-magazine
+    // mutations discard the prefix before touching the list.
+    void discardInflowIndex()
+    {
+        indexed_ = indexNext_ = 0;
+    }
+
+    // Called immediately after the usual full delete magazine and its
+    // triggering extra slot have been linked, under the same lock.
+    void indexReturns(const dsmcParcelMagazine& magazine, void* extra)
+    {
+        if (!inflowIndex_) return;
+        size_t next = indexNext_;
+        for (int i = 0; i < magazine.n; ++i)
+        {
+            inflowIndex_[next] = magazine.slots[i];
+            next = (next + 1) & indexMask_;
+        }
+        inflowIndex_[next] = extra;
+        indexNext_ = (next + 1) & indexMask_;
+        indexed_ += magazine.n + 1;
+        if (indexed_ > indexCapacity_) indexed_ = indexCapacity_;
+    }
+
+    // Same 64 hand-outs as allocate() in a loop, including the order
+    // in which operator new will subsequently pop the magazine.
+    bool refill(dsmcParcelMagazine& magazine, const bool bulk)
+    {
+        constexpr size_t n = dsmcParcelMagazine::capacity;
+        if (bulk && !indexRequested_)
+        {
+            // At most 1 MiB on 64-bit ranks, only after an eligible
+            // inflow batch. Allocation failure keeps the list path.
+            indexRequested_ = true;
+            inflowIndex_.reset(new (std::nothrow) void*[indexCapacity_]);
+        }
+
+        // Require the successor too, so no cold link has to be loaded.
+        const bool indexed = bulk && indexed_ > n;
+        if (indexed)
+        {
+            for (size_t i = 0; i < n; ++i)
+            {
+                magazine.slots[i] = inflowIndex_[(indexNext_ - 1 - i) & indexMask_];
+            }
+            FreeSlot* next = static_cast<FreeSlot*>
+            (
+                inflowIndex_[(indexNext_ - 1 - n) & indexMask_]
+            );
+            #ifdef FULLDEBUG
+            FreeSlot* check = freeList_;
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (!check || check != magazine.slots[i])
+                {
+                    FatalErrorInFunction << "Inflow slot order mismatch" << exit(FatalError);
+                }
+                check = check->next_;
+            }
+            if (next != check)
+            {
+                FatalErrorInFunction << "Inflow list head mismatch" << exit(FatalError);
+            }
+            #endif
+            freeList_ = next;
+            inUse_ += n;
+        }
+        else
+        {
+            for (size_t i = 0; i < n; ++i) magazine.slots[i] = allocate();
+        }
+        // Ordinary refills also remove exactly this prefix. A block
+        // allocation in the loop may already have invalidated it.
+        if (indexed_)
+        {
+            indexNext_ = (indexNext_ - n) & indexMask_;
+            indexed_ = indexed_ > n ? indexed_ - n : 0;
+        }
+        return indexed;
     }
 
     void* allocate()
@@ -2116,11 +2215,11 @@ void Foam::dsmcParcel::packTransfer(TransferData& td) const
 }
 
 
-Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
-(
-    const polyMesh& mesh,
-    const TransferData& td
-){
+namespace Foam
+{
+static void validateTransferModes(const dsmcParcel::TransferData& td)
+{
+    const label maxVibModes = dsmcParcel::maxVibModes;
     // A2: the vibrational levels live inside the parcel, so the record's
     // levels are handed to the constructor as a view of the POD (no scratch
     // list, no allocation; §34.3/§36.3 history: the former thread-local
@@ -2137,6 +2236,41 @@ Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
     label seen = dsmcVibMaxModes_.load();
     while (seen < td.nVibModes && !dsmcVibMaxModes_.compare_exchange_weak(seen, td.nVibModes)) {}
 
+}
+
+
+dsmcParcel::dsmcParcel
+(
+    const polyMesh& mesh, const TransferData& td,
+    label origProc, label origId
+)
+:
+    particle
+    (
+        mesh, vector(td.position[0], td.position[1], td.position[2]),
+        td.celli, td.tetFacei, td.tetPti, origProc, origId
+    ),
+    U_(td.U[0], td.U[1], td.U[2]),
+    ERot_(td.ERot),
+    ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
+{
+    validateTransferModes(td);
+    setRWF(td.RWF);
+    setELevel(td.ELevel);
+    setTypeId(td.typeId);
+    setNewParcel(td.newParcel);
+    setClassification(td.classification);
+    setVibLevel(UList<label>(const_cast<label*>(td.vibLevel), td.nVibModes));
+}
+}
+
+
+Foam::dsmcParcel* Foam::dsmcParcel::unpackTransfer
+(
+    const polyMesh& mesh,
+    const TransferData& td
+){
+    validateTransferModes(td);
     return new dsmcParcel
     (
         mesh,
@@ -2253,6 +2387,7 @@ void dsmcFlushMyMagazines()
 {
     Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
     Foam::dsmcParcelArena::lockArena();
+    arena.discardInflowIndex();
     dsmcParcelMagazine* mags[2] = {&dsmcMagazineNew_, &dsmcMagazineDel_};
     for (int m = 0; m < 2; ++m)
     {
@@ -2547,6 +2682,63 @@ long long Foam::dsmcParcel::arenaBlockBytes()
 }
 
 
+namespace
+{
+inline bool refillParcelMagazine(dsmcParcelMagazine& magazine, const bool bulk)
+{
+    #ifdef _OPENMP
+    const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
+    #else
+    const int ompTid = 0;
+    #endif
+    magazine.tid =
+    (
+        ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
+    );
+
+    Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
+    Foam::dsmcParcelArena::lockArena();
+    const bool indexed = arena.refill(magazine, bulk);
+    Foam::dsmcParcelArena::unlockArena();
+    magazine.n = magazine.capacity;
+
+    // §36.4: count the batch here — per-thread, outside the lock.
+    dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
+    ++dsmcAllocRefills_[magazine.tid].v;
+    return indexed;
+}
+}
+
+
+void Foam::dsmcParcel::allocateInflowSlots
+(
+    dsmcParcel** slots,
+    const label count,
+    label& refills,
+    label& indexedRefills
+)
+{
+    refills = indexedRefills = 0;
+    dsmcParcelMagazine& magazine = dsmcMagazineNew_;
+    label pos = 0;
+    while (pos < count)
+    {
+        if (!magazine.n)
+        {
+            indexedRefills += refillParcelMagazine(magazine, true);
+            ++refills;
+        }
+        const label take = min(count - pos, label(magazine.n));
+        for (label i = 0; i < take; ++i)
+        {
+            slots[pos + i] = static_cast<dsmcParcel*>(magazine.slots[magazine.n - 1 - i]);
+        }
+        magazine.n -= take;
+        pos += take;
+    }
+}
+
+
 void* Foam::dsmcParcel::operator new(size_t sz)
 {
     if (sz != dsmcParcelArena::slotSize_)
@@ -2575,28 +2767,7 @@ void* Foam::dsmcParcel::operator new(size_t sz)
     dsmcParcelMagazine& magazine = dsmcMagazineNew_;
     if (magazine.n == 0)
     {
-        #ifdef _OPENMP
-        const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
-        #else
-        const int ompTid = 0;
-        #endif
-        magazine.tid =
-        (
-            ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
-        );
-
-        dsmcParcelArena& arena = dsmcParcelArena::globalArena();
-        dsmcParcelArena::lockArena();
-        for (label i = 0; i < magazine.capacity; ++i)
-        {
-            magazine.slots[i] = arena.allocate();
-        }
-        dsmcParcelArena::unlockArena();
-        magazine.n = magazine.capacity;
-
-        // §36.4: count the batch here — per-thread, outside the lock.
-        dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
-        ++dsmcAllocRefills_[magazine.tid].v;
+        refillParcelMagazine(magazine, false);
     }
     return magazine.slots[--magazine.n];
 }
@@ -2633,6 +2804,7 @@ void Foam::dsmcParcel::operator delete(void* ptr) noexcept
         arena.deallocate(magazine.slots[i]);
     }
     arena.deallocate(ptr);
+    arena.indexReturns(magazine, ptr);
     dsmcParcelArena::unlockArena();
     magazine.n = 0;
 }

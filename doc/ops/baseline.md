@@ -11,6 +11,7 @@
 
 ## 2. DSMC 配置边界与核验口径
 - **推荐默认配置**：`fastRng true;`、`profileSummary true;`、`profileDetail false;`、`replicatedMeshMigrateInterval 1;`、`replicatedMeshWriteMode processor;`；生产写盘工况参考 `writeControl runTime;`、`writeInterval 1.e-3;`；干净计时开启 `NOMEMPROF=1` 与 `replicatedMeshDLBSkipPostDiag true`。
+- **网格拓扑边界**：本项目所有算例均为静态网格，不涉及动网格或运行期 AMR（部分历史算例目录保留的 `dynamicMeshDict` 仅作兼容占位且参数设置为完全不触发）。
 - **正确性必检项**：日志含 `Total Iterations`、`End main`、`stuck particles = 0`、0 `fatal/segfault/MPI abort/NaN`；核实 `Replicated mesh: initialized with <NRANKS> MPI ranks`、`OpenMP max threads = <NTHREADS>`、启动二进制 SHA-256 与绑核互斥；物理守恒量（粒子/能量/碰撞）与对照在 `plan` 容差内；专项修复须核独立触发信号（如 `migration ext-check max [s]`、`DLB rebalances`、`§35 P0` 单 rank 对账）。
 - **DSMC 必录性能项**：外部 `real/user/sys`、`clock 10→990`、`total loop`、`full evolve`、`move`、`build_occupancy`、`coll`、`post`、`comm total`、`migration wall/ext-check/pack`、`other_residual`、DLB 次数与 `loadImbalance`、`particles per rank`、`rank wall max/min`、逐臂节点峰值内存。
 

@@ -41,12 +41,14 @@ SourceFiles
 #ifndef dsmcFreeStreamInflowPatch_H
 #define dsmcFreeStreamInflowPatch_H
 
+#include <cstdint>
 #include "dsmcGeneralBoundary.H"
 #include "vector.H"
 #include "polyMesh.H"
 #include "volFields.H"
 #include "dsmcCloud.H"
 #include "distribution.H"
+#include "PtrList.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -81,6 +83,34 @@ private:
 
         // list of species
         List <scalarField> accumulatedParcelsToInsert_;
+
+        // Flux is independent of owner and RWF. These are the inputs
+        // common to every evaluation of Bird 4.22 on this patch.
+        bool fluxValid_ = false;
+        scalar fluxDt_ = 0, fluxWeight_ = 0, fluxTemperature_ = 0;
+        vector fluxVelocity_ = vector::zero;
+        labelList fluxTypes_;
+        scalarField fluxMass_, fluxDensities_;
+        std::uint64_t fluxGeometry_ = 0;
+        List<scalarField> stepFlux_;
+        bool prepareFluxCache();
+
+        bool parallelInflow_;
+        bool batchCommit_;
+        bool bulkAllocate_;
+        bool profileParallelPhases_;
+        PtrList<Random> workerRandom_;
+        unsigned long long calls_ = 0, hits_ = 0;
+        unsigned long long parcels_ = 0, parallelParcels_ = 0;
+        double generateSeconds_ = 0, commitSeconds_ = 0, totalSeconds_ = 0;
+        unsigned long long batchHits_ = 0, batches_ = 0, batchParcels_ = 0;
+        unsigned long long fullBatches_ = 0, fallbackBatches_ = 0;
+        label maxBatch_ = 0;
+        double prepareSeconds_ = 0, constructSeconds_ = 0, publishSeconds_ = 0;
+        double fallbackSeconds_ = 0;
+        unsigned long long bulkBatches_ = 0, bulkParcels_ = 0;
+        unsigned long long bulkRefills_ = 0, indexedRefills_ = 0;
+        double allocateSeconds_ = 0;
 
         void setProperties();
 

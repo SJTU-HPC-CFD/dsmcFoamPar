@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "project": "hyStrath_dlb",
+  "site_scope": "bjm8",
+  "description": "Machine-readable registry separating active production assets from historical/prototype/gitignored assets.",
+  "assets": [
+    {
+      "id": "bjm8-launcher-v1",
+      "kind": "launcher",
+      "status": "active",
+      "path": "doc/ops/runner/bjm8_launcher.sh",
+      "verified_from": "Wave 2 native Intel MPI pinning (I_MPI_PIN_DOMAIN) + bjm8 cgroup v1/v2 sampler",
+      "gitignored": false
+    },
+    {
+      "id": "baseline-v114-500w",
+      "kind": "baseline_config",
+      "status": "active",
+      "path": "doc/ops/runner/baselines/v114-500w-controlDict",
+      "verified_from": "phase4-p2-bjm8-01 collected 8x64-IFB controlDict (V-1.14)",
+      "gitignored": false
+    },
+    {
+      "id": "bjm8-prod-v114p4",
+      "kind": "binary",
+      "status": "active",
+      "remote_root": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new",
+      "products_sha256_path": "doc/ops/runner/baselines/v114p4-products.sha256",
+      "version": "V-1.14p4",
+      "deploy_tag": "deploy-v114p4-20261213",
+      "gitignored": false
+    },
+    {
+      "id": "bjm8-prod-v114",
+      "kind": "binary",
+      "status": "historical",
+      "remote_root": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/deploy-v114-20261212",
+      "products_sha256_path": "doc/ops/runner/baselines/v114-products.sha256",
+      "version": "V-1.14",
+      "deploy_tag": "deploy-v114-20261212",
+      "note": "Superseded on bjm8 $D by deploy-v114p4-20261213; read-only rollback archive",
+      "gitignored": false
+    },
+    {
+      "id": "bjm8-legacy-p4next-scripts",
+      "kind": "driver_family",
+      "status": "historical",
+      "path": "worklog/log/opt-500w-v114/phase4-p1-bjm8-01/",
+      "note": "One-off Wave 1 scripts; read-only reference, forbidden for new submissions",
+      "gitignored": true
+    },
+    {
+      "id": "bjm8-legacy-p4p2-scripts",
+      "kind": "driver_family",
+      "status": "historical",
+      "path": "worklog/log/opt-500w-v114/phase4-p2-bjm8-01/",
+      "note": "One-off Wave 2 scripts (source of verified pinning); read-only reference, forbidden for new submissions",
+      "gitignored": true
+    },
+    {
+      "id": "bjm8-legacy-p4close-scripts",
+      "kind": "driver_family",
+      "status": "historical",
+      "path": "worklog/log/opt-500w-v114/phase4-closeout-bjm8-01/",
+      "note": "One-off Phase 4 closeout scripts; read-only reference, forbidden for new submissions",
+      "gitignored": true
+    },
+    {
+      "id": "bjm8-legacy-5000w-base-mem-scripts",
+      "kind": "driver_family",
+      "status": "historical",
+      "path": "worklog/log/bjm8-5000w-base-mem/",
+      "note": "One-off 5000w base memory anchor scripts (source of real mmlsquota -Y header); read-only reference",
+      "gitignored": true
+    },
+    {
+      "id": "bjm8-untracked-build-run-guide",
+      "kind": "reference_doc",
+      "status": "prototype",
+      "path": "doc/worklog/v2506/endpoint/20261210-bjm8-base-and-dlb-build-run-guide.md",
+      "note": "Untracked historical build/run handbook; visible in registry so read-only explores do not miss it",
+      "gitignored": true
+    }
+  ]
+}

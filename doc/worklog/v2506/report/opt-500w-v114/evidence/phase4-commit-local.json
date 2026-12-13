@@ -1,0 +1,1724 @@
+{
+  "status": "PASS",
+  "base": "bca0e92360323a33454ff5c632799781b7aeb9e3",
+  "patchSha256": "266bb6dd74c03196bed72f0a1e73e83c0b49f86c818cda346d171691907e3b3f",
+  "summary": "worklog/log/opt-500w-v114/phase4-commit-local-01/gate.json",
+  "summarySha256": "a11eaf375cee89754f8bc1c20e47cec5cbb1fac047a644d04b4561b6d3136432",
+  "artifacts": {
+    "candidate": {
+      "dsmcFoam+": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+      "dsmcInitialise+": "3b9db6cf2b606b2f05bff0bbd2a496abb30f9ba8bb27f88d770af8244a80f78b",
+      "reconstructPar": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+      "libdsmcFoam+.so": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+      "liblagrangian+.so": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+      "libreconstruct.so": "af115cb30a13f5317b3e4d115ab6c5b352ef3fa26768836ac6b73ed863ea90d4"
+    }
+  },
+  "exit_codes": {
+    "wide-on": "0",
+    "wide-off": "0",
+    "wide-default": "0",
+    "native-on": "0",
+    "tiny-off": "0",
+    "tiny-on": "0",
+    "wide-no-diag-on": "0",
+    "inflow-off": "0",
+    "single-thread": "0",
+    "dlb-off": "0",
+    "dlb-on": "0",
+    "dlb-no-diag-on": "0",
+    "long-off": "0",
+    "long-on": "0"
+  },
+  "negative_rejections": {
+    "missing-rank": "wrong batch diagnostic frames",
+    "missing-full-batch": "missing 8192 parcel batch or ordered tail",
+    "corrupted-time": "batch timers do not account for inflow commit_s",
+    "nonfinite": "non-finite or malformed ERot",
+    "duplicate-origin": "invalid or duplicate originating ID",
+    "reordered": "reordered: processor1 ordered records differ in ['positions']"
+  },
+  "checks": {
+    "pass": true,
+    "arms": {
+      "candidate/dlb-no-diag-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 48,
+        "physical": {
+          "particles": "1419601",
+          "energy": "0.00152677994541277",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {},
+        "dlb": {
+          "changed_cells": 1409,
+          "sent_received_rank0": [
+            247,
+            46063
+          ]
+        }
+      },
+      "candidate/dlb-off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 48,
+        "physical": {
+          "particles": "1419612",
+          "energy": "0.0015267898672372",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00050566100000000002"
+            },
+            {
+              "calls": 48,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 48,
+              "rank": 0,
+              "hits": 48,
+              "inserted": 325540,
+              "generated": 325540,
+              "commit_s": "0.091240706999999976"
+            }
+          ],
+          "batch": []
+        },
+        "dlb": {
+          "changed_cells": 1402,
+          "sent_received_rank0": [
+            141,
+            45980
+          ]
+        },
+        "mixed_hits": {
+          "totals": {
+            "inletCells": 800,
+            "wallCells": 800,
+            "serialChunks": 0,
+            "initialHits": 2,
+            "initialFallback": 0,
+            "dlbHits": 2,
+            "dlbFallback": 0,
+            "unpackHits": 96,
+            "unpackFallback": 0,
+            "overlapHits": 96,
+            "overlapFallback": 0
+          },
+          "ranks": [
+            {
+              "rank": "1",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            },
+            {
+              "rank": "0",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            }
+          ]
+        },
+        "field_hits": [
+          48,
+          48
+        ]
+      },
+      "candidate/dlb-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 48,
+        "physical": {
+          "particles": "1419615",
+          "energy": "0.00152678725042481",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00018606800000000001"
+            },
+            {
+              "calls": 48,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 48,
+              "rank": 0,
+              "hits": 48,
+              "inserted": 325540,
+              "generated": 325540,
+              "commit_s": "0.063759066999999989"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "batches": 1,
+              "parcels": 6783,
+              "maxBatch": 6783,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0.000106032",
+              "construct_s": "0.000042524999999999997",
+              "publish_s": "0.000037511000000000001",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 48,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 48,
+              "rank": 0,
+              "hits": 48,
+              "batches": 48,
+              "parcels": 325540,
+              "maxBatch": 6816,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0.051768809999999998",
+              "construct_s": "0.0084119660000000016",
+              "publish_s": "0.0035782909999999999",
+              "fallback_s": "0"
+            }
+          ]
+        },
+        "dlb": {
+          "changed_cells": 1438,
+          "sent_received_rank0": [
+            343,
+            46737
+          ]
+        },
+        "mixed_hits": {
+          "totals": {
+            "inletCells": 800,
+            "wallCells": 800,
+            "serialChunks": 0,
+            "initialHits": 2,
+            "initialFallback": 0,
+            "dlbHits": 2,
+            "dlbFallback": 0,
+            "unpackHits": 96,
+            "unpackFallback": 0,
+            "overlapHits": 96,
+            "overlapFallback": 0
+          },
+          "ranks": [
+            {
+              "rank": "1",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            },
+            {
+              "rank": "0",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            }
+          ]
+        },
+        "field_hits": [
+          48,
+          48
+        ]
+      },
+      "candidate/inflow-off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13566",
+          "energy": "0.000015838057475918",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 13578,
+              "generated": 0,
+              "commit_s": "0.0011394510000001577"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0.0011394510000001577"
+            }
+          ]
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/inflow-off/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13566,
+            "files": {
+              "ERot": "56a598612f21d346b98c3d9218fc520779ecf475c11c7782940552d0be5e0a2b",
+              "U": "8af77a303964764d94c1e366a33acac856e1ffcac95093fbb5be4277140fb1c0",
+              "classification": "9c23049c065e7946a67de25dea2d5947857a6672a2c08d281d01284b86ae811c",
+              "newParcel": "5a8581a5f60626cd714f1adb78c05f655fa5d8109a526d21f743b2fbea3b4c1c",
+              "origId": "f775c2f192b3ad610fa125cc6bb0d16d19058d06afb8d06771d4e23ffc89086c",
+              "origProcId": "ae69b9e8ff528011d53a4f5fb275f8d7f26fa7de33f21844f7cb42312106c7d3",
+              "positions": "70f85f707b9e8b5ff808f3e123226879f8d8aff4051e49dc76ac379afefe2d99",
+              "typeId": "6b15335cb5ed6ff0367407b72a6510c66b967a27eaffe835a3aab15ed74f9ce9",
+              "vibLevel": "35af4c104d2a42fcf6aa4cbbf461f2bed83618f5750c334a82f6c514b8e61707"
+            },
+            "path": "candidate/inflow-off/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/long-off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 300,
+        "physical": {
+          "particles": "1957916",
+          "energy": "0.00196219465127873",
+          "cumulative_collisions": "42848155",
+          "final_collisions": "240314"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00029825300000000001"
+            },
+            {
+              "calls": 300,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 300,
+              "rank": 0,
+              "hits": 300,
+              "inserted": 2034680,
+              "generated": 2034680,
+              "commit_s": "0.7995465209999999"
+            }
+          ],
+          "batch": []
+        }
+      },
+      "candidate/long-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 300,
+        "physical": {
+          "particles": "1957889",
+          "energy": "0.00196240326342814",
+          "cumulative_collisions": "42855068",
+          "final_collisions": "240177"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00025499000000000002"
+            },
+            {
+              "calls": 300,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 300,
+              "rank": 0,
+              "hits": 300,
+              "inserted": 2034680,
+              "generated": 2034680,
+              "commit_s": "0.5732241600000002"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "batches": 1,
+              "parcels": 6783,
+              "maxBatch": 6783,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0.000154766",
+              "construct_s": "0.000044901999999999998",
+              "publish_s": "0.000055322000000000003",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 300,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 300,
+              "rank": 0,
+              "hits": 300,
+              "batches": 300,
+              "parcels": 2034680,
+              "maxBatch": 6827,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0.46886075799999988",
+              "construct_s": "0.07069899100000003",
+              "publish_s": "0.033664410999999977",
+              "fallback_s": "0"
+            }
+          ]
+        }
+      },
+      "candidate/native-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "6779",
+          "energy": "0.00000792886425444887",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00037184300000000001"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "batches": 1,
+              "parcels": 6783,
+              "maxBatch": 6783,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0.00028754099999999999",
+              "construct_s": "0.000038195000000000003",
+              "publish_s": "0.000046106999999999997",
+              "fallback_s": "0"
+            }
+          ]
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "6d59261bc2e4b1d83bc105c5de6b62e136e4b378af574d90d56312de05eb1525",
+              "U": "616f87da6ca4b5168302dbf02dd435f3bccc13425451bb7483bf605f36fae861",
+              "classification": "0f6550b44ff8103a7ee78da8987f4cea53ed82d6937c0130bae443c78f0e9119",
+              "newParcel": "6520b133aaa4c5467b9648d25753df6246dc0eba49bf2840aacc9aceab4fc2e6",
+              "origId": "dce292b135041e60e8aa7594420d8d6144fdc373771012a5c614a0bed7fdc6f6",
+              "origProcId": "48801157fce8e90ff96cd116296c46eb96afe2214261d6c42ec64ff7a19a131a",
+              "typeId": "c80e5f3aec685f063b43e9b9952b7f52a01351c37f8bdcb12c1de30ed3d7ae94",
+              "vibLevel": "259c777eb5759ef03661406365aa1e6f6a046a9056c420694cc9df79de97ebf9"
+            },
+            "path": "candidate/native-on/case/processor0/6.640048894e-08/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 6779,
+            "files": {
+              "ERot": "63c680ffc998bdc6fee7c53b8bc1eecdbd8c6c2d8822a16e5ab50523ff4aad6f",
+              "U": "3a4a1969a4e27d004e62c9d1084842405fea378b2aad7ff507bc60bcd7efff01",
+              "classification": "c67839121989f6883f00e23bbfdf1ddb4c70143f9a084a2f1fcce51be5fe3058",
+              "newParcel": "f15b05a7e18a9dc30f35c3b2805fd822bd38e2762398748eedd8dbd140d0c9bd",
+              "origId": "a668eaacc7acc96e84dfd0f7f60edd17668b3a162a7615c5d11761441e23b9fc",
+              "origProcId": "137b71614deff6914343d970e7ab8d70c7a211c707a7e44baed961dba47b5201",
+              "positions": "b0f7e5cb8bbd19819f47ca108ffe773164f6a763f723cdf507c9752f19f7f1e0",
+              "typeId": "b51d624cfd96a1d32cd0875d4b45802502084022ea13382d5bafcf53f402c680",
+              "vibLevel": "5e9e6ee78d6686701ea0047c4c3f36e5bc5c9aa4635935fd103dc4a00dd8ba50"
+            },
+            "path": "candidate/native-on/case/processor1/6.640048894e-08/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/single-thread": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13566",
+          "energy": "0.0000158380574759181",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 13578,
+              "generated": 0,
+              "commit_s": "0.0010705430000001528"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0.0010705430000001528"
+            }
+          ]
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/single-thread/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13566,
+            "files": {
+              "ERot": "56a598612f21d346b98c3d9218fc520779ecf475c11c7782940552d0be5e0a2b",
+              "U": "8af77a303964764d94c1e366a33acac856e1ffcac95093fbb5be4277140fb1c0",
+              "classification": "9c23049c065e7946a67de25dea2d5947857a6672a2c08d281d01284b86ae811c",
+              "newParcel": "5a8581a5f60626cd714f1adb78c05f655fa5d8109a526d21f743b2fbea3b4c1c",
+              "origId": "f775c2f192b3ad610fa125cc6bb0d16d19058d06afb8d06771d4e23ffc89086c",
+              "origProcId": "ae69b9e8ff528011d53a4f5fb275f8d7f26fa7de33f21844f7cb42312106c7d3",
+              "positions": "70f85f707b9e8b5ff808f3e123226879f8d8aff4051e49dc76ac379afefe2d99",
+              "typeId": "6b15335cb5ed6ff0367407b72a6510c66b967a27eaffe835a3aab15ed74f9ce9",
+              "vibLevel": "35af4c104d2a42fcf6aa4cbbf461f2bed83618f5750c334a82f6c514b8e61707"
+            },
+            "path": "candidate/single-thread/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/tiny-off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "36",
+          "energy": "4.18289019462447E-8",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 36,
+              "generated": 36,
+              "commit_s": "0.00018311600000000001"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "c743f403a8bc4ef149d22622126b648140f5dc06f0b8612472e22b9fcc1692b9",
+              "U": "f836800de086da361a0b4fdad8198a4c5ca4cc11b8da3aad9ba7f94f589e3f0f",
+              "classification": "c63d0f8d145c7bd18607a1071b108c644f3f2d2ba7e981f85d03b989bcdaf131",
+              "newParcel": "0a49fda7a7041efa91524b580c8031df23fe75db1e36a2733734bc795cbe06cb",
+              "origId": "ad34a04c2d8d2a6be196c87c5544b9415bbaa87b57f7866abb51f5d8d5d161ef",
+              "origProcId": "1eb91a4f4743e6464297c5109e0ec2dde86ab205b72b4491d53a7a5b043ad306",
+              "typeId": "55942bc4db3cd30128c95be85f28fae3a585a1a817a216fe0c4fbdccee65020a",
+              "vibLevel": "4597dd0d7fad1e0a3d39eb44a340302d34443c97cae17123c4fb722e381c7efd"
+            },
+            "path": "candidate/tiny-off/case/processor0/4.15003055875e-10/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 36,
+            "files": {
+              "ERot": "1f82152a9df750f7db29ef3283d392456b60abb05743a221b75162c8b8946481",
+              "U": "46b7fb8370e6ac0075385140726c0764cda1aaef09254ce8de0677e827303619",
+              "classification": "7e15b8f1ef125252efa2501b7ca65c8d3b319872605c70117cb9e499565ecf09",
+              "newParcel": "ee2bd6a2c79bed0c4ec6a857a4f014027a5241354c0499796d7411dc78c3cf72",
+              "origId": "07ab93c7575409db0aa35995cbb60c085be513fdd18c97b82f58556c16af0df7",
+              "origProcId": "618d69e1d3b783ec4f619511336b7a854d010311d12d15a349a1688da853a63f",
+              "positions": "b552f6df3ef3b9c65326c35991550c0a455eddc045823ca405761788265e5050",
+              "typeId": "4d1b7909d437e6d64c10536606441bec72517a4252cb12d681954e51fb00adc5",
+              "vibLevel": "9c13510d30c0d034bed0a85c8fe2174efa125fe0e1b36b9dc9888bb9833f9755"
+            },
+            "path": "candidate/tiny-off/case/processor1/4.15003055875e-10/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/tiny-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "36",
+          "energy": "4.18289019462447E-8",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 36,
+              "generated": 36,
+              "commit_s": "0.00017696199999999999"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 1,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0.00017696199999999999"
+            }
+          ]
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "c743f403a8bc4ef149d22622126b648140f5dc06f0b8612472e22b9fcc1692b9",
+              "U": "f836800de086da361a0b4fdad8198a4c5ca4cc11b8da3aad9ba7f94f589e3f0f",
+              "classification": "c63d0f8d145c7bd18607a1071b108c644f3f2d2ba7e981f85d03b989bcdaf131",
+              "newParcel": "0a49fda7a7041efa91524b580c8031df23fe75db1e36a2733734bc795cbe06cb",
+              "origId": "ad34a04c2d8d2a6be196c87c5544b9415bbaa87b57f7866abb51f5d8d5d161ef",
+              "origProcId": "1eb91a4f4743e6464297c5109e0ec2dde86ab205b72b4491d53a7a5b043ad306",
+              "typeId": "55942bc4db3cd30128c95be85f28fae3a585a1a817a216fe0c4fbdccee65020a",
+              "vibLevel": "4597dd0d7fad1e0a3d39eb44a340302d34443c97cae17123c4fb722e381c7efd"
+            },
+            "path": "candidate/tiny-on/case/processor0/4.15003055875e-10/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 36,
+            "files": {
+              "ERot": "1f82152a9df750f7db29ef3283d392456b60abb05743a221b75162c8b8946481",
+              "U": "46b7fb8370e6ac0075385140726c0764cda1aaef09254ce8de0677e827303619",
+              "classification": "7e15b8f1ef125252efa2501b7ca65c8d3b319872605c70117cb9e499565ecf09",
+              "newParcel": "ee2bd6a2c79bed0c4ec6a857a4f014027a5241354c0499796d7411dc78c3cf72",
+              "origId": "07ab93c7575409db0aa35995cbb60c085be513fdd18c97b82f58556c16af0df7",
+              "origProcId": "618d69e1d3b783ec4f619511336b7a854d010311d12d15a349a1688da853a63f",
+              "positions": "b552f6df3ef3b9c65326c35991550c0a455eddc045823ca405761788265e5050",
+              "typeId": "4d1b7909d437e6d64c10536606441bec72517a4252cb12d681954e51fb00adc5",
+              "vibLevel": "9c13510d30c0d034bed0a85c8fe2174efa125fe0e1b36b9dc9888bb9833f9755"
+            },
+            "path": "candidate/tiny-on/case/processor1/4.15003055875e-10/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/wide-default": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13543",
+          "energy": "0.0000158444668806241",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 13557,
+              "generated": 13557,
+              "commit_s": "0.0013869419999999999"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/wide-default/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13543,
+            "files": {
+              "ERot": "706e46acb851c9351dec133ec0994be5663ada250bb3deff9e187c143479ed24",
+              "U": "8177328de0317f414a535c0ee6654a5bb46ca7b6fab61c3347e7487ba39dc290",
+              "classification": "4b9a72f01c5f8fcfd48447502a9a880a9e08f668d808f402032da0b27bd0323d",
+              "newParcel": "0cacc2d7f341f7ddf3a4b0c95628b4735e366758749811affa2290f573e2918b",
+              "origId": "db6c2110f438bac899b7c1f90d981951ec2a58f50bb29d2dcd9bd455edd0d911",
+              "origProcId": "ff7a6909d6956030a74628c20af41cc840723a26c3cdb6d1c180e779648e1d5d",
+              "positions": "c04882cfc5f0cc3067004622b8ff8362965ca64fd2cb562cc8e0b05d77f8ec9d",
+              "typeId": "da0162095147e0fb412671a91b19de8cb6d30c43d1a610265d5950c7a6f91cd4",
+              "vibLevel": "083c01af46b1c85a5c717d05b14c12bc17fd7e7cc9daaca3f433ce6837f1994e"
+            },
+            "path": "candidate/wide-default/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/wide-no-diag-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13543",
+          "energy": "0.0000158444668806241",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {},
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/wide-no-diag-on/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13543,
+            "files": {
+              "ERot": "706e46acb851c9351dec133ec0994be5663ada250bb3deff9e187c143479ed24",
+              "U": "8177328de0317f414a535c0ee6654a5bb46ca7b6fab61c3347e7487ba39dc290",
+              "classification": "4b9a72f01c5f8fcfd48447502a9a880a9e08f668d808f402032da0b27bd0323d",
+              "newParcel": "0cacc2d7f341f7ddf3a4b0c95628b4735e366758749811affa2290f573e2918b",
+              "origId": "db6c2110f438bac899b7c1f90d981951ec2a58f50bb29d2dcd9bd455edd0d911",
+              "origProcId": "ff7a6909d6956030a74628c20af41cc840723a26c3cdb6d1c180e779648e1d5d",
+              "positions": "c04882cfc5f0cc3067004622b8ff8362965ca64fd2cb562cc8e0b05d77f8ec9d",
+              "typeId": "da0162095147e0fb412671a91b19de8cb6d30c43d1a610265d5950c7a6f91cd4",
+              "vibLevel": "083c01af46b1c85a5c717d05b14c12bc17fd7e7cc9daaca3f433ce6837f1994e"
+            },
+            "path": "candidate/wide-no-diag-on/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/wide-off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13543",
+          "energy": "0.0000158444668806241",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 13557,
+              "generated": 13557,
+              "commit_s": "0.0011638289999999999"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/wide-off/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13543,
+            "files": {
+              "ERot": "706e46acb851c9351dec133ec0994be5663ada250bb3deff9e187c143479ed24",
+              "U": "8177328de0317f414a535c0ee6654a5bb46ca7b6fab61c3347e7487ba39dc290",
+              "classification": "4b9a72f01c5f8fcfd48447502a9a880a9e08f668d808f402032da0b27bd0323d",
+              "newParcel": "0cacc2d7f341f7ddf3a4b0c95628b4735e366758749811affa2290f573e2918b",
+              "origId": "db6c2110f438bac899b7c1f90d981951ec2a58f50bb29d2dcd9bd455edd0d911",
+              "origProcId": "ff7a6909d6956030a74628c20af41cc840723a26c3cdb6d1c180e779648e1d5d",
+              "positions": "c04882cfc5f0cc3067004622b8ff8362965ca64fd2cb562cc8e0b05d77f8ec9d",
+              "typeId": "da0162095147e0fb412671a91b19de8cb6d30c43d1a610265d5950c7a6f91cd4",
+              "vibLevel": "083c01af46b1c85a5c717d05b14c12bc17fd7e7cc9daaca3f433ce6837f1994e"
+            },
+            "path": "candidate/wide-off/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "candidate/wide-on": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "ea103aea66301dd2bb2963709c0dbd531bf4dc7f10c296a24e84d6968c316fd6",
+        "steps": 1,
+        "physical": {
+          "particles": "13543",
+          "energy": "0.0000158444668806241",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 13557,
+              "generated": 13557,
+              "commit_s": "0.00077972299999999996"
+            }
+          ],
+          "batch": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "batches": 0,
+              "parcels": 0,
+              "maxBatch": 0,
+              "fullBatches": 0,
+              "fallbackBatches": 0,
+              "prepare_s": "0",
+              "construct_s": "0",
+              "publish_s": "0",
+              "fallback_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "batches": 2,
+              "parcels": 13557,
+              "maxBatch": 8192,
+              "fullBatches": 1,
+              "fallbackBatches": 0,
+              "prepare_s": "0.00060952499999999998",
+              "construct_s": "0.000072775999999999996",
+              "publish_s": "0.000097422000000000003",
+              "fallback_s": "0"
+            }
+          ]
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "candidate/wide-on/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13543,
+            "files": {
+              "ERot": "706e46acb851c9351dec133ec0994be5663ada250bb3deff9e187c143479ed24",
+              "U": "8177328de0317f414a535c0ee6654a5bb46ca7b6fab61c3347e7487ba39dc290",
+              "classification": "4b9a72f01c5f8fcfd48447502a9a880a9e08f668d808f402032da0b27bd0323d",
+              "newParcel": "0cacc2d7f341f7ddf3a4b0c95628b4735e366758749811affa2290f573e2918b",
+              "origId": "db6c2110f438bac899b7c1f90d981951ec2a58f50bb29d2dcd9bd455edd0d911",
+              "origProcId": "ff7a6909d6956030a74628c20af41cc840723a26c3cdb6d1c180e779648e1d5d",
+              "positions": "c04882cfc5f0cc3067004622b8ff8362965ca64fd2cb562cc8e0b05d77f8ec9d",
+              "typeId": "da0162095147e0fb412671a91b19de8cb6d30c43d1a610265d5950c7a6f91cd4",
+              "vibLevel": "083c01af46b1c85a5c717d05b14c12bc17fd7e7cc9daaca3f433ce6837f1994e"
+            },
+            "path": "candidate/wide-on/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "old/dlb-active": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 48,
+        "physical": {
+          "particles": "1419610",
+          "energy": "0.00152678569215902",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00052044400000000001"
+            },
+            {
+              "calls": 48,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 48,
+              "rank": 0,
+              "hits": 48,
+              "inserted": 325540,
+              "generated": 325540,
+              "commit_s": "0.086023724999999995"
+            }
+          ],
+          "batch": []
+        },
+        "dlb": {
+          "changed_cells": 1438,
+          "sent_received_rank0": [
+            343,
+            46737
+          ]
+        },
+        "mixed_hits": {
+          "totals": {
+            "inletCells": 800,
+            "wallCells": 800,
+            "serialChunks": 0,
+            "initialHits": 2,
+            "initialFallback": 0,
+            "dlbHits": 2,
+            "dlbFallback": 0,
+            "unpackHits": 96,
+            "unpackFallback": 0,
+            "overlapHits": 96,
+            "overlapFallback": 0
+          },
+          "ranks": [
+            {
+              "rank": "0",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            },
+            {
+              "rank": "1",
+              "inletCells": "400",
+              "wallCells": "400",
+              "initialHits": "1",
+              "initialFallback": "0",
+              "dlbHits": "1",
+              "dlbFallback": "0",
+              "unpackHits": "48",
+              "unpackFallback": "0",
+              "overlapHits": "48",
+              "overlapFallback": "0",
+              "serialChunks": "0"
+            }
+          ]
+        },
+        "field_hits": [
+          48,
+          48
+        ]
+      },
+      "old/native": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 1,
+        "physical": {
+          "particles": "6779",
+          "energy": "0.00000792886425444887",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 6783,
+              "generated": 6783,
+              "commit_s": "0.00066566100000000001"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "6d59261bc2e4b1d83bc105c5de6b62e136e4b378af574d90d56312de05eb1525",
+              "U": "616f87da6ca4b5168302dbf02dd435f3bccc13425451bb7483bf605f36fae861",
+              "classification": "0f6550b44ff8103a7ee78da8987f4cea53ed82d6937c0130bae443c78f0e9119",
+              "newParcel": "6520b133aaa4c5467b9648d25753df6246dc0eba49bf2840aacc9aceab4fc2e6",
+              "origId": "dce292b135041e60e8aa7594420d8d6144fdc373771012a5c614a0bed7fdc6f6",
+              "origProcId": "48801157fce8e90ff96cd116296c46eb96afe2214261d6c42ec64ff7a19a131a",
+              "typeId": "c80e5f3aec685f063b43e9b9952b7f52a01351c37f8bdcb12c1de30ed3d7ae94",
+              "vibLevel": "259c777eb5759ef03661406365aa1e6f6a046a9056c420694cc9df79de97ebf9"
+            },
+            "path": "old/native/case/processor0/6.640048894e-08/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 6779,
+            "files": {
+              "ERot": "63c680ffc998bdc6fee7c53b8bc1eecdbd8c6c2d8822a16e5ab50523ff4aad6f",
+              "U": "3a4a1969a4e27d004e62c9d1084842405fea378b2aad7ff507bc60bcd7efff01",
+              "classification": "c67839121989f6883f00e23bbfdf1ddb4c70143f9a084a2f1fcce51be5fe3058",
+              "newParcel": "f15b05a7e18a9dc30f35c3b2805fd822bd38e2762398748eedd8dbd140d0c9bd",
+              "origId": "a668eaacc7acc96e84dfd0f7f60edd17668b3a162a7615c5d11761441e23b9fc",
+              "origProcId": "137b71614deff6914343d970e7ab8d70c7a211c707a7e44baed961dba47b5201",
+              "positions": "b0f7e5cb8bbd19819f47ca108ffe773164f6a763f723cdf507c9752f19f7f1e0",
+              "typeId": "b51d624cfd96a1d32cd0875d4b45802502084022ea13382d5bafcf53f402c680",
+              "vibLevel": "5e9e6ee78d6686701ea0047c4c3f36e5bc5c9aa4635935fd103dc4a00dd8ba50"
+            },
+            "path": "old/native/case/processor1/6.640048894e-08/lagrangian/dsmc"
+          }
+        }
+      },
+      "old/off": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 1,
+        "physical": {
+          "particles": "13566",
+          "energy": "0.000015838057475918",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 13578,
+              "generated": 0,
+              "commit_s": "0.001175129000000159"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "old/off/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13566,
+            "files": {
+              "ERot": "56a598612f21d346b98c3d9218fc520779ecf475c11c7782940552d0be5e0a2b",
+              "U": "8af77a303964764d94c1e366a33acac856e1ffcac95093fbb5be4277140fb1c0",
+              "classification": "9c23049c065e7946a67de25dea2d5947857a6672a2c08d281d01284b86ae811c",
+              "newParcel": "5a8581a5f60626cd714f1adb78c05f655fa5d8109a526d21f743b2fbea3b4c1c",
+              "origId": "f775c2f192b3ad610fa125cc6bb0d16d19058d06afb8d06771d4e23ffc89086c",
+              "origProcId": "ae69b9e8ff528011d53a4f5fb275f8d7f26fa7de33f21844f7cb42312106c7d3",
+              "positions": "70f85f707b9e8b5ff808f3e123226879f8d8aff4051e49dc76ac379afefe2d99",
+              "typeId": "6b15335cb5ed6ff0367407b72a6510c66b967a27eaffe835a3aab15ed74f9ce9",
+              "vibLevel": "35af4c104d2a42fcf6aa4cbbf461f2bed83618f5750c334a82f6c514b8e61707"
+            },
+            "path": "old/off/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "old/serial": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 1,
+        "physical": {
+          "particles": "13566",
+          "energy": "0.0000158380574759181",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 0,
+              "inserted": 13578,
+              "generated": 0,
+              "commit_s": "0.0011452460000001368"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "old/serial/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13566,
+            "files": {
+              "ERot": "56a598612f21d346b98c3d9218fc520779ecf475c11c7782940552d0be5e0a2b",
+              "U": "8af77a303964764d94c1e366a33acac856e1ffcac95093fbb5be4277140fb1c0",
+              "classification": "9c23049c065e7946a67de25dea2d5947857a6672a2c08d281d01284b86ae811c",
+              "newParcel": "5a8581a5f60626cd714f1adb78c05f655fa5d8109a526d21f743b2fbea3b4c1c",
+              "origId": "f775c2f192b3ad610fa125cc6bb0d16d19058d06afb8d06771d4e23ffc89086c",
+              "origProcId": "ae69b9e8ff528011d53a4f5fb275f8d7f26fa7de33f21844f7cb42312106c7d3",
+              "positions": "70f85f707b9e8b5ff808f3e123226879f8d8aff4051e49dc76ac379afefe2d99",
+              "typeId": "6b15335cb5ed6ff0367407b72a6510c66b967a27eaffe835a3aab15ed74f9ce9",
+              "vibLevel": "35af4c104d2a42fcf6aa4cbbf461f2bed83618f5750c334a82f6c514b8e61707"
+            },
+            "path": "old/serial/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      },
+      "old/tiny": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 1,
+        "physical": {
+          "particles": "36",
+          "energy": "4.18289019462447E-8",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 36,
+              "generated": 36,
+              "commit_s": "0.000177085"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "c743f403a8bc4ef149d22622126b648140f5dc06f0b8612472e22b9fcc1692b9",
+              "U": "f836800de086da361a0b4fdad8198a4c5ca4cc11b8da3aad9ba7f94f589e3f0f",
+              "classification": "c63d0f8d145c7bd18607a1071b108c644f3f2d2ba7e981f85d03b989bcdaf131",
+              "newParcel": "0a49fda7a7041efa91524b580c8031df23fe75db1e36a2733734bc795cbe06cb",
+              "origId": "ad34a04c2d8d2a6be196c87c5544b9415bbaa87b57f7866abb51f5d8d5d161ef",
+              "origProcId": "1eb91a4f4743e6464297c5109e0ec2dde86ab205b72b4491d53a7a5b043ad306",
+              "typeId": "55942bc4db3cd30128c95be85f28fae3a585a1a817a216fe0c4fbdccee65020a",
+              "vibLevel": "4597dd0d7fad1e0a3d39eb44a340302d34443c97cae17123c4fb722e381c7efd"
+            },
+            "path": "old/tiny/case/processor0/4.15003055875e-10/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 36,
+            "files": {
+              "ERot": "1f82152a9df750f7db29ef3283d392456b60abb05743a221b75162c8b8946481",
+              "U": "46b7fb8370e6ac0075385140726c0764cda1aaef09254ce8de0677e827303619",
+              "classification": "7e15b8f1ef125252efa2501b7ca65c8d3b319872605c70117cb9e499565ecf09",
+              "newParcel": "ee2bd6a2c79bed0c4ec6a857a4f014027a5241354c0499796d7411dc78c3cf72",
+              "origId": "07ab93c7575409db0aa35995cbb60c085be513fdd18c97b82f58556c16af0df7",
+              "origProcId": "618d69e1d3b783ec4f619511336b7a854d010311d12d15a349a1688da853a63f",
+              "positions": "b552f6df3ef3b9c65326c35991550c0a455eddc045823ca405761788265e5050",
+              "typeId": "4d1b7909d437e6d64c10536606441bec72517a4252cb12d681954e51fb00adc5",
+              "vibLevel": "9c13510d30c0d034bed0a85c8fe2174efa125fe0e1b36b9dc9888bb9833f9755"
+            },
+            "path": "old/tiny/case/processor1/4.15003055875e-10/lagrangian/dsmc"
+          }
+        }
+      },
+      "old/wide": {
+        "solver_sha": "ff6108f1c4c1f43d461a75f57694fe4d7a08130b13e8712b0015c4c55a57218d",
+        "library_sha": "0dc843e9aade510b14e80866c3f954d1f7348e37eee8757a9480d783db6213f1",
+        "steps": 1,
+        "physical": {
+          "particles": "13543",
+          "energy": "0.0000158444668806241",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "diagnostics": {
+          "inflow": [
+            {
+              "calls": 1,
+              "rank": 0,
+              "hits": 0,
+              "inserted": 0,
+              "generated": 0,
+              "commit_s": "0"
+            },
+            {
+              "calls": 1,
+              "rank": 1,
+              "hits": 1,
+              "inserted": 13557,
+              "generated": 13557,
+              "commit_s": "0.0028108029999999997"
+            }
+          ],
+          "batch": []
+        },
+        "ordered_output": {
+          "0": {
+            "particles": 0,
+            "files": {
+              "ERot": "d1fe026f3cbf7e51f92770af260e4db426d8e97520f1cbed440db7a6862fd4a9",
+              "U": "6834ed42f3b344cd64c5b5a647f72ee54903d9f79dc3a91f75fc5ef628f44e70",
+              "classification": "8ec07465729aa8823fe337aaf75cb207b15b3bf38ea458937572dcfeba0711d6",
+              "newParcel": "3ebe26fdf6c0a09f0055e541156bb9d20e9cc18066d643b0f4b8afc7c6c1daca",
+              "origId": "1fe354703143b2a88ae79930b1ff253b956a6f4a205f282534e79dcedc0b48ad",
+              "origProcId": "8c9ebe9b57810276e7650de98a59323cbd7dda5a02aa5612d5ad074c0cea5f1e",
+              "typeId": "ea27ab4eb9dc47238820a3594b3a5ab614f80a297fabb2fa2b1936983894edd8",
+              "vibLevel": "dce7723dc50bb2a09f1822991c28a43d54b0ff762ab473b11aefbae0378081f6"
+            },
+            "path": "old/wide/case/processor0/1.3280097788e-07/lagrangian/dsmc"
+          },
+          "1": {
+            "particles": 13543,
+            "files": {
+              "ERot": "706e46acb851c9351dec133ec0994be5663ada250bb3deff9e187c143479ed24",
+              "U": "8177328de0317f414a535c0ee6654a5bb46ca7b6fab61c3347e7487ba39dc290",
+              "classification": "4b9a72f01c5f8fcfd48447502a9a880a9e08f668d808f402032da0b27bd0323d",
+              "newParcel": "0cacc2d7f341f7ddf3a4b0c95628b4735e366758749811affa2290f573e2918b",
+              "origId": "db6c2110f438bac899b7c1f90d981951ec2a58f50bb29d2dcd9bd455edd0d911",
+              "origProcId": "ff7a6909d6956030a74628c20af41cc840723a26c3cdb6d1c180e779648e1d5d",
+              "positions": "c04882cfc5f0cc3067004622b8ff8362965ca64fd2cb562cc8e0b05d77f8ec9d",
+              "typeId": "da0162095147e0fb412671a91b19de8cb6d30c43d1a610265d5950c7a6f91cd4",
+              "vibLevel": "083c01af46b1c85a5c717d05b14c12bc17fd7e7cc9daaca3f433ce6837f1994e"
+            },
+            "path": "old/wide/case/processor1/1.3280097788e-07/lagrangian/dsmc"
+          }
+        }
+      }
+    },
+    "comparisons": {
+      "old/native vs candidate/native-on": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/wide vs candidate/wide-default": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/wide vs candidate/wide-off": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/wide vs candidate/wide-on": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/wide vs candidate/wide-no-diag-on": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/tiny vs candidate/tiny-off": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "candidate/tiny-off vs candidate/tiny-on": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/off vs candidate/inflow-off": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/serial vs candidate/single-thread": {
+        "delta_percent": {
+          "particles": "0.00000000",
+          "energy": "0.00000000",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": true
+      },
+      "old/dlb-active vs candidate/dlb-off": {
+        "delta_percent": {
+          "particles": "0.00014088",
+          "energy": "0.00027346",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": false
+      },
+      "candidate/dlb-off vs candidate/dlb-on": {
+        "delta_percent": {
+          "particles": "0.00021133",
+          "energy": "0.00017139",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": false
+      },
+      "candidate/dlb-off vs candidate/dlb-no-diag-on": {
+        "delta_percent": {
+          "particles": "0.00077486",
+          "energy": "0.00064985",
+          "cumulative_collisions": "0",
+          "final_collisions": "0"
+        },
+        "ordered_files_exact": false
+      },
+      "candidate/long-off vs candidate/long-on": {
+        "delta_percent": {
+          "particles": "0.00137902",
+          "energy": "0.01063157",
+          "cumulative_collisions": "0.01613372",
+          "final_collisions": "0.05700875"
+        },
+        "ordered_files_exact": false,
+        "worst_printed_frame": {
+          "particles": {
+            "max_percent": "0.03124435",
+            "step": 189
+          },
+          "energy": {
+            "max_percent": "0.04713646",
+            "step": 285
+          }
+        }
+      }
+    },
+    "failures": {}
+  }
+}

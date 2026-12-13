@@ -1,0 +1,1706 @@
+{
+  "passed": false,
+  "run_id": "phase4-p2-local-02",
+  "steps": 300,
+  "seed": 412153,
+  "ranks": 2,
+  "threads": 4,
+  "relative_limits_strict": {
+    "N": 0.0005,
+    "E": 0.0005,
+    "printed_cumulative_collisions": 0.002,
+    "final_step_collisions": 0.02
+  },
+  "build": {
+    "passed": true,
+    "note": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-dev/phase4-p2-delta-note.txt",
+    "products": {
+      "dsmcFoam+": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+",
+        "expected": "5576851077972e84da4b10e4a529d7a1c13a714239ffbb9ea1ecccdb29275c89",
+        "actual": "5576851077972e84da4b10e4a529d7a1c13a714239ffbb9ea1ecccdb29275c89",
+        "match": true
+      },
+      "dsmcInitialise+": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+",
+        "expected": "c146de431aece69c0ba28092d6d7347f3cb09189161ee3f848a5ad32c392b4c2",
+        "actual": "c146de431aece69c0ba28092d6d7347f3cb09189161ee3f848a5ad32c392b4c2",
+        "match": true
+      },
+      "reconstructPar": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/reconstructPar",
+        "expected": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+        "actual": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+        "match": true
+      },
+      "liblagrangian+.so": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so",
+        "expected": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+        "actual": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+        "match": true
+      },
+      "libdsmcFoam+.so": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so",
+        "expected": "a7afbc70c83a3e93bb9a478a021601f413c9fb4ab19b27fff0bc0892b53c9828",
+        "actual": "a7afbc70c83a3e93bb9a478a021601f413c9fb4ab19b27fff0bc0892b53c9828",
+        "match": true
+      },
+      "libreconstruct.so": {
+        "path": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libreconstruct.so",
+        "expected": "af115cb30a13f5317b3e4d115ab6c5b352ef3fa26768836ac6b73ed863ea90d4",
+        "actual": "af115cb30a13f5317b3e4d115ab6c5b352ef3fa26768836ac6b73ed863ea90d4",
+        "match": true
+      }
+    },
+    "solver": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+",
+    "mpi": "/home/superxcx/intel/oneapi/mpi/2021.16/bin/mpirun",
+    "ldd_exit_code": 0,
+    "solver_links_match": true
+  },
+  "arms": {
+    "IFB": {
+      "exit_code": 0,
+      "checks": {
+        "exit_zero_and_completed": true,
+        "frames_and_stuck": true,
+        "no_fatal_or_nonfinite": true,
+        "seed_threads_and_local_launch": true,
+        "affinity": true,
+        "forced_change": true,
+        "one_summary_per_rank": true,
+        "toggles_and_hits": true,
+        "D1_off": true
+      },
+      "frames": [
+        {
+          "step": 10,
+          "N": 1330299,
+          "E": 0.001522014329663102,
+          "stuck": 0,
+          "collisions": 26280
+        },
+        {
+          "step": 20,
+          "N": 1353957,
+          "E": 0.0015286479340909018,
+          "stuck": 0,
+          "collisions": 36082
+        },
+        {
+          "step": 30,
+          "N": 1377414,
+          "E": 0.0015374154936463257,
+          "stuck": 0,
+          "collisions": 46144
+        },
+        {
+          "step": 40,
+          "N": 1401046,
+          "E": 0.0015486166915395661,
+          "stuck": 0,
+          "collisions": 56946
+        },
+        {
+          "step": 50,
+          "N": 1424410,
+          "E": 0.00156092772568925,
+          "stuck": 0,
+          "collisions": 66906
+        },
+        {
+          "step": 60,
+          "N": 1447659,
+          "E": 0.0015742559101266324,
+          "stuck": 0,
+          "collisions": 76691
+        },
+        {
+          "step": 70,
+          "N": 1471240,
+          "E": 0.0015890262795616671,
+          "stuck": 0,
+          "collisions": 85762
+        },
+        {
+          "step": 80,
+          "N": 1494385,
+          "E": 0.0016037571127822386,
+          "stuck": 0,
+          "collisions": 94719
+        },
+        {
+          "step": 90,
+          "N": 1517737,
+          "E": 0.0016197509239651848,
+          "stuck": 0,
+          "collisions": 103093
+        },
+        {
+          "step": 100,
+          "N": 1540849,
+          "E": 0.0016358914401279543,
+          "stuck": 0,
+          "collisions": 111752
+        },
+        {
+          "step": 110,
+          "N": 1563974,
+          "E": 0.0016527327174144931,
+          "stuck": 0,
+          "collisions": 119675
+        },
+        {
+          "step": 120,
+          "N": 1586483,
+          "E": 0.0016690736462784557,
+          "stuck": 0,
+          "collisions": 127967
+        },
+        {
+          "step": 130,
+          "N": 1609148,
+          "E": 0.0016859983811175325,
+          "stuck": 0,
+          "collisions": 134756
+        },
+        {
+          "step": 140,
+          "N": 1631290,
+          "E": 0.0017028968091886494,
+          "stuck": 0,
+          "collisions": 141886
+        },
+        {
+          "step": 150,
+          "N": 1653840,
+          "E": 0.0017204237018767935,
+          "stuck": 0,
+          "collisions": 149507
+        },
+        {
+          "step": 160,
+          "N": 1675700,
+          "E": 0.0017373423571694988,
+          "stuck": 0,
+          "collisions": 156471
+        },
+        {
+          "step": 170,
+          "N": 1697527,
+          "E": 0.0017544973314520388,
+          "stuck": 0,
+          "collisions": 163591
+        },
+        {
+          "step": 180,
+          "N": 1719009,
+          "E": 0.0017713255073567877,
+          "stuck": 0,
+          "collisions": 170072
+        },
+        {
+          "step": 190,
+          "N": 1740564,
+          "E": 0.0017885773066213973,
+          "stuck": 0,
+          "collisions": 177122
+        },
+        {
+          "step": 200,
+          "N": 1761664,
+          "E": 0.0018054022583154632,
+          "stuck": 0,
+          "collisions": 183851
+        },
+        {
+          "step": 210,
+          "N": 1782108,
+          "E": 0.0018215395195018194,
+          "stuck": 0,
+          "collisions": 189571
+        },
+        {
+          "step": 220,
+          "N": 1802401,
+          "E": 0.0018377554225780266,
+          "stuck": 0,
+          "collisions": 195628
+        },
+        {
+          "step": 230,
+          "N": 1822502,
+          "E": 0.0018538770168273046,
+          "stuck": 0,
+          "collisions": 201434
+        },
+        {
+          "step": 240,
+          "N": 1842530,
+          "E": 0.001870089113134577,
+          "stuck": 0,
+          "collisions": 207449
+        },
+        {
+          "step": 250,
+          "N": 1862243,
+          "E": 0.0018858571182480577,
+          "stuck": 0,
+          "collisions": 213675
+        },
+        {
+          "step": 260,
+          "N": 1882402,
+          "E": 0.001902199488263729,
+          "stuck": 0,
+          "collisions": 219518
+        },
+        {
+          "step": 270,
+          "N": 1901132,
+          "E": 0.0019169552192616008,
+          "stuck": 0,
+          "collisions": 224890
+        },
+        {
+          "step": 280,
+          "N": 1920088,
+          "E": 0.0019322206206718296,
+          "stuck": 0,
+          "collisions": 230036
+        },
+        {
+          "step": 290,
+          "N": 1938954,
+          "E": 0.0019473115558286697,
+          "stuck": 0,
+          "collisions": 234877
+        },
+        {
+          "step": 300,
+          "N": 1957646,
+          "E": 0.001962097723319396,
+          "stuck": 0,
+          "collisions": 240475
+        }
+      ],
+      "affinity": [
+        [
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "723841",
+            "tid": "0",
+            "team": "4",
+            "cpu": "0",
+            "affinity": "0"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "723841",
+            "tid": "1",
+            "team": "4",
+            "cpu": "1",
+            "affinity": "1"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "723841",
+            "tid": "2",
+            "team": "4",
+            "cpu": "2",
+            "affinity": "2"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "723841",
+            "tid": "3",
+            "team": "4",
+            "cpu": "3",
+            "affinity": "3"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "723842",
+            "tid": "0",
+            "team": "4",
+            "cpu": "4",
+            "affinity": "4"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "723842",
+            "tid": "1",
+            "team": "4",
+            "cpu": "5",
+            "affinity": "5"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "723842",
+            "tid": "2",
+            "team": "4",
+            "cpu": "6",
+            "affinity": "6"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "723842",
+            "tid": "3",
+            "team": "4",
+            "cpu": "7",
+            "affinity": "7"
+          }
+        ]
+      ],
+      "affinity_leaks": 0,
+      "anomaly_matches": [],
+      "forced_change": [
+        {
+          "step": "40",
+          "windowSteps": "40",
+          "mode": "proportional",
+          "backOffCriterion": "legacy",
+          "reason": "forced",
+          "action": "execute",
+          "lastI": "0",
+          "I": "-1",
+          "futile": "0",
+          "rem": "0",
+          "nChanged": "1974",
+          "outcome": "AcceptedChanged",
+          "mMin": "1",
+          "mMax": "1",
+          "deadbandRanks": "0",
+          "clampedRanks": "0",
+          "maxWorkRank": "-1",
+          "minWorkRank": "-1"
+        }
+      ],
+      "rank_summaries": [
+        [
+          {
+            "rank": "0",
+            "mask": "N1:0,N2:0,N3:0,N4:0,N5:0,D1:0",
+            "n1Skip": "0",
+            "n1Refresh": "0",
+            "n2Hit": "0",
+            "n2Miss": "0",
+            "n2Fallback": "0",
+            "n3Hit": "0",
+            "n3Fallback": "0",
+            "n4Hit": "0",
+            "n4Fallback": "0",
+            "n5Hit": "0",
+            "n5Parcels": "0",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "0",
+            "m2RelSendBeforeUnpack": "0",
+            "f1CellWeight": "0",
+            "f2OwnedCache": "0",
+            "m1DelHits": "0",
+            "m1DelParcels": "0",
+            "m2RelHits": "0",
+            "m2RelBytes": "0",
+            "f1Hits": "0",
+            "f2Hits": "0"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "mask": "N1:0,N2:0,N3:0,N4:0,N5:0,D1:0",
+            "n1Skip": "0",
+            "n1Refresh": "0",
+            "n2Hit": "0",
+            "n2Miss": "0",
+            "n2Fallback": "0",
+            "n3Hit": "0",
+            "n3Fallback": "0",
+            "n4Hit": "0",
+            "n4Fallback": "0",
+            "n5Hit": "0",
+            "n5Parcels": "0",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "0",
+            "m2RelSendBeforeUnpack": "0",
+            "f1CellWeight": "0",
+            "f2OwnedCache": "0",
+            "m1DelHits": "0",
+            "m1DelParcels": "0",
+            "m2RelHits": "0",
+            "m2RelBytes": "0",
+            "f1Hits": "0",
+            "f2Hits": "0"
+          }
+        ]
+      ],
+      "D1_snapshots": [],
+      "D1_sampling": [],
+      "command": {
+        "argv": [
+          "timeout",
+          "-k",
+          "10",
+          "900",
+          "/home/superxcx/intel/oneapi/mpi/2021.16/bin/mpirun",
+          "-bootstrap",
+          "fork",
+          "-outfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/IFB/rank-%r.stdout",
+          "-errfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/IFB/rank-%r.stderr",
+          "-np",
+          "2",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+"
+        ],
+        "env": {
+          "OMP_NUM_THREADS": "4",
+          "OMP_DYNAMIC": "false",
+          "OMP_PROC_BIND": "close",
+          "OMP_PLACES": "threads",
+          "OMP_DISPLAY_AFFINITY": "false",
+          "OMP_SCHEDULE": "static",
+          "I_MPI_PIN": "on",
+          "I_MPI_PIN_DOMAIN": "4",
+          "I_MPI_PIN_PROCESSOR_LIST": "0,1,2,3,4,5,6,7",
+          "I_MPI_PIN_ORDER": "compact",
+          "I_MPI_PIN_CELL": "unit",
+          "I_MPI_FABRICS": "shm",
+          "I_MPI_HYDRA_BOOTSTRAP": "fork",
+          "I_MPI_HYDRA_IFACE": "lo",
+          "NOMEMPROF": "1",
+          "TMPDIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/IFB/tmp",
+          "DSMC_AFFINITY_OUT_DIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/IFB/affinity"
+        },
+        "cwd": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/IFB/case",
+        "ranks": 2,
+        "threads": 4,
+        "inherited_FOAM_SIGFPE": ""
+      },
+      "compared_to_IFB": {
+        "N": 0.0,
+        "E": 0.0,
+        "printed_cumulative_collisions": 0.0,
+        "final_step_collisions": 0.0
+      },
+      "physical_peaks": {
+        "N": {
+          "step": 10,
+          "IFB": 1330299,
+          "arm": 1330299,
+          "absolute_relative": 0.0
+        },
+        "E": {
+          "step": 10,
+          "IFB": 0.001522014329663102,
+          "arm": 0.001522014329663102,
+          "absolute_relative": 0.0
+        }
+      },
+      "collision_prefixes": {
+        "100": {
+          "IFB_collisions": 704375,
+          "collisions": 704375,
+          "signed_relative": 0.0,
+          "absolute_relative": 0.0
+        },
+        "200": {
+          "IFB_collisions": 2229273,
+          "collisions": 2229273,
+          "signed_relative": 0.0,
+          "absolute_relative": 0.0
+        },
+        "300": {
+          "IFB_collisions": 4386826,
+          "collisions": 4386826,
+          "signed_relative": 0.0,
+          "absolute_relative": 0.0
+        }
+      },
+      "physics_checks": {
+        "N": true,
+        "E": true,
+        "printed_cumulative_collisions": true,
+        "final_step_collisions": true
+      }
+    },
+    "PkgAll+M1M2+F1F2": {
+      "exit_code": 0,
+      "checks": {
+        "exit_zero_and_completed": true,
+        "frames_and_stuck": true,
+        "no_fatal_or_nonfinite": true,
+        "seed_threads_and_local_launch": true,
+        "affinity": true,
+        "forced_change": true,
+        "one_summary_per_rank": true,
+        "toggles_and_hits": true,
+        "D1_off": true
+      },
+      "frames": [
+        {
+          "step": 10,
+          "N": 1330303,
+          "E": 0.0015220394132651153,
+          "stuck": 0,
+          "collisions": 25997
+        },
+        {
+          "step": 20,
+          "N": 1354002,
+          "E": 0.0015286183044607021,
+          "stuck": 0,
+          "collisions": 36273
+        },
+        {
+          "step": 30,
+          "N": 1377400,
+          "E": 0.0015373676382186828,
+          "stuck": 0,
+          "collisions": 46338
+        },
+        {
+          "step": 40,
+          "N": 1400969,
+          "E": 0.0015483797786806893,
+          "stuck": 0,
+          "collisions": 56799
+        },
+        {
+          "step": 50,
+          "N": 1424430,
+          "E": 0.0015607397942911305,
+          "stuck": 0,
+          "collisions": 66816
+        },
+        {
+          "step": 60,
+          "N": 1447589,
+          "E": 0.0015741136729228312,
+          "stuck": 0,
+          "collisions": 76734
+        },
+        {
+          "step": 70,
+          "N": 1471155,
+          "E": 0.0015886746742791,
+          "stuck": 0,
+          "collisions": 85648
+        },
+        {
+          "step": 80,
+          "N": 1494260,
+          "E": 0.0016036293870459926,
+          "stuck": 0,
+          "collisions": 94796
+        },
+        {
+          "step": 90,
+          "N": 1517721,
+          "E": 0.001619573075508992,
+          "stuck": 0,
+          "collisions": 103472
+        },
+        {
+          "step": 100,
+          "N": 1540786,
+          "E": 0.0016358044261968942,
+          "stuck": 0,
+          "collisions": 111534
+        },
+        {
+          "step": 110,
+          "N": 1563862,
+          "E": 0.0016525031853866117,
+          "stuck": 0,
+          "collisions": 119670
+        },
+        {
+          "step": 120,
+          "N": 1586564,
+          "E": 0.0016691408014185853,
+          "stuck": 0,
+          "collisions": 127663
+        },
+        {
+          "step": 130,
+          "N": 1608997,
+          "E": 0.001685909371879535,
+          "stuck": 0,
+          "collisions": 134865
+        },
+        {
+          "step": 140,
+          "N": 1631515,
+          "E": 0.0017028812392543718,
+          "stuck": 0,
+          "collisions": 142641
+        },
+        {
+          "step": 150,
+          "N": 1653829,
+          "E": 0.0017201479247129405,
+          "stuck": 0,
+          "collisions": 149966
+        },
+        {
+          "step": 160,
+          "N": 1675748,
+          "E": 0.0017371325727298759,
+          "stuck": 0,
+          "collisions": 157140
+        },
+        {
+          "step": 170,
+          "N": 1697470,
+          "E": 0.001754165891748041,
+          "stuck": 0,
+          "collisions": 164336
+        },
+        {
+          "step": 180,
+          "N": 1718871,
+          "E": 0.0017710509307764688,
+          "stuck": 0,
+          "collisions": 170983
+        },
+        {
+          "step": 190,
+          "N": 1740391,
+          "E": 0.001788085724827024,
+          "stuck": 0,
+          "collisions": 177051
+        },
+        {
+          "step": 200,
+          "N": 1761390,
+          "E": 0.0018047663178783228,
+          "stuck": 0,
+          "collisions": 183273
+        },
+        {
+          "step": 210,
+          "N": 1782064,
+          "E": 0.0018214693184248956,
+          "stuck": 0,
+          "collisions": 188578
+        },
+        {
+          "step": 220,
+          "N": 1802794,
+          "E": 0.0018381150067547209,
+          "stuck": 0,
+          "collisions": 195010
+        },
+        {
+          "step": 230,
+          "N": 1822864,
+          "E": 0.0018541275434406247,
+          "stuck": 0,
+          "collisions": 201525
+        },
+        {
+          "step": 240,
+          "N": 1842741,
+          "E": 0.0018702608056694087,
+          "stuck": 0,
+          "collisions": 207629
+        },
+        {
+          "step": 250,
+          "N": 1862578,
+          "E": 0.001886169777361681,
+          "stuck": 0,
+          "collisions": 213425
+        },
+        {
+          "step": 260,
+          "N": 1882477,
+          "E": 0.0019022963236561747,
+          "stuck": 0,
+          "collisions": 218536
+        },
+        {
+          "step": 270,
+          "N": 1901475,
+          "E": 0.0019173292092550932,
+          "stuck": 0,
+          "collisions": 223331
+        },
+        {
+          "step": 280,
+          "N": 1920339,
+          "E": 0.001932522952639348,
+          "stuck": 0,
+          "collisions": 230337
+        },
+        {
+          "step": 290,
+          "N": 1939414,
+          "E": 0.0019478682688262856,
+          "stuck": 0,
+          "collisions": 235232
+        },
+        {
+          "step": 300,
+          "N": 1957782,
+          "E": 0.001962500016251118,
+          "stuck": 0,
+          "collisions": 240160
+        }
+      ],
+      "affinity": [
+        [
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "724408",
+            "tid": "0",
+            "team": "4",
+            "cpu": "0",
+            "affinity": "0"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "724408",
+            "tid": "1",
+            "team": "4",
+            "cpu": "1",
+            "affinity": "1"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "724408",
+            "tid": "2",
+            "team": "4",
+            "cpu": "2",
+            "affinity": "2"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "724408",
+            "tid": "3",
+            "team": "4",
+            "cpu": "3",
+            "affinity": "3"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "724409",
+            "tid": "0",
+            "team": "4",
+            "cpu": "4",
+            "affinity": "4"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "724409",
+            "tid": "1",
+            "team": "4",
+            "cpu": "5",
+            "affinity": "5"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "724409",
+            "tid": "2",
+            "team": "4",
+            "cpu": "6",
+            "affinity": "6"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "724409",
+            "tid": "3",
+            "team": "4",
+            "cpu": "7",
+            "affinity": "7"
+          }
+        ]
+      ],
+      "affinity_leaks": 0,
+      "anomaly_matches": [],
+      "forced_change": [
+        {
+          "step": "40",
+          "windowSteps": "40",
+          "mode": "proportional",
+          "backOffCriterion": "legacy",
+          "reason": "forced",
+          "action": "execute",
+          "lastI": "0",
+          "I": "-1",
+          "futile": "0",
+          "rem": "0",
+          "nChanged": "58026",
+          "outcome": "AcceptedChanged",
+          "mMin": "1",
+          "mMax": "1",
+          "deadbandRanks": "0",
+          "clampedRanks": "0",
+          "maxWorkRank": "-1",
+          "minWorkRank": "-1"
+        }
+      ],
+      "rank_summaries": [
+        [
+          {
+            "rank": "0",
+            "mask": "N1:1,N2:1,N3:1,N4:1,N5:1,D1:0",
+            "n1Skip": "300",
+            "n1Refresh": "7",
+            "n2Hit": "299",
+            "n2Miss": "1",
+            "n2Fallback": "0",
+            "n3Hit": "300",
+            "n3Fallback": "0",
+            "n4Hit": "303",
+            "n4Fallback": "0",
+            "n5Hit": "300",
+            "n5Parcels": "235207",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "1",
+            "m2RelSendBeforeUnpack": "1",
+            "f1CellWeight": "24",
+            "f2OwnedCache": "1",
+            "m1DelHits": "1",
+            "m1DelParcels": "716134",
+            "m2RelHits": "1",
+            "m2RelBytes": "85936080",
+            "f1Hits": "300",
+            "f2Hits": "300"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "mask": "N1:1,N2:1,N3:1,N4:1,N5:1,D1:0",
+            "n1Skip": "300",
+            "n1Refresh": "7",
+            "n2Hit": "299",
+            "n2Miss": "1",
+            "n2Fallback": "0",
+            "n3Hit": "300",
+            "n3Fallback": "0",
+            "n4Hit": "309",
+            "n4Fallback": "0",
+            "n5Hit": "300",
+            "n5Parcels": "1298606",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "1",
+            "m2RelSendBeforeUnpack": "1",
+            "f1CellWeight": "24",
+            "f2OwnedCache": "1",
+            "m1DelHits": "1",
+            "m1DelParcels": "653525",
+            "m2RelHits": "1",
+            "m2RelBytes": "78423000",
+            "f1Hits": "300",
+            "f2Hits": "300"
+          }
+        ]
+      ],
+      "D1_snapshots": [],
+      "D1_sampling": [],
+      "command": {
+        "argv": [
+          "timeout",
+          "-k",
+          "10",
+          "900",
+          "/home/superxcx/intel/oneapi/mpi/2021.16/bin/mpirun",
+          "-bootstrap",
+          "fork",
+          "-outfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PkgAll+M1M2+F1F2/rank-%r.stdout",
+          "-errfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PkgAll+M1M2+F1F2/rank-%r.stderr",
+          "-np",
+          "2",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+"
+        ],
+        "env": {
+          "OMP_NUM_THREADS": "4",
+          "OMP_DYNAMIC": "false",
+          "OMP_PROC_BIND": "close",
+          "OMP_PLACES": "threads",
+          "OMP_DISPLAY_AFFINITY": "false",
+          "OMP_SCHEDULE": "static",
+          "I_MPI_PIN": "on",
+          "I_MPI_PIN_DOMAIN": "4",
+          "I_MPI_PIN_PROCESSOR_LIST": "0,1,2,3,4,5,6,7",
+          "I_MPI_PIN_ORDER": "compact",
+          "I_MPI_PIN_CELL": "unit",
+          "I_MPI_FABRICS": "shm",
+          "I_MPI_HYDRA_BOOTSTRAP": "fork",
+          "I_MPI_HYDRA_IFACE": "lo",
+          "NOMEMPROF": "1",
+          "TMPDIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PkgAll+M1M2+F1F2/tmp",
+          "DSMC_AFFINITY_OUT_DIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PkgAll+M1M2+F1F2/affinity"
+        },
+        "cwd": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PkgAll+M1M2+F1F2/case",
+        "ranks": 2,
+        "threads": 4,
+        "inherited_FOAM_SIGFPE": ""
+      },
+      "compared_to_IFB": {
+        "N": 0.00023724131670993742,
+        "E": 0.00035224307170955347,
+        "printed_cumulative_collisions": 0.0002434562027306303,
+        "final_step_collisions": 0.0013099074747894791
+      },
+      "physical_peaks": {
+        "N": {
+          "step": 290,
+          "IFB": 1938954,
+          "arm": 1939414,
+          "absolute_relative": 0.00023724131670993742
+        },
+        "E": {
+          "step": 200,
+          "IFB": 0.0018054022583154632,
+          "arm": 0.0018047663178783228,
+          "absolute_relative": 0.00035224307170955347
+        }
+      },
+      "collision_prefixes": {
+        "100": {
+          "IFB_collisions": 704375,
+          "collisions": 704407,
+          "signed_relative": 4.5430346051464065e-05,
+          "absolute_relative": 4.5430346051464065e-05
+        },
+        "200": {
+          "IFB_collisions": 2229273,
+          "collisions": 2231995,
+          "signed_relative": 0.0012210258680744799,
+          "absolute_relative": 0.0012210258680744799
+        },
+        "300": {
+          "IFB_collisions": 4386826,
+          "collisions": 4385758,
+          "signed_relative": -0.0002434562027306303,
+          "absolute_relative": 0.0002434562027306303
+        }
+      },
+      "physics_checks": {
+        "N": true,
+        "E": true,
+        "printed_cumulative_collisions": true,
+        "final_step_collisions": true
+      }
+    },
+    "PD-next2": {
+      "exit_code": 0,
+      "checks": {
+        "exit_zero_and_completed": true,
+        "frames_and_stuck": true,
+        "no_fatal_or_nonfinite": true,
+        "seed_threads_and_local_launch": true,
+        "affinity": true,
+        "forced_change": true,
+        "one_summary_per_rank": true,
+        "toggles_and_hits": true,
+        "D1_four_points_rank0": true,
+        "D1_Pt_Ct_rank0": true,
+        "D1_four_points_rank1": true,
+        "D1_Pt_Ct_rank1": true
+      },
+      "frames": [
+        {
+          "step": 10,
+          "N": 1330285,
+          "E": 0.0015220213398297584,
+          "stuck": 0,
+          "collisions": 26157
+        },
+        {
+          "step": 20,
+          "N": 1353976,
+          "E": 0.0015286312517611552,
+          "stuck": 0,
+          "collisions": 36429
+        },
+        {
+          "step": 30,
+          "N": 1377484,
+          "E": 0.0015374793273207916,
+          "stuck": 0,
+          "collisions": 46412
+        },
+        {
+          "step": 40,
+          "N": 1400994,
+          "E": 0.0015484213431305486,
+          "stuck": 0,
+          "collisions": 56664
+        },
+        {
+          "step": 50,
+          "N": 1424340,
+          "E": 0.0015606351696930607,
+          "stuck": 0,
+          "collisions": 66359
+        },
+        {
+          "step": 60,
+          "N": 1447656,
+          "E": 0.0015741026681730563,
+          "stuck": 0,
+          "collisions": 76449
+        },
+        {
+          "step": 70,
+          "N": 1471240,
+          "E": 0.0015887500281568953,
+          "stuck": 0,
+          "collisions": 85569
+        },
+        {
+          "step": 80,
+          "N": 1494483,
+          "E": 0.0016037592798778912,
+          "stuck": 0,
+          "collisions": 94754
+        },
+        {
+          "step": 90,
+          "N": 1517657,
+          "E": 0.0016196579238232467,
+          "stuck": 0,
+          "collisions": 103222
+        },
+        {
+          "step": 100,
+          "N": 1540861,
+          "E": 0.0016359127096916282,
+          "stuck": 0,
+          "collisions": 111114
+        },
+        {
+          "step": 110,
+          "N": 1563762,
+          "E": 0.001652531896486427,
+          "stuck": 0,
+          "collisions": 120081
+        },
+        {
+          "step": 120,
+          "N": 1586339,
+          "E": 0.0016689407288690546,
+          "stuck": 0,
+          "collisions": 128122
+        },
+        {
+          "step": 130,
+          "N": 1608885,
+          "E": 0.0016858803720259392,
+          "stuck": 0,
+          "collisions": 134712
+        },
+        {
+          "step": 140,
+          "N": 1631325,
+          "E": 0.0017027892585283792,
+          "stuck": 0,
+          "collisions": 142455
+        },
+        {
+          "step": 150,
+          "N": 1653785,
+          "E": 0.0017201620496168158,
+          "stuck": 0,
+          "collisions": 149722
+        },
+        {
+          "step": 160,
+          "N": 1675776,
+          "E": 0.0017372913225860661,
+          "stuck": 0,
+          "collisions": 156804
+        },
+        {
+          "step": 170,
+          "N": 1697514,
+          "E": 0.0017542315708097504,
+          "stuck": 0,
+          "collisions": 164050
+        },
+        {
+          "step": 180,
+          "N": 1719018,
+          "E": 0.0017711152252105167,
+          "stuck": 0,
+          "collisions": 170229
+        },
+        {
+          "step": 190,
+          "N": 1740493,
+          "E": 0.0017881257300015206,
+          "stuck": 0,
+          "collisions": 177564
+        },
+        {
+          "step": 200,
+          "N": 1761145,
+          "E": 0.0018044251914316716,
+          "stuck": 0,
+          "collisions": 182697
+        },
+        {
+          "step": 210,
+          "N": 1782084,
+          "E": 0.001821349099233433,
+          "stuck": 0,
+          "collisions": 189081
+        },
+        {
+          "step": 220,
+          "N": 1802125,
+          "E": 0.0018372083039512425,
+          "stuck": 0,
+          "collisions": 194858
+        },
+        {
+          "step": 230,
+          "N": 1822646,
+          "E": 0.0018536846575077208,
+          "stuck": 0,
+          "collisions": 201386
+        },
+        {
+          "step": 240,
+          "N": 1842595,
+          "E": 0.0018697070771561987,
+          "stuck": 0,
+          "collisions": 207187
+        },
+        {
+          "step": 250,
+          "N": 1862273,
+          "E": 0.001885538354682022,
+          "stuck": 0,
+          "collisions": 213603
+        },
+        {
+          "step": 260,
+          "N": 1881943,
+          "E": 0.001901323408301444,
+          "stuck": 0,
+          "collisions": 218991
+        },
+        {
+          "step": 270,
+          "N": 1901114,
+          "E": 0.0019167202759938716,
+          "stuck": 0,
+          "collisions": 223570
+        },
+        {
+          "step": 280,
+          "N": 1920222,
+          "E": 0.001931936772397111,
+          "stuck": 0,
+          "collisions": 229360
+        },
+        {
+          "step": 290,
+          "N": 1939375,
+          "E": 0.0019473244737764784,
+          "stuck": 0,
+          "collisions": 235169
+        },
+        {
+          "step": 300,
+          "N": 1958158,
+          "E": 0.001962371188821192,
+          "stuck": 0,
+          "collisions": 240275
+        }
+      ],
+      "affinity": [
+        [
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "725175",
+            "tid": "0",
+            "team": "4",
+            "cpu": "0",
+            "affinity": "0"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "725175",
+            "tid": "1",
+            "team": "4",
+            "cpu": "1",
+            "affinity": "1"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "725175",
+            "tid": "2",
+            "team": "4",
+            "cpu": "2",
+            "affinity": "2"
+          },
+          {
+            "rank": "0",
+            "host": "SuperXCX-ROG",
+            "pid": "725175",
+            "tid": "3",
+            "team": "4",
+            "cpu": "3",
+            "affinity": "3"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "725176",
+            "tid": "0",
+            "team": "4",
+            "cpu": "4",
+            "affinity": "4"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "725176",
+            "tid": "1",
+            "team": "4",
+            "cpu": "5",
+            "affinity": "5"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "725176",
+            "tid": "2",
+            "team": "4",
+            "cpu": "6",
+            "affinity": "6"
+          },
+          {
+            "rank": "1",
+            "host": "SuperXCX-ROG",
+            "pid": "725176",
+            "tid": "3",
+            "team": "4",
+            "cpu": "7",
+            "affinity": "7"
+          }
+        ]
+      ],
+      "affinity_leaks": 0,
+      "anomaly_matches": [],
+      "forced_change": [
+        {
+          "step": "40",
+          "windowSteps": "40",
+          "mode": "proportional",
+          "backOffCriterion": "legacy",
+          "reason": "forced",
+          "action": "execute",
+          "lastI": "0",
+          "I": "-1",
+          "futile": "0",
+          "rem": "0",
+          "nChanged": "58080",
+          "outcome": "AcceptedChanged",
+          "mMin": "1",
+          "mMax": "1",
+          "deadbandRanks": "0",
+          "clampedRanks": "0",
+          "maxWorkRank": "-1",
+          "minWorkRank": "-1"
+        }
+      ],
+      "rank_summaries": [
+        [
+          {
+            "rank": "0",
+            "mask": "N1:1,N2:1,N3:1,N4:1,N5:1,D1:1",
+            "n1Skip": "300",
+            "n1Refresh": "7",
+            "n2Hit": "299",
+            "n2Miss": "1",
+            "n2Fallback": "0",
+            "n3Hit": "300",
+            "n3Fallback": "0",
+            "n4Hit": "303",
+            "n4Fallback": "0",
+            "n5Hit": "300",
+            "n5Parcels": "235793",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "1",
+            "m2RelSendBeforeUnpack": "1",
+            "f1CellWeight": "24",
+            "f2OwnedCache": "1",
+            "m1DelHits": "1",
+            "m1DelParcels": "716850",
+            "m2RelHits": "1",
+            "m2RelBytes": "86022000",
+            "f1Hits": "300",
+            "f2Hits": "300"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "mask": "N1:1,N2:1,N3:1,N4:1,N5:1,D1:1",
+            "n1Skip": "300",
+            "n1Refresh": "7",
+            "n2Hit": "299",
+            "n2Miss": "1",
+            "n2Fallback": "0",
+            "n3Hit": "300",
+            "n3Fallback": "0",
+            "n4Hit": "307",
+            "n4Fallback": "0",
+            "n5Hit": "300",
+            "n5Parcels": "1298987",
+            "n5Fallback": "0",
+            "m1DelBeforeUnpack": "1",
+            "m2RelSendBeforeUnpack": "1",
+            "f1CellWeight": "24",
+            "f2OwnedCache": "1",
+            "m1DelHits": "1",
+            "m1DelParcels": "653759",
+            "m2RelHits": "1",
+            "m2RelBytes": "78451080",
+            "f1Hits": "300",
+            "f2Hits": "300"
+          }
+        ]
+      ],
+      "D1_snapshots": [
+        [
+          {
+            "rank": "0",
+            "step": "40",
+            "round": "0",
+            "point": "postPack",
+            "sendBufBytes": "86022000",
+            "recvBufBytes": "78451080",
+            "deleted": "0",
+            "arenaFreeDelta": "0",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "0"
+          },
+          {
+            "rank": "0",
+            "step": "40",
+            "round": "0",
+            "point": "postReleasePreUnpack",
+            "sendBufBytes": "0",
+            "recvBufBytes": "78451080",
+            "deleted": "716850",
+            "arenaFreeDelta": "716820",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "1.8712e-05"
+          },
+          {
+            "rank": "0",
+            "step": "40",
+            "round": "0",
+            "point": "postUnpack",
+            "sendBufBytes": "0",
+            "recvBufBytes": "78451080",
+            "deleted": "716850",
+            "arenaFreeDelta": "62996",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "1.8712e-05"
+          },
+          {
+            "rank": "0",
+            "step": "40",
+            "round": "0",
+            "point": "postReturn",
+            "sendBufBytes": "0",
+            "recvBufBytes": "0",
+            "deleted": "716850",
+            "arenaFreeDelta": "62996",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "1.8712e-05"
+          }
+        ],
+        [
+          {
+            "rank": "1",
+            "step": "40",
+            "round": "0",
+            "point": "postPack",
+            "sendBufBytes": "78451080",
+            "recvBufBytes": "86022000",
+            "deleted": "0",
+            "arenaFreeDelta": "0",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "0"
+          },
+          {
+            "rank": "1",
+            "step": "40",
+            "round": "0",
+            "point": "postReleasePreUnpack",
+            "sendBufBytes": "0",
+            "recvBufBytes": "86022000",
+            "deleted": "653759",
+            "arenaFreeDelta": "653705",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "2.4714000000000001e-05"
+          },
+          {
+            "rank": "1",
+            "step": "40",
+            "round": "0",
+            "point": "postUnpack",
+            "sendBufBytes": "0",
+            "recvBufBytes": "86022000",
+            "deleted": "653759",
+            "arenaFreeDelta": "-63095",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "2.4714000000000001e-05"
+          },
+          {
+            "rank": "1",
+            "step": "40",
+            "round": "0",
+            "point": "postReturn",
+            "sendBufBytes": "0",
+            "recvBufBytes": "0",
+            "deleted": "653759",
+            "arenaFreeDelta": "-63095",
+            "unpackNewBlocks": "0",
+            "earlySendWait": "2.4714000000000001e-05"
+          }
+        ]
+      ],
+      "D1_sampling": [
+        {
+          "rank": "0",
+          "steps": "300",
+          "preBarrierA": "39.483429690999976",
+          "midMig": "1.7080433180000001",
+          "postBarrier": "13.159360868000007",
+          "unpackParcels": "235793",
+          "unpackChunks": "300",
+          "unpackNsPerParcel": "188.0894428587788",
+          "n5Hit": "300",
+          "n5Fallback": "0",
+          "field_directActiveCells": "8327846",
+          "field_directThreadMax": "4.5634295010000008",
+          "field_directThreadMean": "4.367348733",
+          "n4Scan": "0.02203089599999998",
+          "field_directTeam": "4",
+          "field_directPMax": "51441135",
+          "field_directPMean": "51436464.5",
+          "field_directCMax": "2082054",
+          "field_directCMean": "2081961.5"
+        },
+        {
+          "rank": "1",
+          "steps": "300",
+          "preBarrierA": "46.11866359599999",
+          "midMig": "2.2297589919999994",
+          "postBarrier": "23.213226931000005",
+          "unpackParcels": "1298987",
+          "unpackChunks": "300",
+          "unpackNsPerParcel": "140.14029547639814",
+          "n5Hit": "300",
+          "n5Fallback": "0",
+          "field_directActiveCells": "9672145",
+          "field_directThreadMax": "5.7485275930000048",
+          "field_directThreadMean": "5.706833480750003",
+          "n4Scan": "0.023865735000000003",
+          "field_directTeam": "4",
+          "field_directPMax": "72120314",
+          "field_directPMean": "72107280.75",
+          "field_directCMax": "2419281",
+          "field_directCMean": "2418036.25"
+        }
+      ],
+      "command": {
+        "argv": [
+          "timeout",
+          "-k",
+          "10",
+          "900",
+          "/home/superxcx/intel/oneapi/mpi/2021.16/bin/mpirun",
+          "-bootstrap",
+          "fork",
+          "-outfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PD-next2/rank-%r.stdout",
+          "-errfile-pattern",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PD-next2/rank-%r.stderr",
+          "-np",
+          "2",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+"
+        ],
+        "env": {
+          "OMP_NUM_THREADS": "4",
+          "OMP_DYNAMIC": "false",
+          "OMP_PROC_BIND": "close",
+          "OMP_PLACES": "threads",
+          "OMP_DISPLAY_AFFINITY": "false",
+          "OMP_SCHEDULE": "static",
+          "I_MPI_PIN": "on",
+          "I_MPI_PIN_DOMAIN": "4",
+          "I_MPI_PIN_PROCESSOR_LIST": "0,1,2,3,4,5,6,7",
+          "I_MPI_PIN_ORDER": "compact",
+          "I_MPI_PIN_CELL": "unit",
+          "I_MPI_FABRICS": "shm",
+          "I_MPI_HYDRA_BOOTSTRAP": "fork",
+          "I_MPI_HYDRA_IFACE": "lo",
+          "NOMEMPROF": "1",
+          "TMPDIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PD-next2/tmp",
+          "DSMC_AFFINITY_OUT_DIR": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PD-next2/affinity"
+        },
+        "cwd": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-p2-local-02/regression/PD-next2/case",
+        "ranks": 2,
+        "threads": 4,
+        "inherited_FOAM_SIGFPE": ""
+      },
+      "compared_to_IFB": {
+        "N": 0.00029460782532878004,
+        "E": 0.0005411906843980717,
+        "printed_cumulative_collisions": 0.000861898785135312,
+        "final_step_collisions": 0.0008316872855806217
+      },
+      "physical_peaks": {
+        "N": {
+          "step": 200,
+          "IFB": 1761664,
+          "arm": 1761145,
+          "absolute_relative": 0.00029460782532878004
+        },
+        "E": {
+          "step": 200,
+          "IFB": 0.0018054022583154632,
+          "arm": 0.0018044251914316716,
+          "absolute_relative": 0.0005411906843980717
+        }
+      },
+      "collision_prefixes": {
+        "100": {
+          "IFB_collisions": 704375,
+          "collisions": 703129,
+          "signed_relative": -0.001768944099378882,
+          "absolute_relative": 0.001768944099378882
+        },
+        "200": {
+          "IFB_collisions": 2229273,
+          "collisions": 2229565,
+          "signed_relative": 0.00013098440612701988,
+          "absolute_relative": 0.00013098440612701988
+        },
+        "300": {
+          "IFB_collisions": 4386826,
+          "collisions": 4383045,
+          "signed_relative": -0.000861898785135312,
+          "absolute_relative": 0.000861898785135312
+        }
+      },
+      "physics_checks": {
+        "N": true,
+        "E": false,
+        "printed_cumulative_collisions": true,
+        "final_step_collisions": true
+      }
+    }
+  },
+  "checker_negative_replay": {
+    "passed": true,
+    "historic_run": "phase4-p2-local-01",
+    "historic_arms": {
+      "PkgAll+M1M2+F1F2": {
+        "relative_difference": 0.003770694215531352,
+        "rejected": true,
+        "other_log_checks": true
+      },
+      "PD-next2": {
+        "relative_difference": 0.0022372124898759056,
+        "rejected": true,
+        "other_log_checks": true
+      }
+    },
+    "injected_anomaly_markers": true
+  },
+  "classification": {
+    "通过": [
+      "六件构建产物与求解器链接",
+      "IFB/exit_zero_and_completed",
+      "IFB/frames_and_stuck",
+      "IFB/no_fatal_or_nonfinite",
+      "IFB/seed_threads_and_local_launch",
+      "IFB/affinity",
+      "IFB/forced_change",
+      "IFB/one_summary_per_rank",
+      "IFB/toggles_and_hits",
+      "IFB/D1_off",
+      "IFB/N",
+      "IFB/E",
+      "IFB/printed_cumulative_collisions",
+      "IFB/final_step_collisions",
+      "PkgAll+M1M2+F1F2/exit_zero_and_completed",
+      "PkgAll+M1M2+F1F2/frames_and_stuck",
+      "PkgAll+M1M2+F1F2/no_fatal_or_nonfinite",
+      "PkgAll+M1M2+F1F2/seed_threads_and_local_launch",
+      "PkgAll+M1M2+F1F2/affinity",
+      "PkgAll+M1M2+F1F2/forced_change",
+      "PkgAll+M1M2+F1F2/one_summary_per_rank",
+      "PkgAll+M1M2+F1F2/toggles_and_hits",
+      "PkgAll+M1M2+F1F2/D1_off",
+      "PkgAll+M1M2+F1F2/N",
+      "PkgAll+M1M2+F1F2/E",
+      "PkgAll+M1M2+F1F2/printed_cumulative_collisions",
+      "PkgAll+M1M2+F1F2/final_step_collisions",
+      "PD-next2/exit_zero_and_completed",
+      "PD-next2/frames_and_stuck",
+      "PD-next2/no_fatal_or_nonfinite",
+      "PD-next2/seed_threads_and_local_launch",
+      "PD-next2/affinity",
+      "PD-next2/forced_change",
+      "PD-next2/one_summary_per_rank",
+      "PD-next2/toggles_and_hits",
+      "PD-next2/D1_four_points_rank0",
+      "PD-next2/D1_Pt_Ct_rank0",
+      "PD-next2/D1_four_points_rank1",
+      "PD-next2/D1_Pt_Ct_rank1",
+      "PD-next2/N",
+      "PD-next2/printed_cumulative_collisions",
+      "PD-next2/final_step_collisions",
+      "历史超限与异常标记反例"
+    ],
+    "失败": [
+      "PD-next2/E"
+    ],
+    "跳过": [
+      "独立负例求解",
+      "干净计时"
+    ],
+    "无法验证": []
+  }
+}

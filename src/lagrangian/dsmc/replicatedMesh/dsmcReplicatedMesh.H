@@ -49,6 +49,9 @@ public:
     enum CostTerm { repart, collState, particleMig, rebuildCells, postOcc, postCompact, accMig, nCostTerms };
 
 private:
+    bool profileParallelPhases_ = false;
+    long long phaseSteps_ = 0;
+    double phaseWall_ = 0, phaseWait_ = 0, phaseWork_ = 0;
     bool stepTrace_ = false;
     bool includeFullCost_ = true;
     bool diagCosts_ = false;
@@ -74,8 +77,15 @@ private:
     labelList cellFaceOffsets_, cellFaceIndices_;
     labelList cellOwner_;
     DynamicList<label> myCells_;
+    MPI_Request dsmcCountsReq_ = MPI_REQUEST_NULL;
+    bool dsmcCountsPosted_ = false;
     label localParticleCount_;
-    labelList allParticleCounts_;
+    mutable labelList allParticleCounts_;
+    label lastPostMigrationLocalCount_ = 0;
+    label lastPostMigrationStep_ = -1;
+    label lastPostMigrationPhase_ = migrationProfileOther;
+    bool skippedRegularPost_ = false;
+    void saveMigrationCount();
 
     scalar migrationWallTime_;
     scalar migrationPackWallTime_;
@@ -173,6 +183,7 @@ private:
     bool useFlatTransfer_;                // flat POD buffer serialization
     // mem24 S3 option A: bounded-batch DLB migration (see
     // migrateParticlesBatched); 0 bytes = today's code path
+    Switch deleteBeforeUnpack_{false}, releaseSendBeforeUnpack_{false};
     label dlbMigBatchBytes_;              // bytes per destination per round
     label transferChunkBytes_;            // maximum bytes per MPI transfer chunk
     // §36 A/B switches (default true = the §36 behaviour).  Both default
@@ -305,6 +316,9 @@ public:
     void migrateFinish();
     // Phase A: particle count sync
     void updateParticleCounts();
+    void refreshMigrationCounts() const;
+    void markRegularMigration(bool begin);
+    bool deferRegularCounts();
 
     inline bool asyncMigrationPending() const { return asyncMigrationPending_; }
     // memory_opt.md 27.3: owner-only collision state (sigmaTcRMax_ and
@@ -415,6 +429,13 @@ public:
         lastSizeExchangeWall_ = migrationSizeExchangeWallTime_;
         lastWaitWall_ = migrationWaitWallTime_;
         lastUpcWall_ = updateParticleCountsWallTime_;
+        if (profileParallelPhases_)
+        {
+            ++phaseSteps_;
+            phaseWall_ += t;
+            phaseWait_ += lastStepWait_;
+            phaseWork_ += max(t - lastStepWait_, scalar(0));
+        }
         if (stepTrace_ || eventType_) finishDLBStep(t - lastStepWait_);
     }
     inline void addOutputGatherCommTime(const scalar dt)

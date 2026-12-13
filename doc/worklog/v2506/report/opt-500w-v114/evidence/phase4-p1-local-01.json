@@ -1,0 +1,1566 @@
+{
+  "checks": {
+    "identity": {
+      "status": "passed",
+      "evidence": {
+        "patch_sha256": "7a00254af0677e41e888e4624d6f3386d516cdaaea63b0af01c1038e4e122ff2",
+        "untracked": 0,
+        "candidate": {
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+": "67cca3cc712d7497addfbb1a1762eb887176bec820bbb896d071d32baec76194",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+": "ef9bf35d70e58f0c191db30afde2954bb28aee7151803f089f356b6a27a75ab8",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/bin/reconstructPar": "a843c2cf3e4fef9b956361df645980bb77067ddbd471341cfa78f78db8bab219",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so": "e2dc9f5b234a1faab9fb8656ed858d1abaae45ebde72c14d877cff1158120d78",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/.worktrees/opt-500w-v114/platforms/linux64IccDPInt32Opt/lib/libreconstruct.so": "af115cb30a13f5317b3e4d115ab6c5b352ef3fa26768836ac6b73ed863ea90d4"
+        },
+        "main_before_after": {
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/bin/dsmcFoam+": "dcab0a7bd4ef4795d29004ec9af7266dd23e98a84fd6933b247a7d3373ca9ad3",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/bin/dsmcInitialise+": "3b9db6cf2b606b2f05bff0bbd2a496abb30f9ba8bb27f88d770af8244a80f78b",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/bin/reconstructPar": "6a096e197b836135eb6f1fdd003c8a59e0075670146df12dfa300eafe3b4d23f",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/libdsmcFoam+.so": "0257e0c8a8345352762db822941cd4fd6efd66c351eb0ae2b36053d61bededc3",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/liblagrangian+.so": "c93692a90df3d86ebba9703a4368f575d71613ac58752d468159f0c1d48228a4",
+          "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/platforms/linux64IccDPInt32Opt/lib/libreconstruct.so": "a040ae27809e87a81a93133dc20515ad1b708ac9e87a5618f84591eff01dcf3b"
+        },
+        "ldd_not_found": 0,
+        "help_rc": [
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "affinity": {
+      "status": "passed",
+      "evidence": {
+        "reg-ifb": [
+          {
+            "team": 4,
+            "cpus": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          {
+            "team": 4,
+            "cpus": [
+              4,
+              5,
+              6,
+              7
+            ]
+          }
+        ],
+        "reg-all": [
+          {
+            "team": 4,
+            "cpus": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          {
+            "team": 4,
+            "cpus": [
+              4,
+              5,
+              6,
+              7
+            ]
+          }
+        ],
+        "reg-d1": [
+          {
+            "team": 4,
+            "cpus": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          {
+            "team": 4,
+            "cpus": [
+              4,
+              5,
+              6,
+              7
+            ]
+          }
+        ]
+      }
+    },
+    "regression-300": {
+      "status": "passed",
+      "evidence": {
+        "reg-ifb": {
+          "relative_differences": {
+            "N": 0.0,
+            "E": 0.0,
+            "cumulative_collisions": 0.0,
+            "final_collisions": 0.0
+          },
+          "counters": {
+            "0": {
+              "n1Skip": 0,
+              "n1Refresh": 0,
+              "n2Hit": 0,
+              "n2Miss": 0,
+              "n2Fallback": 0,
+              "n3Hit": 0,
+              "n3Fallback": 0,
+              "n4Hit": 0,
+              "n4Fallback": 0,
+              "n5Hit": 0,
+              "n5Parcels": 0,
+              "n5Fallback": 0
+            },
+            "1": {
+              "n1Skip": 0,
+              "n1Refresh": 0,
+              "n2Hit": 0,
+              "n2Miss": 0,
+              "n2Fallback": 0,
+              "n3Hit": 0,
+              "n3Fallback": 0,
+              "n4Hit": 0,
+              "n4Fallback": 0,
+              "n5Hit": 0,
+              "n5Parcels": 0,
+              "n5Fallback": 0
+            }
+          },
+          "frames": 30,
+          "stuck": 0,
+          "last_frame": {
+            "step": 300,
+            "time": 1.9920146682000126e-05,
+            "N": 1957582,
+            "E": 0.0019618327102736027,
+            "stuck": 0,
+            "collisions": 239508
+          },
+          "printed_collisions": 4382893,
+          "affinity": [
+            {
+              "team": 4,
+              "cpus": [
+                0,
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "team": 4,
+              "cpus": [
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ]
+        },
+        "reg-all": {
+          "relative_differences": {
+            "N": 8.32659883468483e-05,
+            "E": 0.0002654589783750052,
+            "cumulative_collisions": 0.0003760073540467449,
+            "final_collisions": 0.0039455884563354875
+          },
+          "counters": {
+            "0": {
+              "n1Skip": 300,
+              "n1Refresh": 1,
+              "n2Hit": 299,
+              "n2Miss": 1,
+              "n2Fallback": 0,
+              "n3Hit": 300,
+              "n3Fallback": 0,
+              "n4Hit": 310,
+              "n4Fallback": 0,
+              "n5Hit": 300,
+              "n5Parcels": 1499619,
+              "n5Fallback": 0
+            },
+            "1": {
+              "n1Skip": 300,
+              "n1Refresh": 1,
+              "n2Hit": 299,
+              "n2Miss": 1,
+              "n2Fallback": 0,
+              "n3Hit": 300,
+              "n3Fallback": 0,
+              "n4Hit": 302,
+              "n4Fallback": 0,
+              "n5Hit": 300,
+              "n5Parcels": 50602,
+              "n5Fallback": 0
+            }
+          },
+          "frames": 30,
+          "stuck": 0,
+          "last_frame": {
+            "step": 300,
+            "time": 1.9920146682000126e-05,
+            "N": 1957745,
+            "E": 0.0019623534963806146,
+            "stuck": 0,
+            "collisions": 240453
+          },
+          "printed_collisions": 4384541,
+          "affinity": [
+            {
+              "team": 4,
+              "cpus": [
+                0,
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "team": 4,
+              "cpus": [
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ]
+        },
+        "reg-d1": {
+          "relative_differences": {
+            "N": 1.5835862814431274e-05,
+            "E": 0.00027048138981133207,
+            "cumulative_collisions": 6.342842501516692e-05,
+            "final_collisions": 0.0033151293484977537
+          },
+          "counters": {
+            "0": {
+              "n1Skip": 300,
+              "n1Refresh": 1,
+              "n2Hit": 299,
+              "n2Miss": 1,
+              "n2Fallback": 0,
+              "n3Hit": 300,
+              "n3Fallback": 0,
+              "n4Hit": 310,
+              "n4Fallback": 0,
+              "n5Hit": 300,
+              "n5Parcels": 1499960,
+              "n5Fallback": 0
+            },
+            "1": {
+              "n1Skip": 300,
+              "n1Refresh": 1,
+              "n2Hit": 299,
+              "n2Miss": 1,
+              "n2Fallback": 0,
+              "n3Hit": 300,
+              "n3Fallback": 0,
+              "n4Hit": 302,
+              "n4Fallback": 0,
+              "n5Hit": 300,
+              "n5Parcels": 50903,
+              "n5Fallback": 0
+            }
+          },
+          "frames": 30,
+          "stuck": 0,
+          "last_frame": {
+            "step": 300,
+            "time": 1.9920146682000126e-05,
+            "N": 1957613,
+            "E": 0.001962363349511655,
+            "stuck": 0,
+            "collisions": 240302
+          },
+          "printed_collisions": 4383171,
+          "affinity": [
+            {
+              "team": 4,
+              "cpus": [
+                0,
+                1,
+                2,
+                3
+              ]
+            },
+            {
+              "team": 4,
+              "cpus": [
+                4,
+                5,
+                6,
+                7
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "D1": {
+      "status": "passed",
+      "evidence": {
+        "checkpoints_per_rank": 30,
+        "finals": {
+          "1": {
+            "preBarrierA": 44.34814657599998,
+            "midMig": 1.78073435,
+            "postBarrier": 14.206909721999995,
+            "unpackParcels": 50903.0,
+            "unpackChunks": 300.0,
+            "unpackNsPerParcel": 1133.941732314402,
+            "n5Hit": 300.0,
+            "n5Fallback": 0.0,
+            "field_directActiveCells": 7414500.0,
+            "field_directThreadMax": 4.669401922,
+            "field_directThreadMean": 4.603388718749999,
+            "n4Scan": 0.043110080999999995
+          },
+          "0": {
+            "preBarrierA": 57.476276513,
+            "midMig": 2.5731181190000014,
+            "postBarrier": 28.403252368000008,
+            "unpackParcels": 1499960.0,
+            "unpackChunks": 300.0,
+            "unpackNsPerParcel": 180.09833328888766,
+            "n5Hit": 300.0,
+            "n5Fallback": 0.0,
+            "field_directActiveCells": 10585493.0,
+            "field_directThreadMax": 7.072074250999997,
+            "field_directThreadMean": 6.926997662999999,
+            "n4Scan": 0.04633682600000003
+          }
+        }
+      }
+    },
+    "N1-reaction": {
+      "status": "passed",
+      "evidence": {
+        "frames": 41,
+        "counters": {
+          "0": {
+            "n1Skip": 41,
+            "n1Refresh": 2,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 41,
+            "n1Refresh": 2,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "step40_post_migration": [
+          852832,
+          653696
+        ],
+        "step40_post_reaction": [
+          856097,
+          653696
+        ],
+        "step40_increase": 3265,
+        "final_post_migration": [
+          858575,
+          653588
+        ],
+        "final_post_reaction": [
+          861762,
+          653588
+        ],
+        "regular_count_seconds": {
+          "0": {
+            "countUpdate": 0.0,
+            "countPost": 0.0,
+            "countWait": 0.0
+          },
+          "1": {
+            "countUpdate": 0.0,
+            "countPost": 0.0,
+            "countWait": 0.0
+          }
+        }
+      }
+    },
+    "N1-skip-empty-no-change": {
+      "status": "passed",
+      "evidence": {
+        "frames": 42,
+        "counters": {
+          "0": {
+            "n1Skip": 14,
+            "n1Refresh": 2,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 14,
+            "n1Refresh": 2,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "regular_steps": 14,
+        "empty_cloud_ranks": 2,
+        "forced_no_change_step": 40,
+        "final_counts": [
+          0,
+          0
+        ],
+        "sync_seconds": {
+          "0": {
+            "countUpdate": 0.0,
+            "countPost": 0.0,
+            "countWait": 0.0
+          },
+          "1": {
+            "countUpdate": 0.0,
+            "countPost": 0.0,
+            "countWait": 0.0
+          }
+        }
+      }
+    },
+    "N1-proc": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 4,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 4,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 2,
+        "files_compared": 53,
+        "final_counts": [
+          0,
+          27072
+        ]
+      }
+    },
+    "N1-gather": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 4,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 4,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 31,
+        "final_counts": [
+          0,
+          27072
+        ]
+      }
+    },
+    "N1-resume": {
+      "status": "passed",
+      "evidence": {
+        "frames": 3,
+        "counters": {
+          "0": {
+            "n1Skip": 3,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 3,
+            "n1Refresh": 1,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 6,
+        "files_compared": 159,
+        "final_counts": [
+          0,
+          47313
+        ]
+      }
+    },
+    "N2-cold-step": {
+      "status": "passed",
+      "evidence": {
+        "frames": 2,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 1,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 1,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 2,
+        "files_compared": 18
+      }
+    },
+    "N2-owner-40": {
+      "status": "passed",
+      "evidence": {
+        "changed_cells": 59986,
+        "frames": 41,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 40,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 40,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 82,
+        "files_compared": 697
+      }
+    },
+    "N2-injection-order": {
+      "status": "passed",
+      "evidence": {
+        "frames": 41,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 40,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 40,
+            "n2Miss": 1,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 82,
+        "files_compared": 697,
+        "injected_per_step_per_rank": {
+          "0": {
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0,
+            "6": 0,
+            "7": 0,
+            "8": 0,
+            "9": 0,
+            "10": 0,
+            "11": 0,
+            "12": 0,
+            "13": 0,
+            "14": 0,
+            "15": 0,
+            "16": 0,
+            "17": 0,
+            "18": 0,
+            "19": 0,
+            "20": 0,
+            "21": 0,
+            "22": 0,
+            "23": 0,
+            "24": 0,
+            "25": 0,
+            "26": 0,
+            "27": 0,
+            "28": 0,
+            "29": 0,
+            "30": 0,
+            "31": 0,
+            "32": 0,
+            "33": 0,
+            "34": 0,
+            "35": 0,
+            "36": 0,
+            "37": 0,
+            "38": 0,
+            "39": 0,
+            "40": 0,
+            "41": 2038
+          },
+          "1": {
+            "1": 2028,
+            "2": 2061,
+            "3": 2015,
+            "4": 2048,
+            "5": 2018,
+            "6": 2045,
+            "7": 2036,
+            "8": 2024,
+            "9": 2029,
+            "10": 2047,
+            "11": 2036,
+            "12": 2030,
+            "13": 2041,
+            "14": 2005,
+            "15": 2070,
+            "16": 2018,
+            "17": 2035,
+            "18": 2040,
+            "19": 2053,
+            "20": 2023,
+            "21": 2049,
+            "22": 1993,
+            "23": 2043,
+            "24": 2036,
+            "25": 2028,
+            "26": 2049,
+            "27": 2043,
+            "28": 2038,
+            "29": 2029,
+            "30": 2048,
+            "31": 2015,
+            "32": 2032,
+            "33": 2043,
+            "34": 2022,
+            "35": 2065,
+            "36": 2000,
+            "37": 2047,
+            "38": 2026,
+            "39": 2041,
+            "40": 2032,
+            "41": 0
+          }
+        }
+      }
+    },
+    "N2-field-fallback": {
+      "status": "passed",
+      "evidence": {
+        "frames": 3,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 3,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 3,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 9
+      }
+    },
+    "N2-variable-step": {
+      "status": "passed",
+      "evidence": {
+        "frames": 3,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 3,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 3,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 9
+      }
+    },
+    "N3-boundary-vibration": {
+      "status": "passed",
+      "evidence": {
+        "frames": 5,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 5,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 5,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 9,
+        "relative_max_by_field": {
+          "rhoNBF": 0.0,
+          "rhoMBF": 0.0,
+          "linearKEBF": 0.0,
+          "momentumBF": 0.0,
+          "ErotBF": 0.0,
+          "zetaRotBF": 0.0,
+          "rhoNIntBF": 0.0,
+          "rhoNElecBF": 0.0,
+          "qBF": 0.0,
+          "fDBF": 0.0,
+          "speciesRhoNBF": 0.0,
+          "speciesEvibBF": 0.0,
+          "speciesEelecBF": 0.0,
+          "speciesMccBF": 0.0,
+          "speciesEvibModBF": 0.0
+        },
+        "vibration_modes_with_signal": {
+          "N2": 2,
+          "O2": 1
+        }
+      }
+    },
+    "N4-shrink": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 6,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 6,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 31,
+        "occupancy_sequences_per_rank": [
+          6,
+          6
+        ],
+        "affinity": [
+          {
+            "team": 2,
+            "cpus": [
+              8,
+              9
+            ]
+          },
+          {
+            "team": 2,
+            "cpus": [
+              12,
+              13
+            ]
+          }
+        ]
+      }
+    },
+    "N4-empty": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 5,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 31,
+        "occupancy_sequences_per_rank": [
+          6,
+          6
+        ],
+        "affinity": [
+          {
+            "team": 4,
+            "cpus": [
+              8,
+              9,
+              10,
+              11
+            ]
+          },
+          {
+            "team": 4,
+            "cpus": [
+              12,
+              13,
+              14,
+              15
+            ]
+          }
+        ]
+      }
+    },
+    "N4-single": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 6,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 6,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 1,
+        "files_compared": 31,
+        "occupancy_sequences_per_rank": [
+          6,
+          6
+        ],
+        "affinity": [
+          {
+            "team": 1,
+            "cpus": [
+              8
+            ]
+          },
+          {
+            "team": 1,
+            "cpus": [
+              9
+            ]
+          }
+        ]
+      }
+    },
+    "N5-chunks-ids-fields": {
+      "status": "passed",
+      "evidence": {
+        "frames": 4,
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 8,
+            "n5Parcels": 58352,
+            "n5Fallback": 0
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 4,
+            "n5Parcels": 727,
+            "n5Fallback": 0
+          }
+        },
+        "write_points": 2,
+        "files_compared": 16,
+        "multi_chunk_examples": [
+          {
+            "dest": 0,
+            "source": 1,
+            "step": 1,
+            "records": [
+              8738,
+              5836
+            ]
+          },
+          {
+            "dest": 0,
+            "source": 1,
+            "step": 2,
+            "records": [
+              8738,
+              5896
+            ]
+          },
+          {
+            "dest": 0,
+            "source": 1,
+            "step": 3,
+            "records": [
+              8738,
+              5838
+            ]
+          },
+          {
+            "dest": 0,
+            "source": 1,
+            "step": 4,
+            "records": [
+              8738,
+              5830
+            ]
+          }
+        ],
+        "write_fields": {
+          "0": {
+            "origId_unique": 681343,
+            "fields": [
+              "ERot",
+              "U",
+              "classification",
+              "newParcel",
+              "origId",
+              "origProcId",
+              "positions",
+              "typeId",
+              "vibLevel"
+            ]
+          },
+          "1": {
+            "origId_unique": 653761,
+            "fields": [
+              "ERot",
+              "U",
+              "classification",
+              "newParcel",
+              "origId",
+              "origProcId",
+              "positions",
+              "typeId",
+              "vibLevel"
+            ]
+          }
+        }
+      }
+    },
+    "N5-source-only": {
+      "status": "passed",
+      "evidence": {
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 1,
+            "n5Parcels": 4987,
+            "n5Fallback": 2
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 1,
+            "n5Parcels": 159,
+            "n5Fallback": 2
+          }
+        },
+        "step1": {
+          "0": {
+            "local_extended": 1,
+            "fallback_after_step1": 1
+          },
+          "1": {
+            "local_extended": 0,
+            "fallback_after_step1": 1
+          }
+        },
+        "injection": {
+          "step": "1",
+          "cell": "8284",
+          "dest": "1"
+        }
+      }
+    },
+    "N5-small": {
+      "status": "passed",
+      "evidence": {
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 3
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 2
+          }
+        },
+        "records_per_rank": [
+          [
+            11,
+            7,
+            4
+          ],
+          [
+            1,
+            1
+          ]
+        ]
+      }
+    },
+    "N5-overflow": {
+      "status": "passed",
+      "evidence": {
+        "exit": 1,
+        "reservation_errors": [
+          [
+            2147483646,
+            4892,
+            2147483647
+          ],
+          [
+            2147483646,
+            165,
+            2147483647
+          ]
+        ]
+      }
+    },
+    "N5-negative-base": {
+      "status": "passed",
+      "evidence": {
+        "exit": 1,
+        "reservation_errors": [
+          [
+            -1,
+            165,
+            2147483647
+          ],
+          [
+            -1,
+            4892,
+            2147483647
+          ]
+        ]
+      }
+    },
+    "N5-non-indexed": {
+      "status": "passed",
+      "evidence": {
+        "counters": {
+          "0": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 2
+          },
+          "1": {
+            "n1Skip": 0,
+            "n1Refresh": 0,
+            "n2Hit": 0,
+            "n2Miss": 0,
+            "n2Fallback": 0,
+            "n3Hit": 0,
+            "n3Fallback": 0,
+            "n4Hit": 0,
+            "n4Fallback": 0,
+            "n5Hit": 0,
+            "n5Parcels": 0,
+            "n5Fallback": 2
+          }
+        },
+        "records_per_rank": [
+          [
+            4892,
+            4987
+          ],
+          [
+            165,
+            159
+          ]
+        ]
+      }
+    },
+    "N5-negative-wire": {
+      "status": "passed",
+      "evidence": {
+        "exit": 1,
+        "ranks_with_error": [
+          0,
+          1
+        ],
+        "records": -1,
+        "record_bytes": 120
+      }
+    },
+    "negative-self-test": {
+      "status": "passed",
+      "evidence": {
+        "missing_rank": {
+          "rejected": true,
+          "message": "绑核 rank 缺失或多出 [0]"
+        },
+        "missing_frame": {
+          "rejected": true,
+          "message": "物理帧缺失或多出，实测 29，预期 30"
+        },
+        "enabled_zero_hit": {
+          "rejected": true,
+          "message": "rank 0 指定开项未命中 ('n1Skip',)"
+        },
+        "disabled_nonzero_hit": {
+          "rejected": true,
+          "message": "rank 1 关项非零 ('n1Skip', 'n1Refresh')"
+        },
+        "stuck": {
+          "rejected": true,
+          "message": "stuck 字段缺失、重复或非零"
+        },
+        "physical_excess": {
+          "rejected": true,
+          "message": "物理误差超限 {'N': 1.0, 'E': 0.0, 'cumulative_collisions': 0.0, 'final_collisions': 0.0}"
+        },
+        "affinity_stdout_leak": {
+          "rejected": true,
+          "message": "亲和性文本混入求解日志"
+        },
+        "affinity_stderr_leak": {
+          "rejected": true,
+          "message": "亲和性文本混入求解日志"
+        },
+        "duplicate_origId": {
+          "rejected": true,
+          "message": "同 rank origId 重复，共 1 个"
+        }
+      }
+    },
+    "reactive-indexed-4t-serial-move": {
+      "status": "failed",
+      "evidence": [
+        {
+          "name": "n1-hot-off",
+          "rc": 1,
+          "diagnostic": "Indexed receive length mismatch: expected 660304 kept 660304 cloud 660401"
+        },
+        {
+          "name": "n1-hot-on",
+          "rc": 255,
+          "diagnostic": "KILLED BY SIGNAL: 11 (Segmentation fault)"
+        },
+        {
+          "name": "n1-indexed-repro",
+          "rc": 255,
+          "diagnostic": "KILLED BY SIGNAL: 11 (Segmentation fault)"
+        }
+      ],
+      "error": "四线程串行移动的反应夹具发生异常中止"
+    }
+  },
+  "counts": {
+    "passed": 26,
+    "failed": 1,
+    "skipped": 0,
+    "unverified": 0
+  },
+  "total": 27,
+  "solver_exit_codes": {
+    "long-all": 0,
+    "long-d1": 0,
+    "long-ifb": 0,
+    "n1-deterministic-off": 0,
+    "n1-deterministic-on": 0,
+    "n1-empty-off": 1,
+    "n1-empty-on": 1,
+    "n1-gather-off": 0,
+    "n1-gather-on": 0,
+    "n1-hot-off": 1,
+    "n1-hot-on": 255,
+    "n1-indexed-repro": 255,
+    "n1-proc-off": 0,
+    "n1-proc-on": 0,
+    "n1-react-off": 0,
+    "n1-react-on": 0,
+    "n1-reaction-off": 0,
+    "n1-reaction-on": 0,
+    "n1-restart-off": 0,
+    "n1-restart-on": 0,
+    "n1-resume-off": 0,
+    "n1-resume-on": 0,
+    "n1-skip-off": 0,
+    "n1-skip-on": 0,
+    "n2-field-off": 0,
+    "n2-field-on": 0,
+    "n2-inject-off": 0,
+    "n2-inject-on": 0,
+    "n2-owner-off": 0,
+    "n2-owner-on": 0,
+    "n2-unit-off": 0,
+    "n2-unit-on": 0,
+    "n2-variable-off": 0,
+    "n2-variable-on": 0,
+    "n3-boundary-off": 0,
+    "n3-boundary-on": 0,
+    "n3-mixed-off": 255,
+    "n3-mixed-on": 255,
+    "n3-modes-off": 0,
+    "n3-modes-on": 0,
+    "n3-vib-off": 1,
+    "n3-vib-on": 1,
+    "n3-wall-off": 1,
+    "n3-wall-on": 1,
+    "n4-empty-off": 0,
+    "n4-empty-on": 0,
+    "n4-shrink-off": 0,
+    "n4-shrink-on": 0,
+    "n4-single-off": 0,
+    "n4-single-on": 0,
+    "n5-chunks-off": 0,
+    "n5-chunks-on": 0,
+    "n5-extended": 0,
+    "n5-negative": 1,
+    "n5-negative-wire": 1,
+    "n5-negative-wire-abi": 1,
+    "n5-non-indexed": 0,
+    "n5-overflow": 1,
+    "n5-small": 0,
+    "n5-source-only": 0,
+    "n5-tiny-chunk": 0,
+    "reg-all": 0,
+    "reg-d1": 0,
+    "reg-ifb": 0
+  },
+  "matrix_exit_codes": {
+    "deterministic-launch": 0,
+    "final-cases-launch": 1,
+    "inflow-probe-launch": 0,
+    "long-launch": 0,
+    "negative-wire-final-launch": 0,
+    "probe-cases-launch": 1,
+    "reaction-launch": 1,
+    "regression-launch": 0,
+    "retries-launch": 0,
+    "specials-launch": 1
+  },
+  "thresholds": {
+    "N": 0.0005,
+    "E": 0.0005,
+    "cumulative_collisions": 0.002,
+    "final_collisions": 0.01
+  },
+  "clean_timing_requested": false,
+  "excluded_followups": {
+    "clean_timing": "未要求",
+    "moving_mesh": "回退已用权重场及非均匀步长验真",
+    "negative_reservation_count": "正常接收只在 nChunk>=64 进入 ID 预留，已验证负计数器及实际有符号传输校验的负记录数"
+  },
+  "maximum_relative_differences": {
+    "N": 8.32659883468483e-05,
+    "E": 0.00027048138981133207,
+    "cumulative_collisions": 0.0003760073540467449,
+    "final_collisions": 0.0039455884563354875
+  }
+}

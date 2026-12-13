@@ -1,0 +1,42 @@
+{
+  "run_id": "sample-p4close-v114-demo",
+  "profile": "bjm8-dlb-v1",
+  "baseline": "V-1.14p4-500w",
+  "binary_asset": "bjm8-prod-v114p4",
+  "partition": "amd_9755-m83",
+  "nodes": 2,
+  "walltime_minutes": 70,
+  "max_node_minutes": 140,
+  "steps": 500,
+  "write_disabled": true,
+  "seed_number": 412153,
+  "watchdog": {
+    "first_step_timeout_sec": 180,
+    "stall_timeout_sec": 180,
+    "poll_interval_sec": 15
+  },
+  "arms": [
+    {
+      "id": "64x8-IFB",
+      "ranks": 64,
+      "threads": 8,
+      "arm_timeout_sec": 720,
+      "overrides": {}
+    },
+    {
+      "id": "16x32-IFB",
+      "ranks": 16,
+      "threads": 32,
+      "arm_timeout_sec": 720,
+      "overrides": {}
+    },
+    {
+      "id": "8x64-IFB",
+      "ranks": 8,
+      "threads": 64,
+      "arm_timeout_sec": 720,
+      "overrides": {}
+    }
+  ],
+  "notes": "Declarative example reproducing bjm8 500w V-1.14 multi-topology run with 0 hand-written scripts."
+}

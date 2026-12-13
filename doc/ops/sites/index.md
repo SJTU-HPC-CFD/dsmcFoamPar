@@ -7,9 +7,9 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `local-wsl` | 本地编译门禁 | `可用` | `是` | [local-wsl.md](local-wsl.md) | `build-dsmcFoam.sh -j 8 --with-reconstruct` 6/6 验真 |
 | `local-wsl` | 本地小算例正确性与分支回归 | `可用` | `是` | [local-wsl.md](local-wsl.md) | `V-1.13.5` `local-verify-01`（11/11 PASS） |
-| `bjm8` | `dlb-new` 隔离候选构建 | `可用` | `是` | [bjm8.md](bjm8.md) | `V-1.13.5` 验真（Job `6481179`） |
-| `bjm8` | `dlb-new` 生产 `$D` 原子发布 | `可用` | `是` | [bjm8.md](bjm8.md) | `deploy-v1135-20261210`（6/6 SHA PASS） |
-| `bjm8` | `dlb-new` 大规模求解与扫参运行 | `可用` | `是` | [bjm8.md](bjm8.md) | `V-1.13.5` 2N 500w 五臂验真（Job `6482796`） |
+| `bjm8` | `dlb-new` 隔离候选构建 | `可用` | `是` | [bjm8.md](bjm8.md) | 候选目录与构建验真见站点卡 |
+| `bjm8` | `dlb-new` 生产 `$D` 原子发布 | `可用` | `是` | [bjm8.md](bjm8.md) | 生效版本、发布记录与回滚点见站点卡 |
+| `bjm8` | `dlb-new` 大规模求解与扫参运行 | `可用` | `是` | [bjm8.md](bjm8.md) | 适用队列、运行条件与实跑记录见站点卡 |
 | `bjm8` | `base` 对照求解 | `可用` | `待指定` | [bjm8.md](bjm8.md) | 只读基线，含并行初始化（Job `6471786`） |
 | `bja9` | `dlb-new` 全量构建（含源码同步） | `待验证` | `待指定` | [bja9.md](bja9.md) | 脚本 2026-12-11 加固，待远端实跑（前版 Job `12598798`） |
 | `bja9` | `dlb-new` 求解运行 | `待验证` | `否` | [bja9.md](bja9.md) | 仓内无固定提交模板（单次冒烟见 Job `12598827`） |

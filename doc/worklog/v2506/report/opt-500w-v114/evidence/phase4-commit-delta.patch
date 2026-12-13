@@ -1,0 +1,340 @@
+--- a/src/lagrangian/basic/particle/particle.H
++++ b/src/lagrangian/basic/particle/particle.H
+@@ -156,6 +156,30 @@
+         //- Local particle id on originating processor
+         label origId_;
+ 
++        //- For ordered construction with an identity already reserved by
++        //  the caller. No lookup or counter mutation on a worker thread.
++        particle
++        (
++            const polyMesh& mesh,
++            const vector& position,
++            const label cellI,
++            const label tetFaceI,
++            const label tetPtI,
++            const label origProc,
++            const label origId
++        )
++        :
++            mesh_(mesh),
++            position_(position),
++            cellI_(cellI),
++            faceI_(-1),
++            stepFraction_(0.0),
++            tetFaceI_(tetFaceI),
++            tetPtI_(tetPtI),
++            origProc_(origProc),
++            origId_(origId)
++        {}
++
+ 
+     // Private Member Functions
+ 
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
+@@ -30,9 +30,13 @@
+ #include "fvc.H"
+ #include "dsmcConstantTimeStepModel.H"
+ #include "dsmcNoPorousMediumMeasurements.H"
++#include "dsmcCartesian.H"
++#include "dsmcAxisymmetric.H"
++#include "dsmcSpherical.H"
+ #include <chrono>
+ #include <cstdint>
+ #include <cstdio>
++#include <new>
+ #include <typeinfo>
+ #ifdef _OPENMP
+ #include <omp.h>
+@@ -74,6 +78,7 @@
+     numberDensities_(),
+     accumulatedParcelsToInsert_(),
+     parallelInflow_(t.controlDict().lookupOrDefault<bool>("openmpParallelInflow", false)),
++    batchCommit_(t.controlDict().lookupOrDefault<bool>("openmpInflowBatchCommit", false)),
+     profileParallelPhases_(t.controlDict().lookupOrDefault<bool>("profileParallelPhases", false))
+ {
+     writeInTimeDir_ = false;
+@@ -378,14 +383,86 @@
+     InflowFace serialPlan;
+     List<InflowFace> plans(parallel ? min(label(1024), faces_.size()) : 0);
+     List<InflowParcel> batch(parallel ? 8192 : 0);
++
++    // These RWF implementations return 1 or read a cell field that does
++    // not change during injection. Keep unknown coordinate models serial.
++    const bool ordered = parallel && batchCommit_ &&
++    (
++        typeid(cloud_.coordSystem()) == typeid(dsmcCartesian)
++     || typeid(cloud_.coordSystem()) == typeid(dsmcAxisymmetric)
++     || typeid(cloud_.coordSystem()) == typeid(dsmcSpherical)
++    );
++    const label origProc = ordered ? Pstream::myProcNo() : -1;
++    const label minBatch = max(label(64), workerRandom_.size());
++    struct Slot
++    {
++        const InflowParcel* source;
++        scalar rwf;
++        dsmcParcel* ptr;
++    };
++    List<Slot> slots(ordered ? batch.size() : 0);
+     label nPlans = 0, pending = 0;
+-    bool parallelHit = false;
++    bool parallelHit = false, batchHit = false;
++
++    #ifdef _OPENMP
++    // Master only. Recheck ownership even if the earlier face gate was
++    // disabled. Unowned draws have advanced their RNG but consume no ID.
++    const auto prepare = [&]() -> label
++    {
++        label count = 0;
++        const InflowFace* last = nullptr;
++        bool owned = false;
++        scalar rwf = 0;
++        for (label i = 0; i < pending; ++i)
++        {
++            if (last != batch[i].face)
++            {
++                last = batch[i].face;
++                owned = cloud_.ownsCellForInjection(last->cell);
++                if (owned) rwf = cloud_.coordSystem().RWF(last->cell);
++            }
++            if (owned)
++            {
++                // Let the serial setter report invalid levels in the
++                // original order, before reserving any IDs or slots.
++                const labelList& levels = batch[i].vibLevel;
++                forAll(levels, mode)
++                {
++                    if (levels[mode] < 0) return 0;
++                }
++                slots[count].source = &batch[i];
++                slots[count++].rwf = rwf;
++            }
++        }
++        if (count < minBatch) return 0;
++
++        // Use the usual arena/magazine in serial order. Placement new
++        // returns this same address and normal parcel deletion recycles it.
++        for (label i = 0; i < count; ++i)
++        {
++            slots[i].ptr = static_cast<dsmcParcel*>
++            (
++                dsmcParcel::operator new(sizeof(dsmcParcel))
++            );
++        }
++        return count;
++    };
++    #endif
++
+     const auto flush = [&]()
+     {
+         if (!pending) return;
+         const auto t0 = profile ? Clock::now() : Clock::time_point();
++        Clock::time_point generated, prepared;
+         bool multi = false;
++        label ready = 0;
++        // Leave counter rollover and its warning to the original constructor.
++        const bool tryBatch =
++            ordered && pending >= minBatch
++         && particle::particleCount_ >= 0
++         && particle::particleCount_ <= labelMax - pending;
+         #ifdef _OPENMP
++        const label firstId = tryBatch ? particle::particleCount_ : 0;
+         #pragma omp parallel num_threads(workerRandom_.size()) if(pending > 1)
+         {
+             const int tid = omp_get_thread_num();
+@@ -393,15 +470,84 @@
+             Random& rng = workerRandom_[tid];
+             #pragma omp for schedule(static)
+             for (label i = 0; i < pending; ++i) generate(batch[i], rng);
++
++            if (tryBatch && omp_get_num_threads() > 1)
++            {
++                // The generate barrier precedes the only writer of the ID
++                // counter. Workers do not touch it or the arena magazines.
++                #pragma omp master
++                {
++                    if (profile) generated = Clock::now();
++                    ready = prepare();
++                    particle::particleCount_ += ready;
++                    if (profile) prepared = Clock::now();
++                }
++                #pragma omp barrier
++                #pragma omp for schedule(static) nowait
++                for (label i = 0; i < ready; ++i)
++                {
++                    Slot& slot = slots[i];
++                    const InflowParcel& p = *slot.source;
++                    slot.ptr = ::new (slot.ptr) dsmcParcel
++                    (
++                        cloud_.mesh(), p.p, p.U, slot.rwf, p.ERot, p.ELevel,
++                        p.face->cell, p.face->face, p.tetPt, p.typeId,
++                        patchId_, p.vibLevel,
++                        dsmcParcel::InflowOrigin{origProc, firstId + i}
++                    );
++                }
++            }
+         }
+         #endif
+-        const auto t1 = profile ? Clock::now() : Clock::time_point();
++        const auto constructed = profile ? Clock::now() : Clock::time_point();
++        if (!(tryBatch && multi)) generated = constructed;
+         const label oldSize = profile ? cloud_.size() : 0;
+-        for (label i = 0; i < pending; ++i) commit(batch[i]);
++        if (ready)
++        {
++            // The team has joined. Preserve addNewParcel's serial side
++            // effects, including addParticle's ordered views and caches.
++            const bool track = patchId_ != -1 && cloud_.trackerActive();
++            for (label i = 0; i < ready; ++i)
++            {
++                const Slot& slot = slots[i];
++                if (track)
++                {
++                    const InflowParcel& p = *slot.source;
++                    cloud_.tracker().trackFaceTransition
++                    (
++                        p.typeId, p.U, slot.rwf, p.face->face
++                    );
++                }
++                cloud_.porousMeas().additionInteraction(*slot.ptr, patchId_);
++                cloud_.addParticle(slot.ptr);
++            }
++        }
++        else
++        {
++            for (label i = 0; i < pending; ++i) commit(batch[i]);
++        }
+         if (profile)
+         {
+-            generateSeconds_ += std::chrono::duration<double>(t1-t0).count();
+-            commitSeconds_ += std::chrono::duration<double>(Clock::now()-t1).count();
++            const auto published = Clock::now();
++            const double elapsed = std::chrono::duration<double>(published-generated).count();
++            generateSeconds_ += std::chrono::duration<double>(generated-t0).count();
++            commitSeconds_ += elapsed;
++            if (ready)
++            {
++                batchHit = true;
++                ++batches_;
++                batchParcels_ += ready;
++                maxBatch_ = max(maxBatch_, ready);
++                fullBatches_ += ready == batch.size();
++                prepareSeconds_ += std::chrono::duration<double>(prepared-generated).count();
++                constructSeconds_ += std::chrono::duration<double>(constructed-prepared).count();
++                publishSeconds_ += std::chrono::duration<double>(published-constructed).count();
++            }
++            else if (batchCommit_)
++            {
++                ++fallbackBatches_;
++                fallbackSeconds_ += elapsed;
++            }
+             if (multi && cloud_.size() > oldSize)
+             {
+                 parallelHit = true;
+@@ -537,7 +683,9 @@
+                     if (profile)
+                     {
+                         generateSeconds_ += std::chrono::duration<double>(t1-t0).count();
+-                        commitSeconds_ += std::chrono::duration<double>(Clock::now()-t1).count();
++                        const double dt = std::chrono::duration<double>(Clock::now()-t1).count();
++                        commitSeconds_ += dt;
++                        if (batchCommit_) fallbackSeconds_ += dt;
+                     }
+                 }
+             }
+@@ -549,6 +697,7 @@
+     {
+         ++calls_;
+         hits_ += parallelHit;
++        batchHits_ += batchHit;
+         parcels_ += cloud_.size() - initialSize;
+         totalSeconds_ += std::chrono::duration<double>(Clock::now()-start).count();
+         if (calls_ == 1 || mesh_.time().value() >= mesh_.time().endTime().value() - SMALL)
+@@ -563,6 +712,21 @@
+                 totalSeconds_ - generateSeconds_ - commitSeconds_,
+                 generateSeconds_, commitSeconds_, totalSeconds_
+             );
++            if (batchCommit_)
++            {
++                std::fprintf
++                (
++                    stdout,
++                    "Phase4 inflowBatch rank=%d patch=%s calls=%llu hits=%llu"
++                    " batches=%llu parcels=%llu maxBatch=%d fullBatches=%llu"
++                    " fallbackBatches=%llu prepare_s=%.17g construct_s=%.17g"
++                    " publish_s=%.17g fallback_s=%.17g\n",
++                    int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                    patchName_.c_str(), calls_, batchHits_, batches_, batchParcels_,
++                    int(maxBatch_), fullBatches_, fallbackBatches_,
++                    prepareSeconds_, constructSeconds_, publishSeconds_, fallbackSeconds_
++                );
++            }
+             std::fflush(stdout);
+         }
+     }
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
+@@ -84,11 +84,17 @@
+         List <scalarField> accumulatedParcelsToInsert_;
+ 
+         bool parallelInflow_;
++        bool batchCommit_;
+         bool profileParallelPhases_;
+         PtrList<Random> workerRandom_;
+         unsigned long long calls_ = 0, hits_ = 0;
+         unsigned long long parcels_ = 0, parallelParcels_ = 0;
+         double generateSeconds_ = 0, commitSeconds_ = 0, totalSeconds_ = 0;
++        unsigned long long batchHits_ = 0, batches_ = 0, batchParcels_ = 0;
++        unsigned long long fullBatches_ = 0, fallbackBatches_ = 0;
++        label maxBatch_ = 0;
++        double prepareSeconds_ = 0, constructSeconds_ = 0, publishSeconds_ = 0;
++        double fallbackSeconds_ = 0;
+ 
+         void setProperties();
+ 
+--- a/src/lagrangian/dsmc/parcels/dsmcParcel.H
++++ b/src/lagrangian/dsmc/parcels/dsmcParcel.H
+@@ -1305,6 +1305,42 @@
+             const UList<label>& vibLevel
+         );
+ 
++        //- Ordered inflow only. Each origin must be reserved exactly once
++        //  from particleCount_ before any worker constructs its parcel.
++        struct InflowOrigin
++        {
++            label proc, id;
++        };
++
++        inline dsmcParcel
++        (
++            const polyMesh& mesh,
++            const vector& position,
++            const vector& U,
++            const scalar RWF,
++            const scalar ERot,
++            const label ELevel,
++            const label cellI,
++            const label tetFaceI,
++            const label tetPtI,
++            const label typeId,
++            const label newParcel,
++            const UList<label>& vibLevel,
++            const InflowOrigin origin
++        )
++        :
++            particle(mesh, position, cellI, tetFaceI, tetPtI, origin.proc, origin.id),
++            U_(U),
++            ERot_(ERot),
++            ELevel_(0), typeId_(0), newParcel_(0), classification_(0)
++        {
++            setRWF(RWF);
++            setELevel(ELevel);
++            setTypeId(typeId);
++            setNewParcel(newParcel);
++            setVibLevel(vibLevel);
++        }
++
+         //- Skeleton parcel from position and cell for filtered initial
+         //  reads; tet data located on demand, field data assigned later
+         //  (readFieldsFiltered)

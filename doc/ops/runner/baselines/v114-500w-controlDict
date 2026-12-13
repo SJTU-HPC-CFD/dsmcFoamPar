@@ -1,0 +1,248 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v1706                                 |
+|   \\  /    A nd           | Web:      www.OpenFOAM.org                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      controlDict;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+nTerminalOutputs 10;
+
+nMinParcelsTvib 100;
+
+application     dsmcFoam+;
+
+startFrom startTime;
+
+startTime 0;
+
+stopAt endTime;
+
+endTime 0.0025;
+
+deltaT 5e-6;
+
+sampleSteps 30000;
+
+CTC 1;
+
+CAC 1;
+
+writeControl timeStep;
+
+writeInterval 10000;
+
+purgeWrite 0;
+
+writeFormat     ascii;
+
+writePrecision  10;
+
+writeCompression uncompressed;
+
+timeFormat      general;
+
+timePrecision   10;
+
+runTimeModifiable no;
+
+adjustTimeStep  no;
+
+functions
+{
+}
+
+useOpenMP true;
+openmpMoveSchedule guided;
+openmpMoveChunk 64;
+openmpThreads 64;
+openmpCollisionSchedule dynamic;
+openmpCollisionChunk 8;
+
+profileSummary true;
+profileDetail false;
+fastRng true;
+
+replicatedMesh true;
+replicatedMeshDelayedReceive true;
+
+replicatedMeshFlatTransfer true;
+replicatedMeshDecompMethod metis;
+replicatedMeshMigrateInterval 1;
+
+replicatedMeshAutoDLB true;
+replicatedMeshDLBSteps 100;
+replicatedMeshDLBForceSteps ();
+replicatedMeshDLBTriggerMode legacyWindow;
+replicatedMeshDLBMinGapSteps 50;
+replicatedMeshDLBCheckCollective allgather;
+replicatedMeshDLBSkipPostDiag true;
+replicatedMeshDLBImbalanceThreshold 1.15;
+replicatedMeshDLBItr 1000;
+replicatedMeshDLBUbvec 1.01;
+replicatedMeshDLBAlpha 1;
+replicatedMeshDLBVsizeExp 0;
+
+
+
+
+
+replicatedMeshSARSteps 25;
+
+replicatedMeshDLBMinRemainingSteps 50;
+
+
+
+
+
+
+replicatedMeshWriteMode processor;
+
+
+writeForceMoment true;
+writeForceMomentCoefficients true;
+
+replicatedMeshDLBRemap true;
+replicatedMeshOwnerGatedInflow true;
+replicatedMeshTransferChunkMB 512;
+// 2026-12-03: three optional memory switches on (memory_opt.md 24.7, user decision 2026-12-03)
+dsmcVolFieldsLazySampleCache true;
+dsmcParcelArenaCompactAfterRebalance true;
+replicatedMeshShareMeshPages true;
+
+
+dsmcInSolverFill true;
+
+replicatedMeshDLBTriggerWallTime true;
+replicatedMeshDLBBackOff true;
+
+
+
+
+replicatedMeshDLBHybridThreshold 1e9;
+
+
+
+
+replicatedMeshMigTakeOrdered true;
+replicatedMeshMigReuseBuffers true;
+replicatedMeshMigBufCapMB 512;
+
+replicatedMeshDLBAcceptCheck false;
+
+replicatedMeshDLBCellWeight 10;
+replicatedMeshDLBWorkFeedbackK true;
+replicatedMeshDLBWorkFeedbackGain 1;
+replicatedMeshDLBWorkFeedbackKMin 1;
+replicatedMeshDLBWorkFeedbackKMax 20;
+reactionOccupancyAppend true;
+
+collisionReduceOnlyOnOutput true;
+collisionOutputGlobalReduce true;
+openmpMove true;
+openmpFieldSampling true;
+openmpFieldSamplingSchedule guided;
+openmpMoveOrderedReuse true;
+replicatedMeshInitialVolumeWeights true;
+replicatedMeshInitialNodeMemoryBalance false;
+replicatedMeshCollisionStateMigrate true;
+replicatedMeshDLBCellCostMode off;
+cloudOwnedCollisionArrays true;
+dsmcCloudUnifyMoveOccupancyView true;
+dsmcVolFieldsPruneUnusedCumArrays true;
+dsmcVolFieldsCellWindow true;
+dsmcVolFieldsMigrateAccumulators true;
+dsmcVolFieldsShareOwnedIndex true;
+dsmcConstantNParticlesScalar true;
+replicatedMeshShareTetBase true;
+replicatedMeshCellFacesCsr true;
+replicatedMeshReleaseParmetisGraph true;
+dsmcParcelArenaCompactBetweenBatches true;
+replicatedMeshDLBMigrationBatchMB 256;
+replicatedMeshProcessorWriteCloud true;
+replicatedMeshProcessorStreamCloud true;
+replicatedMeshProcessorLocalMesh true;
+replicatedMeshProcessorTrim true;
+replicatedMeshProcessorReleaseMoveOrdered true;
+replicatedMeshProcessorCompactMeshMaps true;
+replicatedMeshProcessorUseOwnedCellLookup true;
+replicatedMeshOutputSkipZeroMigration true;
+dsmcVolFieldsOwnedOutput true;
+replicatedMeshMemProfile false;
+replicatedMeshDLBProfile false;
+replicatedMeshDLBStepTrace false;
+replicatedMeshDLBParMetisDump false;
+
+
+replicatedMeshDLBWorkFeedbackMode integralScale;
+
+replicatedMeshDLBBackOffCriterion imbalance;
+
+replicatedMeshMigTakeNoShrink true;
+
+reactionOccupancySkipStableDerived true;
+
+replicatedMeshMigLocalClassifyCounts true;
+
+dsmcOccupancyReuseCountCursor true;
+
+replicatedMeshMigIndexedReceive true;
+
+reactionOccupancyTiledShift false;
+
+openmpMoveDispatchMode legacy;
+
+openmpMoveLockFreeDeletion false;
+
+openmpMoveLockFreeDiffuseWall true;
+
+profileMoveBreakdown false;
+
+openmpParallelInflow true;
+
+openmpDirectSamplingBalance true;
+
+replicatedMeshInitialBoundaryCost false;
+
+replicatedMeshDLBBoundaryCost false;
+
+replicatedMeshMigAdaptiveUnpack false;
+
+replicatedMeshMigOverlapCounts false;
+
+openmpInflowBatchCommit true;
+
+openmpInflowBulkAllocate false;
+
+replicatedMeshMigOverlapExtCheck false;
+
+profileParallelPhases false;
+
+replicatedMeshLazyParticleCounts false;
+
+openmpInflowFluxCache false;
+
+openmpBoundaryAccumFaceBlocks false;
+
+openmpOccupancyParallelScan false;
+
+replicatedMeshMigBatchUnpackId false;
+
+profilePhase4NextDiag false;
+
+replicatedMeshDLBDeleteBeforeUnpack false;
+
+replicatedMeshDLBReleaseSendBeforeUnpack false;
+
+openmpDirectSamplingCellWeight 0;
+
+openmpDirectSamplingOwnedCache false;

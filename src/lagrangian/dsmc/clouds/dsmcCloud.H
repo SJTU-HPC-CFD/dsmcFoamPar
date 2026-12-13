@@ -130,6 +130,38 @@ class dsmcCloud
 :
     public Cloud<dsmcParcel>
 {
+public:
+    // One set of rank-local counters shared by all patches and fields.
+    struct Phase4Next
+    {
+        explicit Phase4Next(const dictionary& dict);
+        const bool lazyCounts, fluxCache, faceBlocks, parallelScan, batchId, diag;
+        long long n1Skip = 0, n1Refresh = 0;
+        long long n2Hit = 0, n2Miss = 0, n2Fallback = 0;
+        long long n3Hit = 0, n3Fallback = 0, n4Hit = 0, n4Fallback = 0;
+        long long n5Hit = 0, n5Parcels = 0, n5Fallback = 0;
+        long long inbound = 0, chunks = 0, directCells = 0;
+        double midMig = 0, unpack = 0, scan = 0;
+        bool m1Delete = false, m2Release = false, f2Cache = false;
+        scalar f1Weight = 0;
+        long long m1DelHits = 0, m1DelParcels = 0, m2RelHits = 0, m2RelBytes = 0;
+        long long f1Hits = 0, f2Hits = 0;
+        struct DirectThread
+        {
+            double seconds = 0;
+            long long parcels = 0, cells = 0;
+        };
+        std::vector<DirectThread> directThreads;
+        struct Checkpoint
+        {
+            label step;
+            double pre, mid, post;
+        };
+        std::vector<Checkpoint> checkpoints;
+    };
+
+    Phase4Next& phase4Next() const { return phase4Next_; }
+
 
 private:
 
@@ -147,6 +179,7 @@ private:
 
         //- Dictionary of simulation properties
         dictionary controlDict_;
+        mutable Phase4Next phase4Next_;
 
         //- A list of unique instances of molecule types in the
         //  simulation.  The position of an entry in the list maps to

@@ -1,0 +1,922 @@
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.C
+@@ -79,6 +79,7 @@
+     accumulatedParcelsToInsert_(),
+     parallelInflow_(t.controlDict().lookupOrDefault<bool>("openmpParallelInflow", false)),
+     batchCommit_(t.controlDict().lookupOrDefault<bool>("openmpInflowBatchCommit", false)),
++    bulkAllocate_(t.controlDict().lookupOrDefault<bool>("openmpInflowBulkAllocate", false)),
+     profileParallelPhases_(t.controlDict().lookupOrDefault<bool>("profileParallelPhases", false))
+ {
+     writeInTimeDir_ = false;
+@@ -398,9 +399,9 @@
+     {
+         const InflowParcel* source;
+         scalar rwf;
+-        dsmcParcel* ptr;
+     };
+     List<Slot> slots(ordered ? batch.size() : 0);
++    List<dsmcParcel*> ptrs(slots.size());
+     label nPlans = 0, pending = 0;
+     bool parallelHit = false, batchHit = false;
+ 
+@@ -434,18 +435,7 @@
+                 slots[count++].rwf = rwf;
+             }
+         }
+-        if (count < minBatch) return 0;
+-
+-        // Use the usual arena/magazine in serial order. Placement new
+-        // returns this same address and normal parcel deletion recycles it.
+-        for (label i = 0; i < count; ++i)
+-        {
+-            slots[i].ptr = static_cast<dsmcParcel*>
+-            (
+-                dsmcParcel::operator new(sizeof(dsmcParcel))
+-            );
+-        }
+-        return count;
++        return count < minBatch ? 0 : count;
+     };
+     #endif
+ 
+@@ -453,7 +443,8 @@
+     {
+         if (!pending) return;
+         const auto t0 = profile ? Clock::now() : Clock::time_point();
+-        Clock::time_point generated, prepared;
++        Clock::time_point generated, prepared, allocating, allocated;
++        label refills = 0, indexedRefills = 0;
+         bool multi = false;
+         label ready = 0;
+         // Leave counter rollover and its warning to the original constructor.
+@@ -479,6 +470,28 @@
+                 {
+                     if (profile) generated = Clock::now();
+                     ready = prepare();
++                    if (ready)
++                    {
++                        if (profile) allocating = Clock::now();
++                        if (bulkAllocate_)
++                        {
++                            dsmcParcel::allocateInflowSlots
++                            (
++                                ptrs.begin(), ready, refills, indexedRefills
++                            );
++                        }
++                        else
++                        {
++                            for (label i = 0; i < ready; ++i)
++                            {
++                                ptrs[i] = static_cast<dsmcParcel*>
++                                (
++                                    dsmcParcel::operator new(sizeof(dsmcParcel))
++                                );
++                            }
++                        }
++                        if (profile) allocated = Clock::now();
++                    }
+                     particle::particleCount_ += ready;
+                     if (profile) prepared = Clock::now();
+                 }
+@@ -486,9 +499,9 @@
+                 #pragma omp for schedule(static) nowait
+                 for (label i = 0; i < ready; ++i)
+                 {
+-                    Slot& slot = slots[i];
++                    const Slot& slot = slots[i];
+                     const InflowParcel& p = *slot.source;
+-                    slot.ptr = ::new (slot.ptr) dsmcParcel
++                    ptrs[i] = ::new (ptrs[i]) dsmcParcel
+                     (
+                         cloud_.mesh(), p.p, p.U, slot.rwf, p.ERot, p.ELevel,
+                         p.face->cell, p.face->face, p.tetPt, p.typeId,
+@@ -518,8 +531,8 @@
+                         p.typeId, p.U, slot.rwf, p.face->face
+                     );
+                 }
+-                cloud_.porousMeas().additionInteraction(*slot.ptr, patchId_);
+-                cloud_.addParticle(slot.ptr);
++                cloud_.porousMeas().additionInteraction(*ptrs[i], patchId_);
++                cloud_.addParticle(ptrs[i]);
+             }
+         }
+         else
+@@ -540,6 +553,14 @@
+                 maxBatch_ = max(maxBatch_, ready);
+                 fullBatches_ += ready == batch.size();
+                 prepareSeconds_ += std::chrono::duration<double>(prepared-generated).count();
++                allocateSeconds_ += std::chrono::duration<double>(allocated-allocating).count();
++                if (bulkAllocate_)
++                {
++                    ++bulkBatches_;
++                    bulkParcels_ += ready;
++                    bulkRefills_ += refills;
++                    indexedRefills_ += indexedRefills;
++                }
+                 constructSeconds_ += std::chrono::duration<double>(constructed-prepared).count();
+                 publishSeconds_ += std::chrono::duration<double>(published-constructed).count();
+             }
+@@ -726,6 +747,18 @@
+                     int(maxBatch_), fullBatches_, fallbackBatches_,
+                     prepareSeconds_, constructSeconds_, publishSeconds_, fallbackSeconds_
+                 );
++                std::fprintf
++                (
++                    stdout,
++                    "Phase4 inflowBulk rank=%d patch=%s calls=%llu enabled=%d"
++                    " batches=%llu parcels=%llu bulkBatches=%llu bulkParcels=%llu"
++                    " bulkRefills=%llu indexedRefills=%llu"
++                    " allocate_s=%.17g otherPrepare_s=%.17g\n",
++                    int(cloud_.replicatedMeshActive() ? cloud_.replicatedMesh().myRank() : Pstream::myProcNo()),
++                    patchName_.c_str(), calls_, int(bulkAllocate_), batches_, batchParcels_,
++                    bulkBatches_, bulkParcels_, bulkRefills_, indexedRefills_,
++                    allocateSeconds_, prepareSeconds_ - allocateSeconds_
++                );
+             }
+             std::fflush(stdout);
+         }
+--- a/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
++++ b/src/lagrangian/dsmc/boundaries/derived/generalBoundaries/dsmcFreeStreamInflowPatch/dsmcFreeStreamInflowPatch.H
+@@ -85,6 +85,7 @@
+ 
+         bool parallelInflow_;
+         bool batchCommit_;
++        bool bulkAllocate_;
+         bool profileParallelPhases_;
+         PtrList<Random> workerRandom_;
+         unsigned long long calls_ = 0, hits_ = 0;
+@@ -95,6 +96,9 @@
+         label maxBatch_ = 0;
+         double prepareSeconds_ = 0, constructSeconds_ = 0, publishSeconds_ = 0;
+         double fallbackSeconds_ = 0;
++        unsigned long long bulkBatches_ = 0, bulkParcels_ = 0;
++        unsigned long long bulkRefills_ = 0, indexedRefills_ = 0;
++        double allocateSeconds_ = 0;
+ 
+         void setProperties();
+ 
+--- a/src/lagrangian/dsmc/parcels/dsmcParcel.C
++++ b/src/lagrangian/dsmc/parcels/dsmcParcel.C
+@@ -32,6 +32,7 @@
+ #include <cstring>
+ #include <atomic>
+ #include <mutex>
++#include <memory>
+ #include <new>
+ #include <algorithm>
+ #include <cmath>
+@@ -208,8 +209,8 @@
+ // parcels are carved from ::malloc'd chunks; freed slots are recycled
+ // through an intrusive free list stored in the slot itself (the first
+ // pointer-sized word, always overwritten by the next construction).
+-// Thread safety: a per-thread arena avoids locking on the hot path; the
+-// OMP thread number keys the arena.  MPI ranks never share memory.
++// The global arena is locked on magazine transfers. Rebuilds run at
++// serial points with no concurrent allocation or deletion.
+ namespace Foam
+ {
+ 
+@@ -242,6 +243,17 @@
+     };
+ 
+     FreeSlot* freeList_;
++
++    // Optional mirror of a prefix of the intrusive list. The newest
++    // returned pointer is at (next - 1) mod capacity. Overwriting the
++    // oldest entries only shortens the indexed prefix. No slots are held
++    // back from ordinary allocation, trim or compaction.
++    static constexpr size_t indexCapacity_ = 1u << 17;
++    static constexpr size_t indexMask_ = indexCapacity_ - 1;
++    std::unique_ptr<void*[]> inflowIndex_;
++    size_t indexNext_ = 0, indexed_ = 0;
++    bool indexRequested_ = false;
++
+     DynamicList<void*> blocks_;
+     // memory_opt.md 22b.C: 1 = block obtained with mmap (can be returned
+     // with munmap), 0 = std::malloc (default: unchanged production path)
+@@ -260,6 +272,7 @@
+ 
+     void allocateBlock()
+     {
++        discardInflowIndex();
+         const size_t blockBytes = slotSize_*blockParcels_;
+         void* mem = nullptr;
+         char mapped = 0;
+@@ -480,6 +493,7 @@
+     // trimmedBlocks/freeSlotsAfter.
+     void trim(const double retainFraction, dsmcArenaStats& st)
+     {
++        discardInflowIndex();
+         const auto t0 = std::chrono::steady_clock::now();
+         std::vector<BlockRef> sorted;
+         std::vector<label> freeCount;
+@@ -662,6 +676,7 @@
+         void** targets
+     )
+     {
++        discardInflowIndex();
+         std::vector<BlockRef> sorted;
+         std::vector<label> freeCount;
+         std::vector<unsigned char> freeMap;
+@@ -723,6 +738,7 @@
+     // blocks on the free list again.  Their blocks are then completely free.
+     void compactRelease(void* const* oldSlots, const long long n)
+     {
++        discardInflowIndex();
+         for (long long i = 0; i < n; ++i)
+         {
+             deallocate(oldSlots[i]);
+@@ -1090,6 +1106,7 @@
+         void** targets
+     )
+     {
++        discardInflowIndex();
+         (void)plan;
+         const label nB = cSorted_.size();
+         if (nB == 0 || cIsE_.size() != size_t(nB))
+@@ -1142,6 +1159,7 @@
+         const bool verify
+     )
+     {
++        discardInflowIndex();
+         (void)nMoved;
+         const auto t0 = std::chrono::steady_clock::now();
+         const label nB = cSorted_.size();
+@@ -1252,6 +1270,87 @@
+             ).count();
+         compactClear();
+         return ok;
++    }
++
++    // Under the arena lock or at a serial point. All non-magazine
++    // mutations discard the prefix before touching the list.
++    void discardInflowIndex()
++    {
++        indexed_ = indexNext_ = 0;
++    }
++
++    // Called immediately after the usual full delete magazine and its
++    // triggering extra slot have been linked, under the same lock.
++    void indexReturns(const dsmcParcelMagazine& magazine, void* extra)
++    {
++        if (!inflowIndex_) return;
++        size_t next = indexNext_;
++        for (int i = 0; i < magazine.n; ++i)
++        {
++            inflowIndex_[next] = magazine.slots[i];
++            next = (next + 1) & indexMask_;
++        }
++        inflowIndex_[next] = extra;
++        indexNext_ = (next + 1) & indexMask_;
++        indexed_ += magazine.n + 1;
++        if (indexed_ > indexCapacity_) indexed_ = indexCapacity_;
++    }
++
++    // Same 64 hand-outs as allocate() in a loop, including the order
++    // in which operator new will subsequently pop the magazine.
++    bool refill(dsmcParcelMagazine& magazine, const bool bulk)
++    {
++        constexpr size_t n = dsmcParcelMagazine::capacity;
++        if (bulk && !indexRequested_)
++        {
++            // At most 1 MiB on 64-bit ranks, only after an eligible
++            // inflow batch. Allocation failure keeps the list path.
++            indexRequested_ = true;
++            inflowIndex_.reset(new (std::nothrow) void*[indexCapacity_]);
++        }
++
++        // Require the successor too, so no cold link has to be loaded.
++        const bool indexed = bulk && indexed_ > n;
++        if (indexed)
++        {
++            for (size_t i = 0; i < n; ++i)
++            {
++                magazine.slots[i] = inflowIndex_[(indexNext_ - 1 - i) & indexMask_];
++            }
++            FreeSlot* next = static_cast<FreeSlot*>
++            (
++                inflowIndex_[(indexNext_ - 1 - n) & indexMask_]
++            );
++            #ifdef FULLDEBUG
++            FreeSlot* check = freeList_;
++            for (size_t i = 0; i < n; ++i)
++            {
++                if (!check || check != magazine.slots[i])
++                {
++                    FatalErrorInFunction << "Inflow slot order mismatch" << exit(FatalError);
++                }
++                check = check->next_;
++            }
++            if (next != check)
++            {
++                FatalErrorInFunction << "Inflow list head mismatch" << exit(FatalError);
++            }
++            #endif
++            freeList_ = next;
++            inUse_ += n;
++        }
++        else
++        {
++            for (size_t i = 0; i < n; ++i) magazine.slots[i] = allocate();
++        }
++        // Ordinary refills also remove exactly this prefix. A block
++        // allocation in the loop may already have invalidated it.
++        if (indexed_)
++        {
++            indexNext_ = (indexNext_ - n) & indexMask_;
++            indexed_ = indexed_ > n ? indexed_ - n : 0;
++        }
++        return indexed;
+     }
+ 
+     void* allocate()
+@@ -2253,6 +2352,7 @@
+ {
+     Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
+     Foam::dsmcParcelArena::lockArena();
++    arena.discardInflowIndex();
+     dsmcParcelMagazine* mags[2] = {&dsmcMagazineNew_, &dsmcMagazineDel_};
+     for (int m = 0; m < 2; ++m)
+     {
+@@ -2547,6 +2647,63 @@
+ }
+ 
+ 
++namespace
++{
++inline bool refillParcelMagazine(dsmcParcelMagazine& magazine, const bool bulk)
++{
++    #ifdef _OPENMP
++    const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
++    #else
++    const int ompTid = 0;
++    #endif
++    magazine.tid =
++    (
++        ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
++    );
++
++    Foam::dsmcParcelArena& arena = Foam::dsmcParcelArena::globalArena();
++    Foam::dsmcParcelArena::lockArena();
++    const bool indexed = arena.refill(magazine, bulk);
++    Foam::dsmcParcelArena::unlockArena();
++    magazine.n = magazine.capacity;
++
++    // §36.4: count the batch here — per-thread, outside the lock.
++    dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
++    ++dsmcAllocRefills_[magazine.tid].v;
++    return indexed;
++}
++}
++
++
++void Foam::dsmcParcel::allocateInflowSlots
++(
++    dsmcParcel** slots,
++    const label count,
++    label& refills,
++    label& indexedRefills
++)
++{
++    refills = indexedRefills = 0;
++    dsmcParcelMagazine& magazine = dsmcMagazineNew_;
++    label pos = 0;
++    while (pos < count)
++    {
++        if (!magazine.n)
++        {
++            indexedRefills += refillParcelMagazine(magazine, true);
++            ++refills;
++        }
++        const label take = min(count - pos, label(magazine.n));
++        for (label i = 0; i < take; ++i)
++        {
++            slots[pos + i] = static_cast<dsmcParcel*>(magazine.slots[magazine.n - 1 - i]);
++        }
++        magazine.n -= take;
++        pos += take;
++    }
++}
++
++
+ void* Foam::dsmcParcel::operator new(size_t sz)
+ {
+     if (sz != dsmcParcelArena::slotSize_)
+@@ -2575,28 +2732,7 @@
+     dsmcParcelMagazine& magazine = dsmcMagazineNew_;
+     if (magazine.n == 0)
+     {
+-        #ifdef _OPENMP
+-        const int ompTid = omp_in_parallel() ? omp_get_thread_num() : 0;
+-        #else
+-        const int ompTid = 0;
+-        #endif
+-        magazine.tid =
+-        (
+-            ompTid >= 0 && ompTid < dsmcMaxAllocThreads ? ompTid : 0
+-        );
+-
+-        dsmcParcelArena& arena = dsmcParcelArena::globalArena();
+-        dsmcParcelArena::lockArena();
+-        for (label i = 0; i < magazine.capacity; ++i)
+-        {
+-            magazine.slots[i] = arena.allocate();
+-        }
+-        dsmcParcelArena::unlockArena();
+-        magazine.n = magazine.capacity;
+-
+-        // §36.4: count the batch here — per-thread, outside the lock.
+-        dsmcAllocSlots_[magazine.tid].v += magazine.capacity;
+-        ++dsmcAllocRefills_[magazine.tid].v;
++        refillParcelMagazine(magazine, false);
+     }
+     return magazine.slots[--magazine.n];
+ }
+@@ -2633,6 +2769,7 @@
+         arena.deallocate(magazine.slots[i]);
+     }
+     arena.deallocate(ptr);
++    arena.indexReturns(magazine, ptr);
+     dsmcParcelArena::unlockArena();
+     magazine.n = 0;
+ }
+--- a/src/lagrangian/dsmc/parcels/dsmcParcel.H
++++ b/src/lagrangian/dsmc/parcels/dsmcParcel.H
+@@ -1433,6 +1433,16 @@
+     static void operator delete(void* ptr) noexcept;
+     static void operator delete(void* ptr, size_t) noexcept;
+ 
++    //- Master thread only. Reserve unconstructed base-size parcels in
++    //  operator new order. The caller must placement-construct them all.
++    static void allocateInflowSlots
++    (
++        dsmcParcel** slots,
++        const label count,
++        label& refills,
++        label& indexedRefills
++    );
++
+     // Member Functions
+ 
+         // Access
+--- a/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
++++ b/src/lagrangian/dsmc/replicatedMesh/dsmcReplicatedMesh.C
+@@ -82,6 +82,12 @@
+         long long asyncCalls = 0;
+     };
+ 
++    struct ExtOverlap
++    {
++        long long calls = 0, classified = 0, localExtended = 0, globalExtended = 0;
++        double post = 0, work = 0, wait = 0, exposed = 0;
++    };
++
+     struct MeshPhase2
+     {
+         explicit MeshPhase2(const dictionary& dict)
+@@ -90,6 +96,7 @@
+             indexedReceive(dict.lookupOrDefault<bool>("replicatedMeshMigIndexedReceive", false)),
+             adaptive(dict.lookupOrDefault<bool>("replicatedMeshMigAdaptiveUnpack", false)),
+             overlap(dict.lookupOrDefault<bool>("replicatedMeshMigOverlapCounts", false)),
++            overlapExt(dict.lookupOrDefault<bool>("replicatedMeshMigOverlapExtCheck", false)),
+             grain(adaptive ? dict.lookupOrDefault<label>("replicatedMeshMigUnpackGrain", 256) : 256),
+             initialCost(dict.lookupOrDefault<bool>("replicatedMeshInitialBoundaryCost", false)),
+             dlbCost(dict.lookupOrDefault<bool>("replicatedMeshDLBBoundaryCost", false))
+@@ -99,7 +106,8 @@
+                     << exit(FatalError);
+         }
+         RegularSync sync;
+-        bool localClassify, indexedReceive, adaptive, overlap;
++        ExtOverlap ext;
++        bool localClassify, indexedReceive, adaptive, overlap, overlapExt;
+         label grain;
+         bool initialCost, dlbCost;
+         scalar inletExtra = 0, wallExtra = 0;
+@@ -772,6 +780,15 @@
+         std::fprintf(stdout, "Phase4 work: rank=%d steps=%lld stepWall=%.17g"
+             " stepWait=%.17g effectiveWork=%.17g\n", int(myRank_), phaseSteps_,
+             phaseWall_, phaseWait_, phaseWork_);
++        if (meshPhase2.at(this).overlapExt)
++        {
++            const ExtOverlap& e = meshPhase2.at(this).ext;
++            std::fprintf(stdout, "Phase4 extOverlap: rank=%d calls=%lld classified=%lld"
++                " fallback=%lld localExtended=%lld globalExtended=%lld post=%.17g"
++                " work=%.17g wait=%.17g exposed=%.17g\n", int(myRank_), e.calls,
++                e.classified, e.calls - e.classified, e.localExtended, e.globalExtended,
++                e.post, e.work, e.wait, e.exposed);
++        }
+     }
+     const MeshPhase2& p = meshPhase2.at(this);
+     if (profileParallelPhases_ || p.adaptive || p.overlap || p.initialCost || p.dlbCost)
+@@ -2335,6 +2352,19 @@
+     useFlatTransfer_ =
+         mesh_.time().controlDict().lookupOrDefault<bool>
+         ("replicatedMeshFlatTransfer", true);
++    // Even a rank with no outbound particles must agree on the collective.
++    // Validate both switches once at startup, including ranks with both off.
++    int flags[2] = {int(useFlatTransfer_), int(phase4.overlapExt)};
++    checkMpiCall
++    (
++        MPI_Allreduce(MPI_IN_PLACE, flags, 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD),
++        "migration-protocol", -1
++    );
++    if ((flags[0] && flags[0] != nProcs_) || (flags[1] && flags[1] != nProcs_))
++    {
++        FatalErrorInFunction << "All ranks must agree on replicatedMeshFlatTransfer"
++            << " and replicatedMeshMigOverlapExtCheck" << abort(FatalError);
++    }
+     Info<< "Replicated mesh: flatTransfer=" << useFlatTransfer_
+         << " found=" << mesh_.time().controlDict().found("replicatedMeshFlatTransfer")
+         << endl;
+@@ -7096,14 +7126,15 @@
+ static const List<dsmcParcel*>* migrationOccupancyInput
+ (
+     dsmcCloud& cloud,
+-    const bool maintainMoveOrdered
++    const bool maintainMoveOrdered,
++    const bool noteInput = true
+ )
+ {
+     if (maintainMoveOrdered && !cloud.hasMoveOrderedParcels()
+      && cloud.unifyMoveOccupancyView() && cloud.hasOccupancyOrderedParcels()
+      && cloud.occupancyOrderedParcels().size() == cloud.size())
+     {
+-        cloud.noteUnifyDlbOccInput();
++        if (noteInput) cloud.noteUnifyDlbOccInput();
+         return &cloud.occupancyOrderedParcels();
+     }
+     return nullptr;
+@@ -7737,25 +7768,39 @@
+     }
+ }
+ 
++static int localExtendedTransfer
++(
++    const dsmcCloud& cloud,
++    const labelList& owners,
++    const label rank,
++    const bool gathering
++)
++{
++    if (dsmcParcel::extendedColdCount() != 0)
++    {
++        forAllConstIter(Cloud<dsmcParcel>, cloud, iter)
++        {
++            if ((gathering ? rank != 0 : owners[iter().cell()] != rank)
++                && !iter().canPackFlat())
++            {
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
+ bool dsmcReplicatedMesh::needsExtendedTransfer(bool gathering) const
+ {
+     dsmcLastExtAllreduceWall_ = 0.0;
+-    int local = 0;
+-    if (dsmcParcel::extendedColdCount() != 0)
+-    {
+-        forAllConstIter(Cloud<dsmcParcel>, cloud_, iter)
+-        {
+-            if ((gathering ? myRank_ != 0 : cellOwner_[iter().cell()] != myRank_)
+-                && !iter().canPackFlat())
+-            {
+-                local = 1;
+-                break;
+-            }
+-        }
+-    }
++    int local = localExtendedTransfer(cloud_, cellOwner_, myRank_, gathering);
+     int global = 0;
+     const auto start = std::chrono::steady_clock::now();
+-    MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
++    checkMpiCall
++    (
++        MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD),
++        "extended-transfer", -1
++    );
+     dsmcLastExtAllreduceWall_ = std::chrono::duration<double>
+         (std::chrono::steady_clock::now() - start).count();
+     return global != 0;
+@@ -7888,18 +7933,172 @@
+     }
+     const auto tStart = std::chrono::steady_clock::now();
+ 
+-    const bool flat = useFlatTransfer_ && !needsExtendedTransfer();
+-    const auto tExtEnd = std::chrono::steady_clock::now();
+-    const scalar extAllreduceWall = useFlatTransfer_ ? scalar(dsmcLastExtAllreduceWall_) : 0;
+-    if (profileParallelPhases_ && migrationProfileContext_ == migrationProfileRegular
+-        && useFlatTransfer_)
+-    {
+-        meshPhase2.at(this).sync.scan +=
+-            std::chrono::duration<double>(tExtEnd - tStart).count() - extAllreduceWall;
+-    }
++    using extClock = std::chrono::steady_clock;
++    using extSeconds = std::chrono::duration<double>;
++    MeshPhase2& phase2 = meshPhase2.at(this);
++    const bool regular = migrationProfileContext_ == migrationProfileRegular;
++    const bool overlapExt = useFlatTransfer_ && regular && phase2.overlapExt;
++    bool flat = false;
++    int local = 0, global = 0;
++    MPI_Request extRequest = MPI_REQUEST_NULL;
++    double extAllreduceWall = 0;
++    auto tExtEnd = tStart;
++    if (overlapExt)
++    {
++        // The request and both flags live through Wait. No rank may skip the
++        // collective on the basis of its local cold count, ordering or size.
++        local = localExtendedTransfer(cloud_, cellOwner_, myRank_, false);
++        const auto postStart = extClock::now();
++        checkMpiCall
++        (
++            MPI_Iallreduce(&local, &global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD, &extRequest),
++            "extended-transfer-post", -1
++        );
++        tExtEnd = extClock::now();
++        extAllreduceWall = extSeconds(tExtEnd - postStart).count();
++    }
++    else
++    {
++        flat = useFlatTransfer_ && !needsExtendedTransfer();
++        tExtEnd = extClock::now();
++        if (useFlatTransfer_) extAllreduceWall = dsmcLastExtAllreduceWall_;
++    }
++    if (profileParallelPhases_ && regular && useFlatTransfer_)
++    {
++        phase2.sync.scan += extSeconds(tExtEnd - tStart).count() - extAllreduceWall;
++    }
++
++    const bool maintainMoveOrdered =
++        cloud_.openmpEnabled()
++     && cloud_.openmpMoveEnabled()
++     && cloud_.ompNumThreads() > 1;
++    // Defer even the input diagnostic until the protocol is known.
++    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered, !overlapExt);
++    const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
++    const bool useOrderedTraversal = occ ||
++    (
++        maintainMoveOrdered && cloud_.hasMoveOrderedParcels()
++     && ordered.size() == cloud_.size()
++    );
++
++    bool preclassified = false;
++#ifdef _OPENMP
++    // Read-only classification. Keep the same logical slices for the pack
++    // pass even if OpenMP grants the two regions different team sizes.
++    const label moveThreads = max(cloud_.ompNumThreads(), label(1));
++    const labelList& orderedOffsets = cloud_.moveOrderedThreadOffsets();
++    const bool useOffsets = useOrderedTraversal && !occ && orderedOffsets.size() == moveThreads + 1
++        && orderedOffsets.first() == 0 && orderedOffsets.last() == ordered.size()
++        && std::is_sorted(orderedOffsets.begin(), orderedOffsets.end());
++    auto boundary = [&](label slice) -> label
++    {
++        return useOffsets ? orderedOffsets[slice]
++            : label(std::int64_t(slice)*ordered.size()/moveThreads);
++    };
++    List<labelList> threadDestinationCounts;
++    labelList threadKeptCounts, threadDeleteCounts;
++    auto releaseCounts = [&]()
++    {
++        threadDestinationCounts.clear();
++        threadKeptCounts.clear();
++        threadDeleteCounts.clear();
++    };
++    auto countOrdered = [&]()
++    {
++        threadDestinationCounts.setSize(moveThreads);
++        threadKeptCounts.setSize(moveThreads, 0);
++        threadDeleteCounts.setSize(moveThreads, 0);
++        for (label threadI = 0; threadI < moveThreads; ++threadI)
++        {
++            threadDestinationCounts[threadI].setSize(nProcs_, 0);
++        }
++
++        #pragma omp parallel num_threads(moveThreads)
++        {
++            const label team = omp_get_num_threads();
++            for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
++            {
++                const label begin = boundary(threadI);
++                const label end = boundary(threadI + 1);
++                labelList& destinationCounts =
++                    threadDestinationCounts[threadI];
++
++                if (phase2.localClassify)
++                {
++                    for (label i = begin; i < end; ++i)
++                    {
++                        ++destinationCounts[cellOwner_[ordered[i]->cell()]];
++                    }
++                    const label kept = destinationCounts[myRank_];
++                    threadKeptCounts[threadI] = kept;
++                    threadDeleteCounts[threadI] = (end-begin)-kept;
++                }
++                else
++                {
++                    for (label i = begin; i < end; ++i)
++                    {
++                        const label dstRank =
++                            cellOwner_[ordered[i]->cell()];
++                        ++destinationCounts[dstRank];
++                        if (dstRank == myRank_)
++                        {
++                            ++threadKeptCounts[threadI];
++                        }
++                        else
++                        {
++                            ++threadDeleteCounts[threadI];
++                        }
++                    }
++                }
++            }
++        }
++    };
++
++    if (overlapExt && useOrderedTraversal && moveThreads > 1 && ordered.size())
++    {
++        countOrdered();
++        preclassified = true;
++    }
++#endif
++    if (overlapExt)
++    {
++        // Finish on the calling thread before allocating flat payloads,
++        // packing, transferring ownership or selecting the stream protocol.
++        const auto waitStart = extClock::now();
++        checkMpiCall
++        (
++            MPI_Wait(&extRequest, MPI_STATUS_IGNORE),
++            "extended-transfer-wait", -1
++        );
++        const auto waitEnd = extClock::now();
++        flat = !global;
++        const double post = extAllreduceWall;
++        const double wait = extSeconds(waitEnd - waitStart).count();
++        extAllreduceWall += wait;
++        dsmcLastExtAllreduceWall_ = extAllreduceWall;
++        if (profileParallelPhases_)
++        {
++            ExtOverlap& e = phase2.ext;
++            ++e.calls;
++            e.classified += preclassified;
++            e.localExtended += local;
++            e.globalExtended += global;
++            e.post += post;
++            // Diagnostic subset of local classification, not MPI progress.
++            e.work += extSeconds(waitStart - tExtEnd).count();
++            e.wait += wait;
++            e.exposed += extAllreduceWall;
++        }
++        tExtEnd = waitEnd;
++        if (occ) cloud_.noteUnifyDlbOccInput();
++#ifdef _OPENMP
++        // Framed streams retain their original per-destination count pass.
++        if (!flat && preclassified) releaseCounts();
++#endif
++    }
++
+     if (flat)
+     {
+-        MeshPhase2& phase2 = meshPhase2.at(this);
+         const bool indexed = phase2.indexedReceive;
+         // ---- Flat POD transfer path ----
+         // §36.2: bounded, persistent migration buffers.  DynamicList
+@@ -7961,88 +8160,19 @@
+         DynamicList<dsmcParcel*> kept(cloud_.size());
+         label nMigratedOut = 0;
+         label nRecv = 0;
+-        const bool maintainMoveOrdered =
+-            cloud_.openmpEnabled()
+-         && cloud_.openmpMoveEnabled()
+-         && cloud_.ompNumThreads() > 1;
+-        const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+-        const bool useOrderedTraversal = occ ||
+-        (
+-            maintainMoveOrdered
+-         && cloud_.hasMoveOrderedParcels()
+-         && cloud_.moveOrderedParcels().size() == cloud_.size()
+-        );
+-
+         // §35 P0: classify/count vs pack split (set in each branch).
+         std::chrono::steady_clock::time_point tClassifyEnd = tExtEnd;
+ 
+         if (useOrderedTraversal)
+         {
+ #ifdef _OPENMP
+-            const label moveThreads = max(cloud_.ompNumThreads(), label(1));
+-
+             if (moveThreads > 1)
+             {
+-                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+-                const labelList& orderedOffsets =
+-                    cloud_.moveOrderedThreadOffsets();
+-                const bool useOffsets = !occ && orderedOffsets.size() == moveThreads + 1
+-                    && orderedOffsets.first() == 0 && orderedOffsets.last() == ordered.size()
+-                    && std::is_sorted(orderedOffsets.begin(), orderedOffsets.end());
+-                auto boundary = [&](label slice) -> label
+-                {
+-                    return useOffsets ? orderedOffsets[slice]
+-                        : label(std::int64_t(slice)*ordered.size()/moveThreads);
+-                };
+-                List<labelList> threadDestinationCounts(moveThreads);
++                if (!preclassified) countOrdered();
+                 List<labelList> threadDestinationOffsets(moveThreads);
+-                labelList threadKeptCounts(moveThreads, 0);
+-                labelList threadDeleteCounts(moveThreads, 0);
+-
+                 for (label threadI = 0; threadI < moveThreads; ++threadI)
+                 {
+-                    threadDestinationCounts[threadI].setSize(nProcs_, 0);
+                     threadDestinationOffsets[threadI].setSize(nProcs_, 0);
+-                }
+-
+-                #pragma omp parallel num_threads(moveThreads)
+-                {
+-                    const label team = omp_get_num_threads();
+-                    for (label threadI = omp_get_thread_num(); threadI < moveThreads; threadI += team)
+-                    {
+-                        const label begin = boundary(threadI);
+-                        const label end = boundary(threadI + 1);
+-                        labelList& destinationCounts =
+-                            threadDestinationCounts[threadI];
+-
+-                        if (phase2.localClassify)
+-                        {
+-                            for (label i = begin; i < end; ++i)
+-                            {
+-                                ++destinationCounts[cellOwner_[ordered[i]->cell()]];
+-                            }
+-                            const label kept = destinationCounts[myRank_];
+-                            threadKeptCounts[threadI] = kept;
+-                            threadDeleteCounts[threadI] = (end-begin)-kept;
+-                        }
+-                        else
+-                        {
+-                            for (label i = begin; i < end; ++i)
+-                            {
+-                                const label dstRank =
+-                                    cellOwner_[ordered[i]->cell()];
+-                                ++destinationCounts[dstRank];
+-                                if (dstRank == myRank_)
+-                                {
+-                                    ++threadKeptCounts[threadI];
+-                                }
+-                                else
+-                                {
+-                                    ++threadDeleteCounts[threadI];
+-                                }
+-                            }
+-                        }
+-                    }
+                 }
+ 
+                 if (phase2.localClassify) ++phase2.classifyHits;
+@@ -8150,12 +8280,11 @@
+                         }
+                     }
+                 }
+-
++                releaseCounts();
+             }
+             else
+ #endif
+             {
+-                const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+                 for (label i = 0; i < ordered.size(); ++i)
+                 {
+                     dsmcParcel& p = *ordered[i];
+@@ -8743,24 +8872,12 @@
+     DynamicList<dsmcParcel*> toDelete(cloud_.size() / 4);
+     DynamicList<dsmcParcel*> kept(cloud_.size());
+     label nMigratedOut = 0;
+-    const bool maintainMoveOrdered =
+-        cloud_.openmpEnabled()
+-     && cloud_.openmpMoveEnabled()
+-     && cloud_.ompNumThreads() > 1;
+-    const auto* occ = migrationOccupancyInput(cloud_, maintainMoveOrdered);
+-    const bool useOrderedTraversal = occ ||
+-    (
+-        maintainMoveOrdered
+-     && cloud_.hasMoveOrderedParcels()
+-     && cloud_.moveOrderedParcels().size() == cloud_.size()
+-    );
+ 
+     // clean N1: count records per destination first, then write the count
+     // header ahead of the framed records.
+     labelList nSendParcels(nProcs_, 0), ordinal(nProcs_, 0);
+     if (useOrderedTraversal)
+     {
+-        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+         forAll(ordered, i)
+         {
+             const label dstRank = cellOwner_[ordered[i]->cell()];
+@@ -8786,7 +8903,6 @@
+ 
+     if (useOrderedTraversal)
+     {
+-        const auto& ordered = occ ? *occ : cloud_.moveOrderedParcels();
+         for (label i = 0; i < ordered.size(); ++i)
+         {
+             dsmcParcel& p = *ordered[i];

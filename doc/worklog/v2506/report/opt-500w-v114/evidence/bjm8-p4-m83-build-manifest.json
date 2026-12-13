@@ -1,0 +1,49 @@
+{
+  "kind": "build",
+  "name": "v114p4-p0-m83-20261212-build",
+  "remote": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/cand-v114p4-20261212",
+  "phase": "collected",
+  "plan": {
+    "partition": "amd_9755-m83",
+    "source_patch_sha256": "4a5622606f1ea5c80dda9bdeaa3d3f01e9b9c24f09e58d3fb51e124ebce129ec",
+    "source_files": 2053,
+    "allocations": {
+      "build": {
+        "nodes": 1,
+        "tasks": 16,
+        "limit": "00:20:00",
+        "workdir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/frozen/cand-v114p4-20261212"
+      },
+      "run": {
+        "nodes": 2,
+        "tasks": 512,
+        "limit": "00:19:00",
+        "workdir": "/publicfs01/fs1-m8/home/m8s000774/users/xiao_chen_xiang/611/dsmcFoamPar/v1706/dlb-new/case/ltz-paper/runs/opt-500w-v114-p4-p0-m83-20261212"
+      }
+    },
+    "ceiling_node_minutes": 58,
+    "arms": [
+      "64x8-GW",
+      "8x64-GW"
+    ],
+    "steps_each": 150,
+    "frozen_reference": "6494218",
+    "negative_checks": [
+      "threshold equality (each GW layout)",
+      "real historical log with a nonzero stuck particle (each GW layout)",
+      "missing rank diagnostics",
+      "injected phase discrepancy"
+    ],
+    "shell_syntax": "PASS"
+  },
+  "source_directory": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/worklog/log/opt-500w-v114/phase4-bjm8-01/dry-run-1797069893239646196/source",
+  "local_gate": "/home/superxcx/code/OpenFoam/OF-1706/hyStrath_dlb/doc/worklog/v2506/report/opt-500w-v114/evidence/phase4-local-gate.json",
+  "local_gate_sha256": "8cd367a0e34f4b68b06a3f235befd2da312f37c0dde10c4808b8d3b5a07ae194",
+  "input_sha256": "1ca989e6eb1438fc058adf12d5d93886e1112ff141f04c32ee5fb251cb270c04",
+  "since": "2026-12-11",
+  "intent": "one isolated Phase 4 build allocation; do not resubmit",
+  "identity": "fa7b3963e32474b5e8ff36847c6ccd8ed5bd0c2284c30244dd715f6813c9dedc",
+  "job": "6502201",
+  "terminal": "COMPLETED",
+  "rc": 0
+}
